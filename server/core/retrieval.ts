@@ -99,7 +99,7 @@ const thaiWordSegmenter =
 export function tokenize(text: string): string[] {
   const normalized = text.toLowerCase();
   const rawParts = normalized
-    .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, ' ')
     .split(/\s+/)
     .filter(Boolean);
 

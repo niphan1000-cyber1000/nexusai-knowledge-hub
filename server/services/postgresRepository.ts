@@ -55,6 +55,13 @@ function makeDbError(message: string, code = 'DATABASE_UNAVAILABLE', status = 50
   return err;
 }
 
+const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
+const CHUNK_TRGM_EXPR = "(coalesce(c.document_title, '') || ' ' || coalesce(c.section, '') || ' ' || coalesce(c.content, ''))";
+
+function escapeLikePattern(input: string): string {
+  return input.replace(/[\\%_]/g, '\\$&');
+}
+
 function formatPgVector(vector: number[]): string {
   for (let i = 0; i < vector.length; i += 1) {
     if (!Number.isFinite(vector[i])) {
@@ -434,7 +441,15 @@ export class PostgresRepository implements KnowledgeRepository {
         return {
           status: 'degraded',
           label: 'Schema Migration Required',
-          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply 002_full_enterprise_schema.sql.`,
+          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply migrations 002 and 003.`,
+        };
+      }
+      if (!schema.pgtrgmInstalled) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'pg_trgm Extension Missing',
+          detail: 'Connected to PostgreSQL, but pg_trgm has not been installed. Apply 003_thai_pg_trgm_and_english_fts.sql to enable Thai search.',
         };
       }
       if (
@@ -452,7 +467,7 @@ export class PostgresRepository implements KnowledgeRepository {
       return {
         status: 'connected',
         label: `PostgreSQL + pgvector ${schema.pgvectorVersion ?? ''}`.trim(),
-        detail: `Verified connectivity, pgvector extension, schema v002, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
+        detail: `Verified connectivity, pgvector extension, pg_trgm Thai search, schema v003, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
       };
     } catch (err) {
       this.lastVerifiedConnected = false;
@@ -926,24 +941,35 @@ export class PostgresRepository implements KnowledgeRepository {
     const topK = Math.max(1, Math.min(50, retrievalParams.topK));
     const threshold = Math.max(0, Math.min(1, retrievalParams.similarityThreshold));
 
+    const hasThai = THAI_SCRIPT_RE.test(query);
+
     if (retrievalParams.mode === 'keyword') {
       const pQuery = bind(query);
       const pThreshold = bind(threshold);
       const pLimit = bind(topK);
+      let keywordScoreExpr = `LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})))`;
+      let keywordMatchClause = `c.tsv @@ plainto_tsquery('english', ${pQuery})`;
+
+      if (hasThai) {
+        const pLike = bind(`%${escapeLikePattern(query)}%`);
+        keywordScoreExpr = `LEAST(0.99, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), word_similarity(${pQuery}, ${CHUNK_TRGM_EXPR}), CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' THEN 0.75 ELSE 0.0 END))`;
+        keywordMatchClause = `(${CHUNK_TRGM_EXPR} % ${pQuery} OR ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' OR c.tsv @@ plainto_tsquery('english', ${pQuery}))`;
+      }
+
       const sql = `
         SELECT c.id, c.document_id, c.knowledge_base_id, c.document_title,
                c.department, c.classification, c.file_type, c.source_reference,
                c.section, c.page_number, c.content, c.updated_at,
                c.embedding_model, c.embedding_dimensions,
-               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS keyword_score,
+               ${keywordScoreExpr} AS keyword_score,
                0::float8 AS vector_score,
-               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS combined_score
+               ${keywordScoreExpr} AS combined_score
           FROM document_chunks c
           JOIN documents d ON d.id = c.document_id
           JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
          WHERE ${whereClauses.join(' AND ')}
-           AND c.tsv @@ plainto_tsquery('simple', ${pQuery})
-           AND LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) >= ${pThreshold}
+           AND ${keywordMatchClause}
+           AND ${keywordScoreExpr} >= ${pThreshold}
          ORDER BY combined_score DESC
          LIMIT ${pLimit}
       `;
@@ -1009,12 +1035,17 @@ export class PostgresRepository implements KnowledgeRepository {
       };
     }
 
-    // Hybrid: combine PostgreSQL FTS rank and pgvector cosine similarity with configurable weight
+    // Hybrid: combine PostgreSQL English FTS (plus pg_trgm for Thai queries) and pgvector cosine similarity
     const wVec = Math.max(0, Math.min(1, retrievalParams.hybridWeight));
     const wKw = 1 - wVec;
     const pQuery = bind(query);
     const pWVec = bind(wVec);
     const pWKw = bind(wKw);
+    let hybridKeywordExpr = `LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})))`;
+    if (hasThai) {
+      const pLike = bind(`%${escapeLikePattern(query)}%`);
+      hybridKeywordExpr = `LEAST(1.0, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), word_similarity(${pQuery}, ${CHUNK_TRGM_EXPR}), CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' THEN 0.75 ELSE 0.0 END))`;
+    }
 
     const sql = `
       WITH scored AS (
@@ -1022,7 +1053,7 @@ export class PostgresRepository implements KnowledgeRepository {
                c.department, c.classification, c.file_type, c.source_reference,
                c.section, c.page_number, c.content, c.updated_at,
                c.embedding_model, c.embedding_dimensions,
-               LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS keyword_score,
+               ${hybridKeywordExpr} AS keyword_score,
                GREATEST(0.0, LEAST(1.0, 1 - (c.embedding <=> ${pVector}::vector))) AS vector_score
           FROM document_chunks c
           JOIN documents d ON d.id = c.document_id

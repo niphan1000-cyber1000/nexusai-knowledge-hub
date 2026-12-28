@@ -772,6 +772,130 @@ test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, upserts verif
   }
 });
 
+test('OidcJwtAuthProvider recomputes role, maxClassification, and allowedDepartments on every request and rejects unmapped tokens even for existing users', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicJwk = {
+    ...(publicKey.export({ format: 'jwk' }) as JwkKey),
+    kid: 'test-key-sync',
+    use: 'sig',
+    alg: 'RS256',
+  };
+
+  const issuer = 'https://login.example.com/tenant/v2.0';
+  const audience = 'api://nexusai-knowledge-hub';
+  const dbUsers = new Map<string, User>([
+    [
+      'existing-sub-1',
+      {
+        id: 'db-user-stable-001',
+        name: 'Stale Admin',
+        email: 'stale@apex.example',
+        role: 'Platform Administrator',
+        department: 'Information Technology',
+        allowedDepartments: ['Information Technology', 'Cybersecurity', 'Human Resources'],
+        maxClassification: 'Restricted',
+        isSimulatedIdentity: false,
+      },
+    ],
+  ]);
+  const upsertLog: Array<{ id: string; role: string; maxClassification: string; allowedDepartments: string[] }> = [];
+
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: 'https://login.example.com/tenant/discovery/v2.0/keys',
+    roleClaim: 'roles',
+    roleMappings: [
+      {
+        claimValue: 'Nexus.Admin',
+        role: 'Platform Administrator',
+        maxClassification: 'Restricted',
+        allowedDepartments: ['Information Technology', 'Cybersecurity'],
+      },
+      {
+        claimValue: 'Nexus.HRViewer',
+        role: 'Department User',
+        maxClassification: 'Internal',
+        allowedDepartments: ['Human Resources'],
+      },
+    ],
+    fetchJwks: async () => ({ keys: [publicJwk] }),
+    resolveUser: async (_iss, sub) => dbUsers.get(sub) ?? null,
+    upsertUser: async (user, externalSubject) => {
+      dbUsers.set(externalSubject, user);
+      upsertLog.push({
+        id: user.id,
+        role: user.role,
+        maxClassification: user.maxClassification,
+        allowedDepartments: [...user.allowedDepartments],
+      });
+      return user;
+    },
+  });
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '' },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const sign = (roles: string[]) =>
+    signRs256Jwt(
+      {
+        iss: issuer,
+        aud: audience,
+        sub: 'existing-sub-1',
+        exp: now + 300,
+        email: 'user@apex.example',
+        name: 'Updated User',
+        roles,
+      },
+      privateKey,
+      { kid: 'test-key-sync' },
+    );
+
+  try {
+    // 1. Existing DB row had Platform Administrator, but token now grants only Nexus.HRViewer ->
+    //    must downgrade on this request, preserve stable DB id, and persist via upsertUser.
+    const demotedRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Authorization: `Bearer ${sign(['Nexus.HRViewer'])}` },
+    });
+    assert.equal(demotedRes.status, 200);
+    const demotedBody = await demotedRes.json();
+    assert.equal(demotedBody.user.id, 'db-user-stable-001');
+    assert.equal(demotedBody.user.role, 'Department User');
+    assert.equal(demotedBody.user.maxClassification, 'Internal');
+    assert.deepEqual(demotedBody.user.allowedDepartments, ['Human Resources']);
+    assert.equal(upsertLog.length, 1);
+    assert.equal(upsertLog[0].role, 'Department User');
+    assert.equal(dbUsers.get('existing-sub-1')?.role, 'Department User');
+
+    // 2. Subsequent request with updated token role (Nexus.Admin) recomputes and calls upsertUser again.
+    const promotedRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Authorization: `Bearer ${sign(['Nexus.Admin'])}` },
+    });
+    assert.equal(promotedRes.status, 200);
+    const promotedBody = await promotedRes.json();
+    assert.equal(promotedBody.user.id, 'db-user-stable-001');
+    assert.equal(promotedBody.user.role, 'Platform Administrator');
+    assert.equal(promotedBody.user.maxClassification, 'Restricted');
+    assert.deepEqual(promotedBody.user.allowedDepartments, ['Information Technology', 'Cybersecurity']);
+    assert.equal(upsertLog.length, 2);
+
+    // 3. Even though the user ALREADY EXISTS in dbUsers as Platform Administrator,
+    //    a token with an unmapped/revoked role MUST be rejected with 401 and must NOT upsert.
+    const revokedRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Authorization: `Bearer ${sign(['Revoked.Group'])}` },
+    });
+    assert.equal(revokedRes.status, 401);
+    assert.equal(upsertLog.length, 2);
+  } finally {
+    await srv.close();
+  }
+});
+
 test('dual KB + Document policy blocks violating uploads and conflicting KB reclassification', async () => {
   const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
   try {

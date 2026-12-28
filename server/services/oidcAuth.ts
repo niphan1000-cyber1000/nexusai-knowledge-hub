@@ -268,20 +268,32 @@ export class OidcJwtAuthProvider implements AuthProvider {
     const claims = await this.verifyToken(token);
     if (!claims || !this.issuer) return null;
 
-    const subject = String(claims.sub);
-    if (this.resolveUser) {
-      const dbUser = await this.resolveUser(this.issuer, subject, claims);
-      if (dbUser) return { ...dbUser, isSimulatedIdentity: false };
-    }
-
+    // Always recompute role, maxClassification, and allowedDepartments from the token
+    // on every request and fail closed if no mapping matches — even if a row already exists.
     const mapped = this.mapClaimsToUser(claims);
     if (!mapped) return null;
 
+    const subject = String(claims.sub);
+    let userToPersist: User = mapped;
+
+    if (this.resolveUser) {
+      const existing = await this.resolveUser(this.issuer, subject, claims);
+      if (existing) {
+        // Keep the stable database user ID for foreign keys while refreshing
+        // all authorization fields strictly from the verified token claims.
+        userToPersist = {
+          ...mapped,
+          id: existing.id,
+          isSimulatedIdentity: false,
+        };
+      }
+    }
+
     if (this.upsertUser) {
-      const persisted = await this.upsertUser(mapped, subject, this.issuer);
+      const persisted = await this.upsertUser(userToPersist, subject, this.issuer);
       return { ...persisted, isSimulatedIdentity: false };
     }
-    return mapped;
+    return userToPersist;
   }
 }
 

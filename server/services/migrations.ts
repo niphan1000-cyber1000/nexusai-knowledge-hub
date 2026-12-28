@@ -39,23 +39,62 @@ export const REQUIRED_SCHEMA_TABLES = [
   'application_settings',
 ] as const;
 
-export const CURRENT_SCHEMA_VERSION = '002';
+export const CURRENT_SCHEMA_VERSION = '003';
+
+export const MIGRATION_FILES = [
+  {
+    version: '002',
+    name: '002_full_enterprise_schema',
+    file: '002_full_enterprise_schema.sql',
+  },
+  {
+    version: '003',
+    name: '003_thai_pg_trgm_and_english_fts',
+    file: '003_thai_pg_trgm_and_english_fts.sql',
+  },
+] as const;
 
 export async function runEnterpriseMigrations(
   pool: PoolLike,
-  migrationPath = path.resolve(process.cwd(), 'database/migrations/002_full_enterprise_schema.sql'),
-): Promise<{ applied: boolean; version: string }> {
-  const sql = await fs.readFile(migrationPath, 'utf8');
+  migrationPath?: string,
+): Promise<{ applied: boolean; version: string; versionsApplied: string[] }> {
+  const migrationsToRun = migrationPath
+    ? [
+        {
+          version: CURRENT_SCHEMA_VERSION,
+          name: path.basename(migrationPath, '.sql'),
+          fullPath: migrationPath,
+        },
+      ]
+    : MIGRATION_FILES.map((m) => ({
+        version: m.version,
+        name: m.name,
+        fullPath: path.resolve(process.cwd(), 'database/migrations', m.file),
+      }));
+
+  const sqlEntries = await Promise.all(
+    migrationsToRun.map(async (m) => ({
+      ...m,
+      sql: await fs.readFile(m.fullPath, 'utf8'),
+    })),
+  );
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(sql);
-    await client.query(
-      'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
-      [CURRENT_SCHEMA_VERSION, '002_full_enterprise_schema'],
-    );
+    for (const entry of sqlEntries) {
+      await client.query(entry.sql);
+      await client.query(
+        'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+        [entry.version, entry.name],
+      );
+    }
     await client.query('COMMIT');
-    return { applied: true, version: CURRENT_SCHEMA_VERSION };
+    return {
+      applied: true,
+      version: CURRENT_SCHEMA_VERSION,
+      versionsApplied: sqlEntries.map((e) => e.version),
+    };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
@@ -67,17 +106,23 @@ export async function runEnterpriseMigrations(
 export interface SchemaVerificationResult {
   pgvectorInstalled: boolean;
   pgvectorVersion: string | null;
+  pgtrgmInstalled: boolean;
+  pgtrgmVersion: string | null;
   missingTables: string[];
   embeddingColumnDimension: number | null;
   migrationVersionPresent: boolean;
 }
 
 export async function verifyDatabaseSchema(pool: PoolLike): Promise<SchemaVerificationResult> {
-  const extRes = await pool.query<{ extversion: string }>(
-    `SELECT extversion FROM pg_extension WHERE extname = 'vector' LIMIT 1`,
+  const extRes = await pool.query<{ extname?: string; extversion: string }>(
+    `SELECT extname, extversion FROM pg_extension WHERE extname IN ('vector', 'pg_trgm')`,
   );
-  const pgvectorInstalled = extRes.rows.length > 0;
-  const pgvectorVersion = extRes.rows[0]?.extversion ?? null;
+  const vectorRow = extRes.rows.find((r) => !r.extname || r.extname === 'vector');
+  const trgmRow = extRes.rows.find((r) => r.extname === 'pg_trgm');
+  const pgvectorInstalled = Boolean(vectorRow);
+  const pgvectorVersion = vectorRow?.extversion ?? null;
+  const pgtrgmInstalled = Boolean(trgmRow);
+  const pgtrgmVersion = trgmRow?.extversion ?? null;
 
   const tablesRes = await pool.query<{ table_name: string }>(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
@@ -118,6 +163,8 @@ export async function verifyDatabaseSchema(pool: PoolLike): Promise<SchemaVerifi
   return {
     pgvectorInstalled,
     pgvectorVersion,
+    pgtrgmInstalled,
+    pgtrgmVersion,
     missingTables,
     embeddingColumnDimension,
     migrationVersionPresent,

@@ -97,7 +97,7 @@ export function checkLiveModeRequirements(params: {
     missing.push('Verified authentication provider is not configured (set OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI).');
   }
   if (!params.databaseConnected) {
-    missing.push('PostgreSQL + pgvector readiness verification has not passed (connectivity, vector extension, schema v002, and embedding dimension).');
+    missing.push('PostgreSQL + pgvector readiness verification has not passed (connectivity, vector/pg_trgm extensions, schema v003, and embedding dimension).');
   }
   if (!params.geminiConfigured) {
     missing.push('GEMINI_API_KEY is not configured on the server for LIVE generation and embeddings.');

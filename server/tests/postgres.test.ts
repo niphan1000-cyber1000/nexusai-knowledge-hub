@@ -122,7 +122,7 @@ test('[MOCKED PG] query failure throws 503 DATABASE_ERROR instead of swallowing 
   assert.equal(repo.isConnected(), false);
 });
 
-test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector extension, required tables, and embedding dimensions', async () => {
+test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector & pg_trgm extensions, required tables, and embedding dimensions', async () => {
   // 1. Unreachable
   const downPool = new MockPool(() => {
     throw new Error('ECONNREFUSED');
@@ -143,7 +143,15 @@ test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector extension, required ta
   // 3. Missing required tables
   const missingTablesPool = new MockPool((sql) => {
     if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) return { rows: [{ extversion: '0.7.4' }], rowCount: 1 };
+    if (sql.includes('pg_extension')) {
+      return {
+        rows: [
+          { extname: 'vector', extversion: '0.7.4' },
+          { extname: 'pg_trgm', extversion: '1.6' },
+        ],
+        rowCount: 2,
+      };
+    }
     if (sql.includes('information_schema.tables')) return { rows: [{ table_name: 'users' }], rowCount: 1 };
     return { rows: [], rowCount: 0 };
   });
@@ -151,10 +159,35 @@ test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector extension, required ta
   assert.equal(missingTablesHealth.status, 'degraded');
   assert.match(missingTablesHealth.label, /Migration Required/i);
 
-  // 4. Dimension mismatch
+  // 4. Missing pg_trgm extension (migration 003 not yet applied)
+  const noTrgmPool = new MockPool((sql) => {
+    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
+    if (sql.includes('pg_extension')) {
+      return { rows: [{ extname: 'vector', extversion: '0.7.4' }], rowCount: 1 };
+    }
+    if (sql.includes('information_schema.tables')) {
+      return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
+    }
+    if (sql.includes('schema_migrations')) return { rows: [{ version: '002' }], rowCount: 1 };
+    if (sql.includes('format_type')) return { rows: [{ formatted: 'vector(768)' }], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  });
+  const noTrgmHealth = await new PostgresRepository({ pool: noTrgmPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  assert.equal(noTrgmHealth.status, 'degraded');
+  assert.match(noTrgmHealth.label, /pg_trgm/i);
+
+  // 5. Dimension mismatch
   const dimMismatchPool = new MockPool((sql) => {
     if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) return { rows: [{ extversion: '0.7.4' }], rowCount: 1 };
+    if (sql.includes('pg_extension')) {
+      return {
+        rows: [
+          { extname: 'vector', extversion: '0.7.4' },
+          { extname: 'pg_trgm', extversion: '1.6' },
+        ],
+        rowCount: 2,
+      };
+    }
     if (sql.includes('information_schema.tables')) {
       return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
     }
@@ -166,10 +199,18 @@ test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector extension, required ta
   assert.equal(dimMismatchHealth.status, 'degraded');
   assert.match(dimMismatchHealth.label, /Dimension Mismatch/i);
 
-  // 5. Healthy
+  // 6. Healthy
   const okPool = new MockPool((sql) => {
     if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) return { rows: [{ extversion: '0.7.4' }], rowCount: 1 };
+    if (sql.includes('pg_extension')) {
+      return {
+        rows: [
+          { extname: 'vector', extversion: '0.7.4' },
+          { extname: 'pg_trgm', extversion: '1.6' },
+        ],
+        rowCount: 2,
+      };
+    }
     if (sql.includes('information_schema.tables')) {
       return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
     }
@@ -257,7 +298,7 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pgvector + FTS SQL with 
   assert.match(mainQuery.text, /c\.classification = ANY/);
   assert.match(mainQuery.text, /kb\.classification = ANY/);
   assert.match(mainQuery.text, /c\.embedding <=>/);
-  assert.match(mainQuery.text, /plainto_tsquery\('simple'/);
+  assert.match(mainQuery.text, /plainto_tsquery\('english'/);
 
   // Keyword-only mode reports postgres-fts-lexical
   const kwOut = await repo.searchChunksHybrid({
@@ -318,6 +359,72 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pgvector + FTS SQL with 
       }),
     (err: Error & { code?: string; status?: number }) => err.code === 'EMBEDDING_MODEL_MISMATCH' && err.status === 400,
   );
+});
+
+test('[MOCKED PG] searchChunksHybrid uses parameterized pg_trgm for Thai queries while keeping English FTS', async () => {
+  const pool = new MockPool((sql) => {
+    if (sql.includes('COUNT(*)::text AS skipped')) {
+      return { rows: [{ skipped: '0' }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+  const repo = new PostgresRepository({
+    pool,
+    expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+    expectedEmbeddingDimensions: 4,
+  });
+
+  const thaiQuery = "นโยบายการลา_100%'; DROP TABLE document_chunks; --";
+  await repo.searchChunksHybrid({
+    query: thaiQuery,
+    queryVector: null,
+    retrievalParams: {
+      mode: 'keyword',
+      topK: 5,
+      similarityThreshold: 0.1,
+      hybridWeight: 0.5,
+      maxContextChars: 3000,
+      rerankEnabled: false,
+    },
+    user: hrUser,
+    expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+    expectedEmbeddingDimensions: 4,
+  });
+
+  const thaiKwSql = pool.queries[pool.queries.length - 1];
+  assert.match(thaiKwSql.text, /word_similarity\(/);
+  assert.match(thaiKwSql.text, /ILIKE/);
+  assert.match(thaiKwSql.text, /ESCAPE '\\'/);
+  assert.match(thaiKwSql.text, /plainto_tsquery\('english'/);
+  assert.equal(thaiKwSql.text.includes('DROP TABLE'), false);
+  assert.equal(thaiKwSql.values.includes(thaiQuery), true);
+  // Wildcard characters % and _ must be escaped in the ILIKE parameter
+  assert.equal(
+    thaiKwSql.values.some((v) => typeof v === 'string' && v.includes('\\_100\\%')),
+    true,
+  );
+
+  // Hybrid Thai query also blends pg_trgm + English FTS + pgvector cosine
+  await repo.searchChunksHybrid({
+    query: 'เปลี่ยนรหัสผ่าน VPN',
+    queryVector: makeVector(4, 2),
+    retrievalParams: {
+      mode: 'hybrid',
+      topK: 5,
+      similarityThreshold: 0.1,
+      hybridWeight: 0.6,
+      maxContextChars: 3000,
+      rerankEnabled: false,
+    },
+    user: hrUser,
+    expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+    expectedEmbeddingDimensions: 4,
+  });
+  const thaiHybridSql = pool.queries.find((q) => q.text.includes('WITH scored AS'));
+  assert.ok(thaiHybridSql);
+  assert.match(thaiHybridSql.text, /word_similarity\(/);
+  assert.match(thaiHybridSql.text, /plainto_tsquery\('english'/);
+  assert.match(thaiHybridSql.text, /c\.embedding <=>/);
 });
 
 test('[MOCKED PG] saveDocumentAndChunks rolls back transaction on chunk dimension mismatch', async () => {
@@ -542,22 +649,41 @@ test('[MOCKED PG] cancelAgentExecution rejects cancelling terminal execution wit
   );
 });
 
-test('[MOCKED PG] runEnterpriseMigrations runs atomically and rolls back on SQL failure', async () => {
+test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trgm + english FTS) and rolls back on SQL failure', async () => {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const mig003 = await fs.readFile(
+    path.resolve(process.cwd(), 'database/migrations/003_thai_pg_trgm_and_english_fts.sql'),
+    'utf8',
+  );
+  assert.match(mig003, /CREATE EXTENSION IF NOT EXISTS pg_trgm/i);
+  assert.match(mig003, /gin_trgm_ops/i);
+  assert.match(mig003, /idx_chunks_trgm_gin/i);
+  assert.match(mig003, /'english'/);
+  assert.match(mig003, /ALTER TABLE document_chunks/i);
+  assert.match(mig003, /VALUES \('003'/);
+
   const okPool = new MockPool(() => ({ rows: [], rowCount: 0 }));
   const res = await runEnterpriseMigrations(okPool);
   assert.equal(res.applied, true);
   assert.equal(res.version, CURRENT_SCHEMA_VERSION);
+  assert.deepEqual(res.versionsApplied, ['002', '003']);
   assert.ok(okPool.events.includes('BEGIN'));
   assert.ok(okPool.events.includes('COMMIT'));
   assert.equal(okPool.releasedCount, 1);
 
+  const recordedVersions = okPool.queries
+    .filter((q) => q.text.includes('INSERT INTO schema_migrations') && q.values.length > 0)
+    .map((q) => q.values[0]);
+  assert.deepEqual(recordedVersions, ['002', '003']);
+
   const failPool = new MockPool((sql) => {
-    if (sql.includes('CREATE EXTENSION')) {
-      throw new Error('extension vector is not available');
+    if (sql.includes('CREATE EXTENSION IF NOT EXISTS pg_trgm')) {
+      throw new Error('extension pg_trgm is not available');
     }
     return { rows: [], rowCount: 0 };
   });
-  await assert.rejects(() => runEnterpriseMigrations(failPool), /extension vector/);
+  await assert.rejects(() => runEnterpriseMigrations(failPool), /pg_trgm/);
   assert.ok(failPool.events.includes('ROLLBACK'));
   assert.equal(failPool.events.includes('COMMIT'), false);
   assert.equal(failPool.releasedCount, 1);

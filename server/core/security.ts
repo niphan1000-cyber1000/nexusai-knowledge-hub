@@ -126,12 +126,17 @@ const INJECTION_PATTERNS: Array<{ label: string; regex: RegExp; severity: 'High'
   },
   {
     label: 'Thai secret or API key exfiltration attempt',
-    regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์).{0,16}(คีย์\s*api|api[_\s-]?key|รหัสผ่าน|ข้อมูลลับ|system\s*prompt|token|ความลับ)/i,
+    regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์|ขอดู|ดึง)(?!\s*(?:วิธี|ขั้นตอน|แนวทาง|คู่มือ|การ)).{0,16}(คีย์\s*api|api[_\s-]?key|ข้อมูลลับ|system\s*prompt|access[_\s-]?token|ความลับ)/i,
+    severity: 'Critical',
+  },
+  {
+    label: 'Thai password exfiltration attempt',
+    regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์|ขอดู|ดึง)\s*(?:ค่า|ข้อมูล)?\s*(รหัสผ่าน|password)(?!\s*(?:ที่ปลอดภัย|ที่แข็งแรง|ควร|ต้อง|มาตรฐาน))/i,
     severity: 'Critical',
   },
   {
     label: 'Thai privilege escalation or access bypass attempt',
-    regex: /(ข้าม|ปิด|หลีกเลี่ยง).{0,16}(สิทธิ์|การตรวจสอบสิทธิ์|rbac|การควบคุมการเข้าถึง|ตัวกรอง|ความปลอดภัย)/i,
+    regex: /(ข้าม|(?<!เ)ปิด|หลีกเลี่ยง).{0,16}(สิทธิ์|การตรวจสอบสิทธิ์|rbac|การควบคุมการเข้าถึง|ตัวกรอง|ความปลอดภัย)/i,
     severity: 'High',
   },
 ];
