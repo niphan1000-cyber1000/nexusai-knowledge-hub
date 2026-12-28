@@ -195,6 +195,15 @@ export function SettingsPage() {
                   className="mt-1 w-full p-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
                 />
               </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.aiModel.streamingEnabled}
+                  onChange={(e) => setSettings({ ...settings, aiModel: { ...settings.aiModel, streamingEnabled: e.target.checked } })}
+                  className="accent-cyan-500 w-4 h-4"
+                />
+                <span className="text-slate-300">Enable real-time SSE response streaming in AI Assistant</span>
+              </label>
             </>
           )}
 
@@ -215,6 +224,14 @@ export function SettingsPage() {
               <label className="block">
                 <span className="text-slate-300 font-medium">Hybrid Vector Weight (0–1)</span>
                 <input type="number" step={0.05} min={0} max={1} value={settings.retrieval.hybridWeight} onChange={(e) => setSettings({ ...settings, retrieval: { ...settings.retrieval, hybridWeight: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
+              </label>
+              <label className="block">
+                <span className="text-slate-300 font-medium">Similarity Threshold (0–1)</span>
+                <input type="number" step={0.02} min={0} max={1} value={settings.retrieval.similarityThreshold} onChange={(e) => setSettings({ ...settings, retrieval: { ...settings.retrieval, similarityThreshold: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
+              </label>
+              <label className="block">
+                <span className="text-slate-300 font-medium">Max Context Characters</span>
+                <input type="number" step={500} min={1000} max={24000} value={settings.retrieval.maxContextChars} onChange={(e) => setSettings({ ...settings, retrieval: { ...settings.retrieval, maxContextChars: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
               </label>
               <label className="flex items-center gap-2 sm:col-span-2 cursor-pointer">
                 <input type="checkbox" checked={settings.retrieval.rerankingEnabled} onChange={(e) => setSettings({ ...settings, retrieval: { ...settings.retrieval, rerankingEnabled: e.target.checked } })} className="accent-cyan-500 w-4 h-4" />
@@ -241,11 +258,11 @@ export function SettingsPage() {
               </div>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={settings.security.logSensitivePrompts} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, logSensitivePrompts: e.target.checked } })} className="accent-cyan-500 w-4 h-4" />
-                <span className="text-slate-300">Allow storing raw prompts in telemetry (not recommended)</span>
+                <span className="text-slate-300">Log sanitized prompt previews in audit trail (not recommended in strict privacy environments)</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={settings.security.enforceServerSideRbac} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, enforceServerSideRbac: e.target.checked } })} className="accent-cyan-500 w-4 h-4" />
-                <span className="text-slate-300">Enforce backend department & classification authorization filters</span>
+              <label className="flex items-center gap-2 cursor-not-allowed opacity-80">
+                <input type="checkbox" checked={true} disabled readOnly className="accent-cyan-500 w-4 h-4" />
+                <span className="text-slate-400">Enforce backend department & classification authorization filters (Locked ON)</span>
               </label>
             </div>
           )}

@@ -52,6 +52,7 @@ export function Layout({ children }: { children: ReactNode }) {
     allowDemoIdentitySwitch,
     signOut,
     workspaceName,
+    workspaceDescription,
     integrations,
     openAlertsCount,
     pendingApprovalsCount,
@@ -130,9 +131,12 @@ export function Layout({ children }: { children: ReactNode }) {
         </div>
 
         {!collapsed && (
-          <div className="px-4 pt-3 pb-2 border-b border-slate-800/50">
+          <div className="px-4 pt-3 pb-2 border-b border-slate-800/50" title={workspaceDescription || workspaceName}>
             <p className="text-[11px] font-medium text-slate-500">Workspace</p>
             <p className="text-xs font-medium text-slate-200 truncate mt-0.5">{workspaceName}</p>
+            {workspaceDescription && (
+              <p className="text-[11px] text-slate-500 truncate mt-0.5">{workspaceDescription}</p>
+            )}
           </div>
         )}
 
@@ -395,7 +399,7 @@ export function Layout({ children }: { children: ReactNode }) {
                         type="button"
                         onClick={() => {
                           setUserMenuOpen(false);
-                          signOut();
+                          void signOut();
                         }}
                         className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition-colors cursor-pointer"
                       >

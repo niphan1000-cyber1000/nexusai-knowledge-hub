@@ -230,21 +230,43 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatShortDate(iso: string): string {
+let activeTimeZone: string | undefined;
+
+export function setDisplayTimeZone(timeZone?: string): void {
+  const cleaned = timeZone?.trim();
+  if (!cleaned) {
+    activeTimeZone = undefined;
+    return;
+  }
   try {
-    return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    new Intl.DateTimeFormat('en-US', { timeZone: cleaned }).format(new Date());
+    activeTimeZone = cleaned;
+  } catch {
+    activeTimeZone = undefined;
+  }
+}
+
+export function formatShortDate(iso: string, timeZone = activeTimeZone): string {
+  try {
+    return new Date(iso).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      ...(timeZone ? { timeZone } : {}),
+    });
   } catch {
     return iso;
   }
 }
 
-export function formatDateTime(iso: string): string {
+export function formatDateTime(iso: string, timeZone = activeTimeZone): string {
   try {
     return new Date(iso).toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
+      ...(timeZone ? { timeZone } : {}),
     });
   } catch {
     return iso;

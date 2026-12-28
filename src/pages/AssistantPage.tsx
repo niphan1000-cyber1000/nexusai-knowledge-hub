@@ -42,8 +42,16 @@ export function AssistantPage() {
   const [sending, setSending] = useState(false);
   const [selectedMessage, setSelectedMessage] = useState<ChatMessage | null>(null);
   const [rightTab, setRightTab] = useState<'citations' | 'retrieval'>('citations');
+  const [streamingText, setStreamingText] = useState<string>('');
   const chatEndRef = useRef<HTMLDivElement | null>(null);
-  const { showToast, currentUser } = useAppContext();
+  const userTouchedModelRef = useRef(false);
+  const { showToast, currentUser, workspaceDefaults } = useAppContext();
+
+  useEffect(() => {
+    if (workspaceDefaults?.defaultModel && !userTouchedModelRef.current) {
+      setModel(workspaceDefaults.defaultModel);
+    }
+  }, [workspaceDefaults?.defaultModel]);
 
   const load = async () => {
     try {
@@ -51,8 +59,12 @@ export function AssistantPage() {
       setConversations(cRes.conversations);
       setKbs(kbRes.knowledgeBases);
       if (!activeConvId && cRes.conversations[0]) {
-        setActiveConvId(cRes.conversations[0].id);
-        const lastAssistant = [...cRes.conversations[0].messages].reverse().find((m) => m.role === 'assistant');
+        const first = cRes.conversations[0];
+        setActiveConvId(first.id);
+        setKbId(first.knowledgeBaseId || 'all');
+        setDepartmentFilter(first.departmentFilter || 'All');
+        if (first.model) setModel(first.model);
+        const lastAssistant = [...first.messages].reverse().find((m) => m.role === 'assistant');
         setSelectedMessage(lastAssistant ?? null);
       }
     } catch (err) {
@@ -68,7 +80,7 @@ export function AssistantPage() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeConv?.messages.length, sending]);
+  }, [activeConv?.messages.length, sending, streamingText]);
 
   const handleNewConversation = async () => {
     try {
@@ -87,8 +99,17 @@ export function AssistantPage() {
       const next = conversations.filter((c) => c.id !== id);
       setConversations(next);
       if (activeConvId === id) {
-        setActiveConvId(next[0]?.id ?? null);
-        setSelectedMessage(null);
+        const nextConv = next[0] ?? null;
+        setActiveConvId(nextConv?.id ?? null);
+        if (nextConv) {
+          setKbId(nextConv.knowledgeBaseId || 'all');
+          setDepartmentFilter(nextConv.departmentFilter || 'All');
+          if (nextConv.model) setModel(nextConv.model);
+          const last = [...nextConv.messages].reverse().find((m) => m.role === 'assistant');
+          setSelectedMessage(last ?? null);
+        } else {
+          setSelectedMessage(null);
+        }
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete conversation.', 'error');
@@ -99,17 +120,27 @@ export function AssistantPage() {
     const clean = text.trim();
     if (!clean || sending) return;
     setSending(true);
+    setStreamingText('');
     setPrompt('');
+    const payload = {
+      conversationId: activeConvId ?? undefined,
+      query: clean,
+      knowledgeBaseId: kbId,
+      departmentFilter,
+      model,
+      searchMode,
+      topK: workspaceDefaults?.topK ?? 5,
+    };
     try {
-      const res = await api.sendChatQuery({
-        conversationId: activeConvId ?? undefined,
-        query: clean,
-        knowledgeBaseId: kbId,
-        departmentFilter,
-        model,
-        searchMode,
-        topK: 5,
-      });
+      const shouldStream = workspaceDefaults?.streamingEnabled !== false;
+      const res = shouldStream
+        ? await api.sendChatQueryStream(payload, (ev) => {
+            if (ev.type === 'delta') {
+              setStreamingText((prev) => prev + ev.text);
+            }
+          })
+        : await api.sendChatQuery(payload);
+
       setConversations((prev) => {
         const exists = prev.some((c) => c.id === res.conversation.id);
         return exists
@@ -121,6 +152,7 @@ export function AssistantPage() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Assistant request failed.', 'error');
     } finally {
+      setStreamingText('');
       setSending(false);
     }
   };
@@ -219,6 +251,9 @@ export function AssistantPage() {
                   type="button"
                   onClick={() => {
                     setActiveConvId(c.id);
+                    setKbId(c.knowledgeBaseId || 'all');
+                    setDepartmentFilter(c.departmentFilter || 'All');
+                    if (c.model) setModel(c.model);
                     const last = [...c.messages].reverse().find((m) => m.role === 'assistant');
                     setSelectedMessage(last ?? null);
                   }}
@@ -270,7 +305,10 @@ export function AssistantPage() {
                 <span className="text-[11px] text-slate-400">Model</span>
                 <select
                   value={model}
-                  onChange={(e) => setModel(e.target.value)}
+                  onChange={(e) => {
+                    userTouchedModelRef.current = true;
+                    setModel(e.target.value);
+                  }}
                   className="mt-1 w-full h-8 px-2 rounded-md bg-[#0A101D] border border-slate-700 text-slate-200 text-[11px]"
                 >
                   <option value="gemini-helium">gemini-helium</option>
@@ -418,28 +456,47 @@ export function AssistantPage() {
               ))
             )}
             {sending && (
-              <div className="rounded-xl p-4 bg-[#0A101D] border border-slate-800 mr-8 text-xs text-cyan-300">
-                Running prompt-injection guard, authorization filter, and hybrid retrieval...
+              <div className="rounded-xl p-4 bg-[#0A101D] border border-slate-800 mr-4 space-y-2">
+                <p className="text-[11px] font-medium text-cyan-300">
+                  {streamingText
+                    ? 'Streaming grounded response...'
+                    : 'Running prompt-injection guard, authorization filter, and hybrid retrieval...'}
+                </p>
+                {streamingText && (
+                  <div className="nexus-markdown text-sm text-slate-200">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamingText}</ReactMarkdown>
+                  </div>
+                )}
               </div>
             )}
             <div ref={chatEndRef} />
           </div>
 
-          <form onSubmit={handleSubmit} className="p-3.5 border-t border-slate-800 flex items-end gap-2.5">
-            <textarea
-              rows={2}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void sendQuery(prompt);
+          <form onSubmit={handleSubmit} className="p-3.5 border-t border-slate-800 space-y-2">
+            {activeConv && activeConv.messages.length > 0 && (
+              <p className="text-[11px] text-slate-500">
+                Multi-turn context active · Follow-up questions reference the previous turns in this thread.
+              </p>
+            )}
+            <div className="flex items-end gap-2.5">
+              <textarea
+                rows={2}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendQuery(prompt);
+                  }
+                }}
+                placeholder={
+                  activeConv && activeConv.messages.length > 0
+                    ? 'Ask a follow-up question or start a new topic...'
+                    : 'Ask a question grounded in your enterprise knowledge...'
                 }
-              }}
-              placeholder="Ask a question grounded in your enterprise knowledge..."
-              aria-label="Ask AI Assistant"
-              className="flex-1 rounded-lg bg-[#0A101D] border border-slate-700 p-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/60 resize-none"
-            />
+                aria-label="Ask AI Assistant"
+                className="flex-1 rounded-lg bg-[#0A101D] border border-slate-700 p-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/60 resize-none"
+              />
             <button
               type="submit"
               disabled={sending || !prompt.trim()}
@@ -449,6 +506,7 @@ export function AssistantPage() {
               <Send className="w-4 h-4" />
               <span className="hidden sm:inline text-xs">Send</span>
             </button>
+            </div>
           </form>
         </Panel>
 

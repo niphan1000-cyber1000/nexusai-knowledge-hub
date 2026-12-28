@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import type { AppMode, AuthMode, IntegrationStatus, User } from '../../shared/types';
+import type { AppMode, AuthMode, IntegrationStatus, User, WorkspaceDefaults } from '../../shared/types';
 import {
   ApiError,
   api,
@@ -8,6 +8,13 @@ import {
   setActiveSimulatedUserId,
   setDemoIdentityHeaderEnabled,
 } from '../services/api';
+import { setDisplayTimeZone } from '../components/ui/DataPrimitives';
+
+export interface SsoConfigState {
+  ssoConfigured: boolean;
+  providerName: string;
+  redirectUri: string;
+}
 
 interface AppContextValue {
   users: User[];
@@ -19,10 +26,14 @@ interface AppContextValue {
   liveAuthRequired: boolean;
   authError: string | null;
   authErrorCode: string | null;
+  ssoConfig: SsoConfigState | null;
   isSessionLoading: boolean;
+  signInWithSso: () => Promise<{ ok: boolean; error?: string }>;
   signInWithToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
-  signOut: () => void;
+  signOut: () => Promise<void>;
   workspaceName: string;
+  workspaceDescription: string;
+  workspaceDefaults: WorkspaceDefaults | null;
   integrations: IntegrationStatus | null;
   refreshContext: () => Promise<void>;
   toast: { message: string; tone: 'info' | 'success' | 'error' } | null;
@@ -43,8 +54,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [liveAuthRequired, setLiveAuthRequired] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
+  const [ssoConfig, setSsoConfig] = useState<SsoConfigState | null>(null);
   const [isSessionLoading, setIsSessionLoading] = useState<boolean>(true);
   const [workspaceName, setWorkspaceName] = useState<string>('Apex Global Technologies');
+  const [workspaceDescription, setWorkspaceDescription] = useState<string>('');
+  const [workspaceDefaults, setWorkspaceDefaults] = useState<WorkspaceDefaults | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [openAlertsCount, setOpenAlertsCount] = useState<number>(0);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
@@ -55,6 +69,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     window.setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
     }, 3600);
+  }, []);
+
+  const loadSsoConfig = useCallback(async () => {
+    try {
+      const cfg = await api.getAuthConfig();
+      setSsoConfig({
+        ssoConfigured: cfg.ssoConfigured,
+        providerName: cfg.providerName,
+        redirectUri: cfg.redirectUri,
+      });
+    } catch {
+      // Ignore auth config fetch failure on initial mount
+    }
   }, []);
 
   const refreshContext = useCallback(async () => {
@@ -68,6 +95,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setAuthMode('live-verified');
           setAllowDemoIdentitySwitch(false);
           setDemoIdentityHeaderEnabled(false);
+          void loadSsoConfig();
         }
       } catch {
         // Proceed to /api/session/me so explicit API errors surface normally.
@@ -83,6 +111,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setAuthError(null);
       setAuthErrorCode(null);
       setWorkspaceName(me.workspaceName);
+      setWorkspaceDescription(me.workspaceDescription ?? '');
+      setWorkspaceDefaults(me.workspaceDefaults ?? null);
+      setDisplayTimeZone(me.workspaceDefaults?.timezone);
       setIntegrations(me.integrations);
 
       if (me.allowDemoIdentitySwitch) {
@@ -124,15 +155,120 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setLiveAuthRequired(true);
         setAuthError(err.message);
         setAuthErrorCode(err.code);
+        void loadSsoConfig();
       }
     } finally {
       setIsSessionLoading(false);
     }
-  }, []);
+  }, [loadSsoConfig]);
 
   useEffect(() => {
     void refreshContext();
   }, [refreshContext]);
+
+  const signOut = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local client state even if cookie revocation request fails
+    }
+    clearAccessToken();
+    setVerifiedUser(null);
+    setUsers([]);
+    setOpenAlertsCount(0);
+    setPendingApprovalsCount(0);
+    if (appMode === 'LIVE') {
+      setLiveAuthRequired(true);
+      setAuthError('You have signed out. Sign in again to continue.');
+      setAuthErrorCode('SIGNED_OUT');
+    }
+    showToast('Signed out cleanly.', 'info');
+  }, [appMode, showToast]);
+
+  // Enforce workspace sessionTimeoutMinutes idle timeout in LIVE mode.
+  useEffect(() => {
+    if (appMode !== 'LIVE' || !verifiedUser || !workspaceDefaults?.sessionTimeoutMinutes) {
+      return;
+    }
+    const timeoutMs = Math.max(5, workspaceDefaults.sessionTimeoutMinutes) * 60_000;
+    let timerId = window.setTimeout(() => {
+      void signOut();
+      showToast('Session timed out due to inactivity.', 'info');
+    }, timeoutMs);
+
+    const resetTimer = () => {
+      window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        void signOut();
+        showToast('Session timed out due to inactivity.', 'info');
+      }, timeoutMs);
+    };
+
+    const events = ['mousedown', 'keydown', 'scroll', 'touchstart'] as const;
+    events.forEach((ev) => window.addEventListener(ev, resetTimer, { passive: true }));
+    return () => {
+      window.clearTimeout(timerId);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+    };
+  }, [appMode, verifiedUser, workspaceDefaults?.sessionTimeoutMinutes, signOut, showToast]);
+
+  const signInWithSso = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    setDemoIdentityHeaderEnabled(false);
+    clearAccessToken();
+    try {
+      const { url } = await api.getAuthUrl();
+      const popup = window.open(url, 'nexus_oidc_sso', 'width=520,height=680,menubar=no,toolbar=no');
+      if (!popup) {
+        return { ok: false, error: 'Popup was blocked by the browser. Allow popups for this site and try again.' };
+      }
+
+      const outcome = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        let settled = false;
+        const finish = (res: { ok: boolean; error?: string }) => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener('message', onMessage);
+          window.clearInterval(pollTimer);
+          resolve(res);
+        };
+
+        const onMessage = (event: MessageEvent) => {
+          if (event.origin !== window.location.origin) return;
+          if (event.source !== popup) return;
+          const data = event.data as { type?: string; error?: string } | null;
+          if (data?.type === 'OAUTH_AUTH_SUCCESS') {
+            finish({ ok: true });
+          } else if (data?.type === 'OAUTH_AUTH_ERROR') {
+            finish({ ok: false, error: data.error || 'Enterprise SSO authentication failed.' });
+          }
+        };
+
+        const pollTimer = window.setInterval(() => {
+          if (popup.closed) {
+            // Delay briefly so an immediately preceding postMessage settles first
+            window.setTimeout(() => {
+              finish({ ok: false, error: 'SSO sign-in window closed before completing authentication.' });
+            }, 300);
+          }
+        }, 400);
+
+        window.addEventListener('message', onMessage);
+      });
+
+      if (!outcome.ok) {
+        return outcome;
+      }
+
+      await refreshContext();
+      showToast('Signed in via Enterprise SSO.', 'success');
+      return { ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to start Enterprise SSO login.';
+      setAuthError(message);
+      setAuthErrorCode(err instanceof ApiError ? err.code : 'SSO_FAILED');
+      return { ok: false, error: message };
+    }
+  }, [refreshContext, showToast]);
 
   const signInWithToken = useCallback(
     async (token: string): Promise<{ ok: boolean; error?: string }> => {
@@ -145,7 +281,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         await api.getSessionMe();
         await refreshContext();
-        showToast('Signed in with verified LIVE session token.', 'success');
+        showToast('Signed in with verified Bearer token.', 'success');
         return { ok: true };
       } catch (err) {
         clearAccessToken();
@@ -158,20 +294,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [refreshContext, showToast],
   );
-
-  const signOut = useCallback(() => {
-    clearAccessToken();
-    setVerifiedUser(null);
-    setUsers([]);
-    setOpenAlertsCount(0);
-    setPendingApprovalsCount(0);
-    if (appMode === 'LIVE') {
-      setLiveAuthRequired(true);
-      setAuthError('You have signed out. Provide a verified OIDC token to continue.');
-      setAuthErrorCode('SIGNED_OUT');
-    }
-    showToast('Session token cleared.', 'info');
-  }, [appMode, showToast]);
 
   const setCurrentUserById = useCallback(
     (id: string) => {
@@ -206,10 +328,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         liveAuthRequired,
         authError,
         authErrorCode,
+        ssoConfig,
         isSessionLoading,
+        signInWithSso,
         signInWithToken,
         signOut,
         workspaceName,
+        workspaceDescription,
+        workspaceDefaults,
         integrations,
         refreshContext,
         toast,

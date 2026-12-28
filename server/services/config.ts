@@ -21,6 +21,11 @@ export interface RuntimeConfig {
   readonly oidcIssuer?: string;
   readonly oidcAudience?: string;
   readonly oidcJwksUri?: string;
+  readonly oidcClientId?: string;
+  readonly oidcClientSecret?: string;
+  readonly oidcAuthorizeUrl?: string;
+  readonly oidcTokenUrl?: string;
+  readonly oidcScope: string;
 }
 
 export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
@@ -33,7 +38,8 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const databaseUrl = overrides?.databaseUrl ?? (process.env.DATABASE_URL?.trim() || undefined);
 
   const rawTrustProxy = process.env.TRUST_PROXY?.trim();
-  let trustProxy: boolean | number = nodeEnv === 'production' ? 1 : false;
+  const hasCloudProxyUrl = Boolean(process.env.APP_URL?.trim() && process.env.APP_URL.trim() !== 'MY_APP_URL');
+  let trustProxy: boolean | number = nodeEnv === 'production' || hasCloudProxyUrl ? 1 : false;
   if (overrides?.trustProxy !== undefined) {
     trustProxy = overrides.trustProxy;
   } else if (rawTrustProxy) {
@@ -79,6 +85,11 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     oidcIssuer: overrides?.oidcIssuer ?? (process.env.OIDC_ISSUER?.trim() || undefined),
     oidcAudience: overrides?.oidcAudience ?? (process.env.OIDC_AUDIENCE?.trim() || undefined),
     oidcJwksUri: overrides?.oidcJwksUri ?? (process.env.OIDC_JWKS_URI?.trim() || undefined),
+    oidcClientId: overrides?.oidcClientId ?? (process.env.OIDC_CLIENT_ID?.trim() || undefined),
+    oidcClientSecret: overrides?.oidcClientSecret ?? (process.env.OIDC_CLIENT_SECRET?.trim() || undefined),
+    oidcAuthorizeUrl: overrides?.oidcAuthorizeUrl ?? (process.env.OIDC_AUTHORIZE_URL?.trim() || undefined),
+    oidcTokenUrl: overrides?.oidcTokenUrl ?? (process.env.OIDC_TOKEN_URL?.trim() || undefined),
+    oidcScope: overrides?.oidcScope ?? (process.env.OIDC_SCOPE?.trim() || 'openid profile email'),
   });
 }
 

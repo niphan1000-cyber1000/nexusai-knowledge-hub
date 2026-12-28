@@ -166,7 +166,10 @@ export class OidcJwtAuthProvider implements AuthProvider {
     return key ?? null;
   }
 
-  async verifyToken(token: string): Promise<Record<string, unknown> | null> {
+  async verifyToken(
+    token: string,
+    opts?: { expectedNonce?: string; allowedAudiences?: string[] },
+  ): Promise<Record<string, unknown> | null> {
     if (!this.isConfigured() || !this.issuer || !this.audience) return null;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -202,15 +205,17 @@ export class OidcJwtAuthProvider implements AuthProvider {
     const nowSec = Math.floor(Date.now() / 1000);
     if (typeof payload.iss !== 'string' || payload.iss !== this.issuer) return null;
 
+    const allowedAudiences = opts?.allowedAudiences?.length ? opts.allowedAudiences : [this.audience];
     const aud = payload.aud;
     const audOk =
-      (typeof aud === 'string' && aud === this.audience) ||
-      (Array.isArray(aud) && aud.includes(this.audience));
+      (typeof aud === 'string' && allowedAudiences.includes(aud)) ||
+      (Array.isArray(aud) && aud.some((item) => typeof item === 'string' && allowedAudiences.includes(item)));
     if (!audOk) return null;
 
     if (typeof payload.exp !== 'number' || payload.exp + this.clockSkewSeconds <= nowSec) return null;
     if (typeof payload.nbf === 'number' && payload.nbf - this.clockSkewSeconds > nowSec) return null;
     if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
+    if (opts?.expectedNonce && payload.nonce !== opts.expectedNonce) return null;
 
     return payload;
   }
@@ -259,13 +264,11 @@ export class OidcJwtAuthProvider implements AuthProvider {
     };
   }
 
-  async verifyRequest(req: Request): Promise<User | null> {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (!token) return null;
-
-    const claims = await this.verifyToken(token);
+  async verifyBearerToken(
+    token: string,
+    opts?: { expectedNonce?: string; allowedAudiences?: string[] },
+  ): Promise<User | null> {
+    const claims = await this.verifyToken(token, opts);
     if (!claims || !this.issuer) return null;
 
     // Always recompute role, maxClassification, and allowedDepartments from the token
@@ -294,6 +297,14 @@ export class OidcJwtAuthProvider implements AuthProvider {
       return { ...persisted, isSimulatedIdentity: false };
     }
     return userToPersist;
+  }
+
+  async verifyRequest(req: Request): Promise<User | null> {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (!token) return null;
+    return this.verifyBearerToken(token);
   }
 }
 

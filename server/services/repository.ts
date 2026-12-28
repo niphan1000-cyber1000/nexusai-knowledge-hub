@@ -9,6 +9,7 @@ import type {
   AppMode,
   ApplicationSettings,
   AuditEvent,
+  AuditLogQueryResult,
   Conversation,
   DocumentChunk,
   DocumentRecord,
@@ -39,8 +40,22 @@ import { applyAgentCancellation, applyApprovalDecision } from '../core/agentStat
 import { PostgresRepository, type PostgresRepositoryOptions } from './postgresRepository';
 
 export interface AuditEventInput extends Omit<AuditEvent, 'id' | 'timestamp' | 'correlationId' | 'sanitizedMetadata' | 'isDemoData'> {
+  timestamp?: string;
   correlationId?: string;
   metadata?: Record<string, unknown>;
+}
+
+export interface AuditLogQuery {
+  actor?: string;
+  action?: string;
+  resourceType?: string;
+  severity?: string;
+  outcome?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
 }
 
 export interface HybridDbSearchResult {
@@ -124,7 +139,9 @@ export interface KnowledgeRepository {
   listTraces(limit?: number): Promise<AIRequestTrace[]>;
   recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace>;
   listAuditLogs(limit?: number): Promise<AuditEvent[]>;
+  queryAuditLogs(query: AuditLogQuery): Promise<AuditLogQueryResult>;
   recordAudit(event: AuditEventInput): Promise<AuditEvent>;
+  purgeExpiredRecords(retentionDays: number): Promise<{ deletedAuditLogs: number; deletedTraces: number; deletedConversations: number }>;
 }
 
 export class DemoRepository implements KnowledgeRepository {
@@ -445,10 +462,70 @@ export class DemoRepository implements KnowledgeRepository {
     return this.auditLogs.slice(0, safeLimit);
   }
 
+  async queryAuditLogs(query: AuditLogQuery): Promise<AuditLogQueryResult> {
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(query.limit ?? 100)));
+    const safeOffset = Math.max(0, Math.floor(query.offset ?? 0));
+    let filtered = this.auditLogs;
+
+    if (query.actor?.trim()) {
+      const a = query.actor.trim().toLowerCase();
+      filtered = filtered.filter((l) => l.actor.toLowerCase().includes(a));
+    }
+    if (query.action?.trim() && query.action !== 'All') {
+      const act = query.action.trim().toLowerCase();
+      filtered = filtered.filter((l) => l.action.toLowerCase().includes(act));
+    }
+    if (query.resourceType && query.resourceType !== 'All') {
+      filtered = filtered.filter((l) => l.resourceType === query.resourceType);
+    }
+    if (query.severity && query.severity !== 'All') {
+      filtered = filtered.filter((l) => l.severity === query.severity);
+    }
+    if (query.outcome && query.outcome !== 'All') {
+      filtered = filtered.filter((l) => l.outcome === query.outcome);
+    }
+    if (query.from) {
+      const fromMs = Date.parse(query.from);
+      if (!Number.isNaN(fromMs)) {
+        filtered = filtered.filter((l) => Date.parse(l.timestamp) >= fromMs);
+      }
+    }
+    if (query.to) {
+      const toMs = Date.parse(query.to);
+      if (!Number.isNaN(toMs)) {
+        filtered = filtered.filter((l) => Date.parse(l.timestamp) <= toMs);
+      }
+    }
+    if (query.q?.trim()) {
+      const needle = query.q.trim().toLowerCase();
+      filtered = filtered.filter(
+        (l) =>
+          l.action.toLowerCase().includes(needle) ||
+          l.actor.toLowerCase().includes(needle) ||
+          l.actorRole.toLowerCase().includes(needle) ||
+          l.resourceType.toLowerCase().includes(needle) ||
+          l.resourceId.toLowerCase().includes(needle) ||
+          l.correlationId.toLowerCase().includes(needle) ||
+          JSON.stringify(l.sanitizedMetadata).toLowerCase().includes(needle),
+      );
+    }
+
+    const total = filtered.length;
+    const sorted = [...filtered].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    const logs = sorted.slice(safeOffset, safeOffset + safeLimit);
+    return {
+      logs,
+      total,
+      limit: safeLimit,
+      offset: safeOffset,
+      hasMore: safeOffset + logs.length < total,
+    };
+  }
+
   async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
     const created: AuditEvent = {
       id: `aud-${crypto.randomUUID()}`,
-      timestamp: new Date().toISOString(),
+      timestamp: event.timestamp ?? new Date().toISOString(),
       actor: event.actor,
       actorRole: event.actorRole,
       action: event.action,
@@ -461,8 +538,28 @@ export class DemoRepository implements KnowledgeRepository {
       isDemoData: this.settings.general.appMode === 'DEMO',
     };
     this.auditLogs.unshift(created);
-    if (this.auditLogs.length > 2000) this.auditLogs.length = 2000;
+    if (this.auditLogs.length > 10000) this.auditLogs.length = 10000;
     return created;
+  }
+
+  async purgeExpiredRecords(retentionDays: number): Promise<{
+    deletedAuditLogs: number;
+    deletedTraces: number;
+    deletedConversations: number;
+  }> {
+    const safeDays = Math.max(7, Math.min(3650, Math.floor(retentionDays)));
+    const cutoffMs = Date.now() - safeDays * 86_400_000;
+    const beforeAudits = this.auditLogs.length;
+    this.auditLogs = this.auditLogs.filter((l) => Date.parse(l.timestamp) >= cutoffMs);
+    const beforeTraces = this.traces.length;
+    this.traces = this.traces.filter((t) => Date.parse(t.timestamp) >= cutoffMs);
+    const beforeConvs = this.conversations.length;
+    this.conversations = this.conversations.filter((c) => Date.parse(c.updatedAt) >= cutoffMs);
+    return {
+      deletedAuditLogs: beforeAudits - this.auditLogs.length,
+      deletedTraces: beforeTraces - this.traces.length,
+      deletedConversations: beforeConvs - this.conversations.length,
+    };
   }
 }
 

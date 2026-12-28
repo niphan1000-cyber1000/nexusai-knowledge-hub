@@ -8,7 +8,7 @@ import type {
   AgentExecution,
   AgentId,
   ApplicationSettings,
-  AuditEvent,
+  AuditLogQueryResult,
   ChatMessage,
   Conversation,
   DataClassification,
@@ -39,44 +39,21 @@ export class ApiError extends Error {
   }
 }
 
-const LIVE_TOKEN_STORAGE_KEY = 'nexus_live_access_token';
 let activeDemoUserId = 'user-admin';
 let demoIdentityHeaderEnabled = true;
+// Optional developer/service Bearer token kept strictly in JS memory (never localStorage/sessionStorage).
 let liveAccessToken: string | null = null;
 
-function readStoredToken(): string | null {
-  if (liveAccessToken) return liveAccessToken;
-  try {
-    const val = typeof window !== 'undefined' ? window.sessionStorage.getItem(LIVE_TOKEN_STORAGE_KEY) : null;
-    if (val && val.trim()) {
-      liveAccessToken = val.trim();
-      return liveAccessToken;
-    }
-  } catch {
-    // Ignore storage access errors in restricted iframes.
-  }
-  return null;
-}
-
 export function setAccessToken(token: string | null) {
-  const cleaned = token?.trim() || null;
-  liveAccessToken = cleaned;
-  try {
-    if (typeof window !== 'undefined') {
-      if (cleaned) window.sessionStorage.setItem(LIVE_TOKEN_STORAGE_KEY, cleaned);
-      else window.sessionStorage.removeItem(LIVE_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors.
-  }
+  liveAccessToken = token?.trim() || null;
 }
 
 export function getAccessToken(): string | null {
-  return readStoredToken();
+  return liveAccessToken;
 }
 
 export function clearAccessToken() {
-  setAccessToken(null);
+  liveAccessToken = null;
 }
 
 export function setActiveSimulatedUserId(id: string) {
@@ -91,21 +68,27 @@ export function setDemoIdentityHeaderEnabled(enabled: boolean) {
   demoIdentityHeaderEnabled = enabled;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+    'X-Requested-With': 'NexusAI-Client',
+    ...((extra as Record<string, string> | undefined) ?? {}),
   };
-  const token = readStoredToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (liveAccessToken) {
+    headers.Authorization = `Bearer ${liveAccessToken}`;
   } else if (demoIdentityHeaderEnabled && activeDemoUserId) {
     // Simulated identity header is attached ONLY when operating in DEMO mode without a verified Bearer token.
     headers['X-Nexus-User-Id'] = activeDemoUserId;
   }
+  return headers;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = buildAuthHeaders(init?.headers);
 
   const res = await fetch(path, {
     ...init,
+    credentials: 'include',
     headers,
   });
   const text = await res.text();
@@ -128,8 +111,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return json as T;
 }
 
+export type ChatStreamEvent =
+  | { type: 'meta'; conversationId: string; streaming: boolean }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; conversation: Conversation; assistantMessage: ChatMessage };
+
 export const api = {
   getLiveHealth: () => request<{ status: string; timestamp: string; mode: 'DEMO' | 'LIVE' }>('/api/health/live'),
+  getAuthConfig: () => request<{ mode: 'DEMO' | 'LIVE'; ssoConfigured: boolean; providerName: string; redirectUri: string }>('/api/auth/config'),
+  getAuthUrl: () => request<{ url: string }>('/api/auth/url'),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   getUsers: () => request<{ users: User[]; note: string; isSimulatedCatalog?: boolean }>('/api/session/users'),
   getSessionMe: () => request<SessionContext>('/api/session/me'),
   getHealth: () => request<{ status: string; mode: string; missingRequirements?: string[]; integrations: IntegrationStatus }>('/api/health/ready'),
@@ -223,6 +214,109 @@ export const api = {
     searchMode: SearchMode;
     topK: number;
   }) => request<{ conversation: Conversation; assistantMessage: ChatMessage }>('/api/chat/query', { method: 'POST', body: JSON.stringify(body) }),
+  sendChatQueryStream: async (
+    body: {
+      conversationId?: string;
+      query: string;
+      knowledgeBaseId: string;
+      departmentFilter: Department | 'All';
+      model: string;
+      searchMode: SearchMode;
+      topK: number;
+    },
+    onEvent: (event: ChatStreamEvent) => void,
+  ): Promise<{ conversation: Conversation; assistantMessage: ChatMessage }> => {
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      let errObj: { message?: string; code?: string } | undefined;
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string; code?: string } };
+        errObj = parsed.error;
+      } catch {
+        // Ignore parse error
+      }
+      throw new ApiError(
+        errObj?.message || `Streaming request failed (${res.status}).`,
+        res.status,
+        errObj?.code || `HTTP_${res.status}`,
+      );
+    }
+
+    if (!res.body) {
+      throw new ApiError('Response body stream unavailable.', 500, 'STREAM_UNAVAILABLE');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalPayload: { conversation: Conversation; assistantMessage: ChatMessage } | null = null;
+
+    const processBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      if (eventName === 'error') {
+        throw new ApiError(
+          typeof parsed.message === 'string' ? parsed.message : 'Streaming failed.',
+          500,
+          typeof parsed.code === 'string' ? parsed.code : 'STREAM_ERROR',
+        );
+      }
+      if (eventName === 'meta') {
+        onEvent({
+          type: 'meta',
+          conversationId: String(parsed.conversationId ?? ''),
+          streaming: Boolean(parsed.streaming),
+        });
+      } else if (eventName === 'delta') {
+        onEvent({ type: 'delta', text: String(parsed.text ?? '') });
+      } else if (eventName === 'done') {
+        finalPayload = parsed as unknown as { conversation: Conversation; assistantMessage: ChatMessage };
+        onEvent({ type: 'done', ...finalPayload });
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+      } else if (done) {
+        buffer += decoder.decode();
+      }
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const chunk = buffer.slice(0, boundary).trim();
+        buffer = buffer.slice(boundary + 2);
+        if (chunk) processBlock(chunk);
+        boundary = buffer.indexOf('\n\n');
+      }
+      if (done) {
+        if (buffer.trim()) processBlock(buffer.trim());
+        break;
+      }
+    }
+
+    if (!finalPayload) {
+      throw new ApiError('Stream ended before completion payload arrived.', 500, 'STREAM_INCOMPLETE');
+    }
+    return finalPayload;
+  },
   sendFeedback: (conversationId: string, messageId: string, feedback: 'up' | 'down' | null) =>
     request<{ message: ChatMessage }>(`/api/conversations/${conversationId}/messages/${messageId}/feedback`, {
       method: 'POST',
@@ -298,7 +392,18 @@ export const api = {
       overallRisk: string;
     }>('/api/governance/scan', { method: 'POST', body: JSON.stringify({ text }) }),
 
-  getAuditLogs: (params?: { actor?: string; action?: string; resourceType?: string; severity?: string; outcome?: string; q?: string }) => {
+  getAuditLogs: (params?: {
+    actor?: string;
+    action?: string;
+    resourceType?: string;
+    severity?: string;
+    outcome?: string;
+    q?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.actor) qs.set('actor', params.actor);
     if (params?.action) qs.set('action', params.action);
@@ -306,7 +411,13 @@ export const api = {
     if (params?.severity) qs.set('severity', params.severity);
     if (params?.outcome) qs.set('outcome', params.outcome);
     if (params?.q) qs.set('q', params.q);
-    return request<{ logs: AuditEvent[] }>(`/api/audit-logs?${qs.toString()}`);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+    if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+    return request<AuditLogQueryResult & { totalReturned?: number; possiblyTruncated?: boolean }>(
+      `/api/audit-logs?${qs.toString()}`,
+    );
   },
 
   getSettings: () => request<{ settings: ApplicationSettings; integrations: IntegrationStatus }>('/api/settings'),

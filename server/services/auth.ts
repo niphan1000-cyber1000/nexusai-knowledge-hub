@@ -7,10 +7,16 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { AppMode, AuthMode, IntegrationCheck, User } from '../../shared/types';
 import { hasPermission, type Permission } from '../core/security';
 
+export interface TokenVerifyOptions {
+  expectedNonce?: string;
+  allowedAudiences?: string[];
+}
+
 export interface AuthProvider {
   readonly name: string;
   isConfigured(): boolean;
   verifyRequest(req: Request): Promise<User | null>;
+  verifyBearerToken?(token: string, options?: TokenVerifyOptions): Promise<User | null>;
   checkHealth(): Promise<IntegrationCheck>;
 }
 
@@ -67,7 +73,11 @@ export interface CreateAuthMiddlewareOptions {
   allowDemoIdentity: boolean;
   lookupDemoUser: (id: string) => User | null | Promise<User | null>;
   liveAuthProvider: AuthProvider;
+  resolveCookieSessionToken?: (req: Request) => Promise<string | null> | string | null;
+  validateCookieMutationOrigin?: (req: Request) => boolean;
 }
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): RequestHandler {
   return async (req: Request, res: Response, next: NextFunction) => {
@@ -85,7 +95,10 @@ export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): Requ
         return;
       }
 
-      if (typeof req.headers['x-nexus-user-id'] === 'string' && !req.headers.authorization) {
+      const hasBearer =
+        typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+
+      if (typeof req.headers['x-nexus-user-id'] === 'string' && !hasBearer) {
         sendAuthError(
           res,
           401,
@@ -96,8 +109,32 @@ export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): Requ
       }
 
       let verified: User | null = null;
+      let usedCookieSession = false;
       try {
-        verified = await options.liveAuthProvider.verifyRequest(req);
+        if (hasBearer) {
+          verified = await options.liveAuthProvider.verifyRequest(req);
+        } else if (options.resolveCookieSessionToken && options.liveAuthProvider.verifyBearerToken) {
+          const sessionToken = await options.resolveCookieSessionToken(req);
+          if (sessionToken) {
+            usedCookieSession = true;
+            if (
+              MUTATING_METHODS.has(req.method.toUpperCase()) &&
+              options.validateCookieMutationOrigin &&
+              !options.validateCookieMutationOrigin(req)
+            ) {
+              sendAuthError(
+                res,
+                403,
+                'CSRF_ORIGIN_REJECTED',
+                'Cross-origin cookie-authenticated mutations are forbidden.',
+              );
+              return;
+            }
+            verified = await options.liveAuthProvider.verifyBearerToken(sessionToken);
+          }
+        } else {
+          verified = await options.liveAuthProvider.verifyRequest(req);
+        }
       } catch (err) {
         const status = (err as { status?: number }).status;
         const code = (err as { code?: string }).code;
@@ -110,7 +147,14 @@ export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): Requ
       }
 
       if (!verified) {
-        sendAuthError(res, 401, 'UNAUTHENTICATED', 'Valid authentication credentials are required in LIVE mode.');
+        sendAuthError(
+          res,
+          401,
+          'UNAUTHENTICATED',
+          usedCookieSession
+            ? 'Your enterprise SSO session expired or is no longer authorized. Please sign in again.'
+            : 'Valid authentication credentials are required in LIVE mode.',
+        );
         return;
       }
 

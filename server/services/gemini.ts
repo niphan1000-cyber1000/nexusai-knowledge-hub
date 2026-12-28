@@ -45,12 +45,34 @@ export interface GeminiGenerationResult {
   latencyMs: number;
 }
 
+function extractTextFromInteractionSteps(steps: unknown): string {
+  if (!Array.isArray(steps)) return '';
+  const parts: string[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const s = step as { type?: string; content?: Array<{ type?: string; text?: string }>; text?: string };
+    if (s.type === 'user_input' || s.type === 'thought') continue;
+    if (typeof s.text === 'string' && s.text) {
+      parts.push(s.text);
+    } else if (Array.isArray(s.content)) {
+      for (const block of s.content) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          parts.push(block.text);
+        }
+      }
+    }
+  }
+  return parts.join('').trim();
+}
+
 export async function generateGroundedResponse(params: {
   model: string;
   systemInstruction: string;
   prompt: string;
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   maxOutputTokens?: number;
+  timeoutMs?: number;
+  noRetry?: boolean;
 }): Promise<GeminiGenerationResult> {
   const ai = getClient();
   const started = Date.now();
@@ -62,20 +84,118 @@ export async function generateGroundedResponse(params: {
     thinkingLevel = 'low';
   }
 
-  const interaction = await ai.interactions.create({
-    model,
-    input: params.prompt,
-    system_instruction: params.systemInstruction,
-    generation_config: {
-      thinking_level: thinkingLevel,
-      ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+  const interaction = await ai.interactions.create(
+    {
+      model,
+      input: params.prompt,
+      system_instruction: params.systemInstruction,
+      generation_config: {
+        thinking_level: thinkingLevel,
+        ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+      },
+      store: false,
     },
-    store: false,
-  });
+    {
+      timeout_ms: params.timeoutMs ?? 30_000,
+      ...(params.noRetry ? { retries: { strategy: 'none' as const } } : {}),
+    },
+  );
 
-  const text = interaction.output_text?.trim() ?? '';
+  const text = interaction.output_text?.trim() || extractTextFromInteractionSteps(interaction.steps);
+  if (!text) {
+    throw makeGeminiError('Gemini returned an empty response.', 'GEMINI_EMPTY_RESPONSE', 502);
+  }
   const latencyMs = Date.now() - started;
 
+  return {
+    text,
+    model,
+    inputTokens: Math.ceil((params.prompt.length + params.systemInstruction.length) / 4),
+    outputTokens: Math.ceil(text.length / 4),
+    latencyMs,
+  };
+}
+
+export async function streamGroundedResponse(
+  params: {
+    model: string;
+    systemInstruction: string;
+    prompt: string;
+    thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+    maxOutputTokens?: number;
+    timeoutMs?: number;
+    noRetry?: boolean;
+  },
+  onChunk: (delta: string) => void,
+): Promise<GeminiGenerationResult> {
+  const ai = getClient();
+  const started = Date.now();
+  const allowedModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon']);
+  const model = allowedModels.has(params.model) ? params.model : 'gemini-helium';
+
+  let thinkingLevel = params.thinkingLevel ?? 'low';
+  if (model === 'gemini-4-neon' && thinkingLevel === 'minimal') {
+    thinkingLevel = 'low';
+  }
+
+  const stream = await ai.interactions.create(
+    {
+      model,
+      input: params.prompt,
+      system_instruction: params.systemInstruction,
+      generation_config: {
+        thinking_level: thinkingLevel,
+        ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+      },
+      store: false,
+      stream: true,
+    },
+    {
+      timeout_ms: params.timeoutMs ?? 30_000,
+      ...(params.noRetry ? { retries: { strategy: 'none' as const } } : {}),
+    },
+  );
+
+  let fullText = '';
+  for await (const chunk of stream as AsyncIterable<{
+    event_type?: string;
+    error?: { message?: string; code?: string };
+    delta?: { type?: string; text?: string };
+    interaction?: { steps?: unknown };
+    text?: string;
+  }>) {
+    if (chunk.event_type === 'error') {
+      throw makeGeminiError(
+        chunk.error?.message || 'Gemini streaming service unavailable.',
+        chunk.error?.code || 'GEMINI_STREAM_ERROR',
+        503,
+      );
+    }
+
+    const deltaText =
+      (chunk.delta?.type === 'text' ? chunk.delta.text : undefined) ??
+      (typeof chunk.text === 'string' ? chunk.text : undefined) ??
+      '';
+    if (deltaText) {
+      fullText += deltaText;
+      onChunk(deltaText);
+      continue;
+    }
+
+    if (chunk.event_type === 'interaction.completed' && !fullText.trim()) {
+      const completedText = extractTextFromInteractionSteps(chunk.interaction?.steps);
+      if (completedText) {
+        fullText = completedText;
+        onChunk(completedText);
+      }
+    }
+  }
+
+  const text = fullText.trim();
+  if (!text) {
+    throw makeGeminiError('Gemini stream completed with empty text output.', 'GEMINI_EMPTY_RESPONSE', 502);
+  }
+  const latencyMs = Date.now() - started;
   return {
     text,
     model,

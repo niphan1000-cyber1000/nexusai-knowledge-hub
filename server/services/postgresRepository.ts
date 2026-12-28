@@ -14,6 +14,7 @@ import type {
   AgentExecution,
   ApplicationSettings,
   AuditEvent,
+  AuditLogQueryResult,
   Citation,
   Conversation,
   DataClassification,
@@ -38,7 +39,7 @@ import {
   type PoolLike,
   verifyDatabaseSchema,
 } from './migrations';
-import type { AuditEventInput, HybridDbSearchResult, KnowledgeRepository } from './repository';
+import type { AuditEventInput, AuditLogQuery, HybridDbSearchResult, KnowledgeRepository } from './repository';
 
 export interface PostgresRepositoryOptions {
   databaseUrl?: string;
@@ -1744,6 +1745,69 @@ export class PostgresRepository implements KnowledgeRepository {
     return res.rows.map(mapAuditRow);
   }
 
+  async queryAuditLogs(query: AuditLogQuery): Promise<AuditLogQueryResult> {
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(query.limit ?? 100)));
+    const safeOffset = Math.max(0, Math.floor(query.offset ?? 0));
+    const where: string[] = ['is_demo_data = FALSE'];
+    const values: unknown[] = [];
+    const bind = (val: unknown) => {
+      values.push(val);
+      return `$${values.length}`;
+    };
+
+    if (query.actor?.trim()) {
+      const pActor = bind(`%${escapeLikePattern(query.actor.trim())}%`);
+      where.push(`actor ILIKE ${pActor} ESCAPE '\\'`);
+    }
+    if (query.action?.trim() && query.action !== 'All') {
+      const pAction = bind(`%${escapeLikePattern(query.action.trim())}%`);
+      where.push(`action ILIKE ${pAction} ESCAPE '\\'`);
+    }
+    if (query.resourceType && query.resourceType !== 'All') {
+      where.push(`resource_type = ${bind(query.resourceType)}`);
+    }
+    if (query.severity && query.severity !== 'All') {
+      where.push(`severity = ${bind(query.severity)}`);
+    }
+    if (query.outcome && query.outcome !== 'All') {
+      where.push(`outcome = ${bind(query.outcome)}`);
+    }
+    if (query.from && !Number.isNaN(Date.parse(query.from))) {
+      where.push(`timestamp >= ${bind(new Date(query.from).toISOString())}::timestamptz`);
+    }
+    if (query.to && !Number.isNaN(Date.parse(query.to))) {
+      where.push(`timestamp <= ${bind(new Date(query.to).toISOString())}::timestamptz`);
+    }
+    if (query.q?.trim()) {
+      const pSearch = bind(`%${escapeLikePattern(query.q.trim())}%`);
+      where.push(
+        `(action ILIKE ${pSearch} ESCAPE '\\' OR actor ILIKE ${pSearch} ESCAPE '\\' OR actor_role ILIKE ${pSearch} ESCAPE '\\' OR resource_type ILIKE ${pSearch} ESCAPE '\\' OR resource_id ILIKE ${pSearch} ESCAPE '\\' OR correlation_id ILIKE ${pSearch} ESCAPE '\\' OR sanitized_metadata::text ILIKE ${pSearch} ESCAPE '\\')`,
+      );
+    }
+
+    const whereSql = where.join(' AND ');
+    const countRes = await this.runQuery<{ total: string }>(
+      `SELECT COUNT(*)::text AS total FROM audit_events WHERE ${whereSql}`,
+      values,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const pLimit = bind(safeLimit);
+    const pOffset = bind(safeOffset);
+    const rowsRes = await this.runQuery(
+      `SELECT * FROM audit_events WHERE ${whereSql} ORDER BY timestamp DESC LIMIT ${pLimit} OFFSET ${pOffset}`,
+      values,
+    );
+    const logs = rowsRes.rows.map(mapAuditRow);
+    return {
+      logs,
+      total,
+      limit: safeLimit,
+      offset: safeOffset,
+      hasMore: safeOffset + logs.length < total,
+    };
+  }
+
   async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
     const id = `aud-${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
@@ -1770,5 +1834,33 @@ export class PostgresRepository implements KnowledgeRepository {
       ],
     );
     return mapAuditRow(res.rows[0]);
+  }
+
+  async purgeExpiredRecords(retentionDays: number): Promise<{
+    deletedAuditLogs: number;
+    deletedTraces: number;
+    deletedConversations: number;
+  }> {
+    const safeDays = Math.max(7, Math.min(3650, Math.floor(retentionDays)));
+    const cutoffIso = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+    return this.withTransaction(async (client) => {
+      const aRes = await client.query(
+        'DELETE FROM audit_events WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
+        [cutoffIso],
+      );
+      const tRes = await client.query(
+        'DELETE FROM ai_traces WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
+        [cutoffIso],
+      );
+      const cRes = await client.query(
+        'DELETE FROM conversations WHERE is_demo_data = FALSE AND updated_at < $1::timestamptz',
+        [cutoffIso],
+      );
+      return {
+        deletedAuditLogs: aRes.rowCount ?? 0,
+        deletedTraces: tRes.rowCount ?? 0,
+        deletedConversations: cRes.rowCount ?? 0,
+      };
+    });
   }
 }

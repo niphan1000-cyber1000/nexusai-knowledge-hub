@@ -12,29 +12,53 @@ import {
   toneForStatus,
 } from '../components/ui/DataPrimitives';
 
+const PAGE_SIZE = 50;
+
 export function AuditLogsPage() {
   const [logs, setLogs] = useState<AuditEvent[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [q, setQ] = useState('');
   const [resourceType, setResourceType] = useState('All');
   const [severity, setSeverity] = useState('All');
   const [outcome, setOutcome] = useState('All');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
   const [selected, setSelected] = useState<AuditEvent | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const load = async () => {
+  const buildFilterParams = (offset = 0) => ({
+    q,
+    resourceType,
+    severity,
+    outcome,
+    from: fromDate ? new Date(`${fromDate}T00:00:00`).toISOString() : undefined,
+    to: toDate ? new Date(`${toDate}T23:59:59.999`).toISOString() : undefined,
+    limit: PAGE_SIZE,
+    offset,
+  });
+
+  const load = async (append = false) => {
     setErrorMsg(null);
+    if (append) setLoadingMore(true);
     try {
-      const res = await api.getAuditLogs({ q, resourceType, severity, outcome });
-      setLogs(res.logs);
+      const nextOffset = append ? logs.length : 0;
+      const res = await api.getAuditLogs(buildFilterParams(nextOffset));
+      setLogs((prev) => (append ? [...prev, ...res.logs] : res.logs));
+      setTotal(res.total);
+      setHasMore(res.hasMore);
     } catch (err) {
-      setLogs([]);
+      if (!append) setLogs([]);
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load audit logs.');
+    } finally {
+      setLoadingMore(false);
     }
   };
 
   useEffect(() => {
-    void load();
-  }, [resourceType, severity, outcome]);
+    void load(false);
+  }, [resourceType, severity, outcome, fromDate, toDate]);
 
   const exportCsv = () => {
     const header = 'EventID,Timestamp,Actor,Role,Action,ResourceType,ResourceID,Severity,Outcome,CorrelationID';
@@ -65,7 +89,7 @@ export function AuditLogsPage() {
     <div className="space-y-6">
       <PageHeader
         title="Audit Logs"
-        subtitle="Sanitized, searchable record of administrative actions, document ingestion, agent approvals, and guardrail events."
+        subtitle="Sanitized, full-history searchable record of administrative actions, authentication, ingestion, agent approvals, and guardrail events."
         actions={
           <button
             type="button"
@@ -84,16 +108,19 @@ export function AuditLogsPage() {
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void load()}
-            placeholder="Search actor, action, resource, correlation ID..."
+            onKeyDown={(e) => e.key === 'Enter' && void load(false)}
+            placeholder="Search actor, action, resource, metadata..."
             aria-label="Search audit logs"
             className="w-full h-9 pl-9 pr-3 rounded-lg bg-[#0D1424] border border-slate-800 text-xs text-slate-100"
           />
         </div>
         <select value={resourceType} onChange={(e) => setResourceType(e.target.value)} aria-label="Resource filter" className="h-9 px-3 rounded-lg bg-[#0D1424] border border-slate-800 text-xs text-slate-200">
           <option value="All">All Resources</option>
+          <option value="Auth">Auth</option>
           <option value="Document">Document</option>
           <option value="KnowledgeBase">KnowledgeBase</option>
+          <option value="Conversation">Conversation</option>
+          <option value="Search">Search</option>
           <option value="AgentExecution">AgentExecution</option>
           <option value="GovernanceFinding">GovernanceFinding</option>
           <option value="EvaluationRun">EvaluationRun</option>
@@ -114,9 +141,30 @@ export function AuditLogsPage() {
           <option value="Failed">Failed</option>
           <option value="Pending">Pending</option>
         </select>
-        <button type="button" onClick={() => void load()} className="h-9 px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer">
+        <input
+          type="date"
+          value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)}
+          aria-label="From date"
+          className="h-9 px-2.5 rounded-lg bg-[#0D1424] border border-slate-800 text-xs text-slate-200"
+        />
+        <input
+          type="date"
+          value={toDate}
+          onChange={(e) => setToDate(e.target.value)}
+          aria-label="To date"
+          className="h-9 px-2.5 rounded-lg bg-[#0D1424] border border-slate-800 text-xs text-slate-200"
+        />
+        <button type="button" onClick={() => void load(false)} className="h-9 px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer">
           Apply
         </button>
+      </div>
+
+      <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+        <span>
+          Showing <strong className="font-mono text-slate-200">{logs.length}</strong> of{' '}
+          <strong className="font-mono text-slate-200">{total}</strong> matching events
+        </span>
       </div>
 
       <Panel className="overflow-hidden">
@@ -149,6 +197,19 @@ export function AuditLogsPage() {
           </table>
         </div>
       </Panel>
+
+      {hasMore && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => void load(true)}
+            disabled={loadingMore}
+            className="px-5 py-2 rounded-lg bg-[#0D1424] border border-slate-700 hover:border-cyan-500/50 text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+          >
+            {loadingMore ? 'Loading more...' : `Load More (${total - logs.length} remaining)`}
+          </button>
+        </div>
+      )}
 
       <SideDrawer
         open={Boolean(selected)}

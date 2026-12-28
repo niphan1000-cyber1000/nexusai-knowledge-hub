@@ -21,6 +21,7 @@ import {
   buildDemoEmbeddingVector,
 } from '../core/retrieval';
 import type { IntegrationCheck, User } from '../../shared/types';
+import { clearAllOidcTestStores } from '../services/oidcSession';
 
 const liveAdmin: User = {
   id: 'live-admin',
@@ -1572,3 +1573,469 @@ test('GET /api/dashboard/overview filters evaluation runs using the same authori
     await srv.close();
   }
 });
+
+test('OIDC interactive PKCE popup SSO issues HttpOnly session cookie, enforces CSRF Origin, respects logout, and fails closed when unconfigured', async () => {
+  clearAllOidcTestStores();
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicJwk = {
+    ...(publicKey.export({ format: 'jwk' }) as JwkKey),
+    kid: 'sso-key-1',
+    use: 'sig',
+    alg: 'RS256',
+  };
+  const issuer = 'https://login.example.com/tenant/v2.0';
+  const audience = 'api://nexusai-knowledge-hub';
+  const clientId = 'nexus-web-client';
+  const storedUsers = new Map<string, User>();
+
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: 'https://login.example.com/tenant/discovery/v2.0/keys',
+    roleClaim: 'roles',
+    roleMappings: [
+      { claimValue: 'Nexus.Admin', role: 'Platform Administrator', maxClassification: 'Restricted' },
+    ],
+    fetchJwks: async () => ({ keys: [publicJwk] }),
+    resolveUser: async (_iss, sub) => storedUsers.get(sub) ?? null,
+    upsertUser: async (user, externalSubject) => {
+      storedUsers.set(externalSubject, user);
+      return user;
+    },
+  });
+
+  // Missing OIDC_CLIENT_ID reports ssoConfigured: false and returns 503 on /api/auth/url
+  const unconfiguredSsoSrv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '', oidcClientId: '' },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+  try {
+    const cfgRes = await fetch(`${unconfiguredSsoSrv.baseUrl}/api/auth/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = await cfgRes.json();
+    assert.equal(cfgBody.ssoConfigured, false);
+
+    const urlRes = await fetch(`${unconfiguredSsoSrv.baseUrl}/api/auth/url`);
+    assert.equal(urlRes.status, 503);
+  } finally {
+    await unconfiguredSsoSrv.close();
+  }
+
+  let capturedCodeVerifier = '';
+  let issuedNonce = '';
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+    },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    fetchOidcDiscovery: async () => ({
+      authorization_endpoint: 'https://login.example.com/tenant/oauth2/v2.0/authorize',
+      token_endpoint: 'https://login.example.com/tenant/oauth2/v2.0/token',
+    }),
+    exchangeOidcCode: async ({ codeVerifier }) => {
+      capturedCodeVerifier = codeVerifier;
+      const now = Math.floor(Date.now() / 1000);
+      const idToken = signRs256Jwt(
+        {
+          iss: issuer,
+          aud: clientId,
+          sub: 'entra-user-sso-1',
+          nonce: issuedNonce,
+          exp: now + 300,
+          email: 'sso.admin@apex.example',
+          name: 'SSO Admin',
+          roles: ['Nexus.Admin'],
+        },
+        privateKey,
+        { kid: 'sso-key-1' },
+      );
+      const accessToken = signRs256Jwt(
+        {
+          iss: issuer,
+          aud: audience,
+          sub: 'entra-user-sso-1',
+          exp: now + 300,
+          email: 'sso.admin@apex.example',
+          name: 'SSO Admin',
+          roles: ['Nexus.Admin'],
+        },
+        privateKey,
+        { kid: 'sso-key-1' },
+      );
+      return { id_token: idToken, access_token: accessToken };
+    },
+  });
+
+  try {
+    const authUrlRes = await fetch(`${srv.baseUrl}/api/auth/url`);
+    assert.equal(authUrlRes.status, 200);
+    const { url } = await authUrlRes.json();
+    const parsedUrl = new URL(url);
+    assert.equal(parsedUrl.searchParams.get('client_id'), clientId);
+    assert.equal(parsedUrl.searchParams.get('code_challenge_method'), 'S256');
+    const state = parsedUrl.searchParams.get('state')!;
+    issuedNonce = parsedUrl.searchParams.get('nonce')!;
+    const expectedChallenge = crypto.createHash('sha256').update(capturedCodeVerifier || '', 'utf8').digest('base64url');
+    assert.ok(state);
+    assert.ok(issuedNonce);
+    assert.ok(parsedUrl.searchParams.get('code_challenge'));
+
+    const stateSetCookie = authUrlRes.headers.get('set-cookie') ?? '';
+    const stateCookiePair = stateSetCookie.split(';')[0];
+    assert.ok(stateCookiePair.startsWith('oauth_state_nonce='));
+
+    const callbackRes = await fetch(
+      `${srv.baseUrl}/auth/callback?code=auth-code-xyz&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: stateCookiePair } },
+    );
+    assert.equal(callbackRes.status, 200);
+    const callbackHtml = await callbackRes.text();
+    assert.match(callbackHtml, /OAUTH_AUTH_SUCCESS/);
+
+    const callbackSetCookies = callbackRes.headers.getSetCookie
+      ? callbackRes.headers.getSetCookie()
+      : [callbackRes.headers.get('set-cookie') ?? ''];
+    const sessionHeader = callbackSetCookies.find((c) => c.includes('oidc_session=') && !c.includes('Max-Age=0'));
+    assert.ok(sessionHeader, 'Expected HttpOnly oidc_session cookie');
+    assert.match(sessionHeader, /HttpOnly/i);
+    const sessionCookiePair = sessionHeader.split(';')[0];
+
+    // Confirm PKCE codeChallenge matches captured codeVerifier
+    assert.equal(
+      crypto.createHash('sha256').update(capturedCodeVerifier, 'utf8').digest('base64url'),
+      parsedUrl.searchParams.get('code_challenge'),
+    );
+    assert.notEqual(expectedChallenge, '');
+
+    // Cookie authenticates GET /api/session/me
+    const meRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Cookie: sessionCookiePair },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = await meRes.json();
+    assert.equal(meBody.user.email, 'sso.admin@apex.example');
+
+    // Cross-origin POST mutation with session cookie is rejected with 403 CSRF_ORIGIN_REJECTED
+    const csrfBlocked = await fetch(`${srv.baseUrl}/api/knowledge-bases`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookiePair,
+        Origin: 'https://evil-attacker.example',
+      },
+      body: JSON.stringify({
+        name: 'Evil KB',
+        description: 'CSRF attempt',
+        department: 'Information Technology',
+        classification: 'Internal',
+        owner: 'attacker@evil.example',
+      }),
+    });
+    assert.equal(csrfBlocked.status, 403);
+    const csrfBody = await csrfBlocked.json();
+    assert.equal(csrfBody.error.code, 'CSRF_ORIGIN_REJECTED');
+
+    // Same-origin POST succeeds
+    const sameOriginOk = await fetch(`${srv.baseUrl}/api/knowledge-bases`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookiePair,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        name: 'SSO Created KB',
+        description: 'Verified cookie auth',
+        department: 'Information Technology',
+        classification: 'Internal',
+        owner: 'sso.admin@apex.example',
+      }),
+    });
+    assert.equal(sameOriginOk.status, 201);
+
+    // Logout revokes session server-side
+    const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookiePair, Origin: srv.baseUrl },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Cookie: sessionCookiePair },
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    clearAllOidcTestStores();
+    await srv.close();
+  }
+});
+
+test('Multi-turn chat preserves prior context in follow-up retrieval and /api/chat/stream emits SSE deltas', async () => {
+  const capturedPrompts: string[] = [];
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => true,
+    generateResponse: async ({ prompt }) => {
+      capturedPrompts.push(prompt);
+      return {
+        model: 'gemini-helium',
+        text: 'Grounded answer citing **Enterprise VPN & MFA Policy** (`IT-SOP-101`).',
+        inputTokens: 120,
+        outputTokens: 32,
+        latencyMs: 15,
+      };
+    },
+  });
+
+  try {
+    // Turn 1
+    const turn1Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'How do I fix a corporate VPN MFA timeout error?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(turn1Res.status, 200);
+    const turn1 = await turn1Res.json();
+    const convId = turn1.conversation.id as string;
+
+    // Turn 2 follow-up via SSE streaming endpoint
+    const streamRes = await fetch(`${srv.baseUrl}/api/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: convId,
+        query: 'What about exceptions?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    assert.match(streamRes.headers.get('content-type') ?? '', /text\/event-stream/);
+    const sseText = await streamRes.text();
+    assert.match(sseText, /event: meta/);
+    assert.match(sseText, /event: delta/);
+    assert.match(sseText, /event: done/);
+
+    // Second prompt includes prior conversation history and expanded contextual retrieval
+    assert.equal(capturedPrompts.length, 2);
+    assert.match(capturedPrompts[1], /<conversation_history>/);
+    assert.match(capturedPrompts[1], /VPN MFA timeout/i);
+    assert.match(capturedPrompts[1], /Current User Question: What about exceptions\?/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('GET /api/audit-logs searches across full history beyond 100-row page window and supports date & offset pagination', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    // Seed 115 newer events plus 1 older target event (>100 events back)
+    const oldMarker = 'ancient-audit-target-marker';
+    const baseTime = Date.UTC(2026, 5, 1, 0, 0, 0);
+    await srv.repo.recordAudit({
+      actor: 'historical-auditor@apex.example',
+      actorRole: 'Security Auditor',
+      action: 'auth.historical_marker',
+      resourceType: 'Auth',
+      resourceId: oldMarker,
+      severity: 'Low',
+      outcome: 'Success',
+      timestamp: new Date(baseTime - 86_400_000).toISOString(),
+      metadata: { ticket: 'INC-1999' },
+    });
+    for (let i = 0; i < 115; i += 1) {
+      await srv.repo.recordAudit({
+        actor: 'admin@apex.example',
+        actorRole: 'Platform Administrator',
+        action: 'document.viewed',
+        resourceType: 'Document',
+        resourceId: `doc-${i}`,
+        severity: 'Informational',
+        outcome: 'Success',
+        timestamp: new Date(baseTime + i * 1000).toISOString(),
+      });
+    }
+
+    // First page limited to 50 shows hasMore=true and total > 100
+    const page1 = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?limit=50&offset=0`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(page1.logs.length, 50);
+    assert.equal(page1.hasMore, true);
+    assert.ok(page1.total >= 116);
+
+    // Search finds the older historical record by metadata even though it's outside latest 100
+    const searchOld = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?q=INC-1999&resourceType=Auth&limit=20`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(searchOld.total, 1);
+    assert.equal(searchOld.logs[0].resourceId, oldMarker);
+
+    // Date range filter (May 2026 only)
+    const rangeRes = await (
+      await fetch(
+        `${srv.baseUrl}/api/audit-logs?from=${encodeURIComponent('2026-05-30T00:00:00.000Z')}&to=${encodeURIComponent('2026-05-31T23:59:59.000Z')}`,
+        { headers: { 'X-Nexus-User-Id': 'user-auditor' } },
+      )
+    ).json();
+    assert.ok(rangeRes.logs.some((l: { resourceId: string }) => l.resourceId === oldMarker));
+    assert.equal(rangeRes.logs.some((l: { action: string }) => l.action === 'document.viewed'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Workspace settings enforce retrieval defaults, defaultLanguage, logSensitivePrompts, retention purge, and lock RBAC enabled', async () => {
+  const capturedSystemInstructions: string[] = [];
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => true,
+    generateResponse: async ({ systemInstruction }) => {
+      capturedSystemInstructions.push(systemInstruction);
+      return {
+        model: 'gemini-helium',
+        text: 'คำตอบตามนโยบาย **Enterprise VPN & MFA Policy** (`IT-SOP-101`).',
+        inputTokens: 90,
+        outputTokens: 20,
+        latencyMs: 10,
+      };
+    },
+  });
+
+  try {
+    // Attempting to disable server-side RBAC is rejected 403 RBAC_CANNOT_BE_DISABLED
+    const rbacDisableRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        security: {
+          sessionTimeoutMinutes: 30,
+          maxDocumentSizeMb: 10,
+          allowedFileFormats: ['txt', 'md'],
+          dataRetentionDays: 365,
+          logSensitivePrompts: false,
+          enforceServerSideRbac: false,
+        },
+      }),
+    });
+    assert.equal(rbacDisableRes.status, 403);
+    const rbacBody = await rbacDisableRes.json();
+    assert.equal(rbacBody.error.code, 'RBAC_CANNOT_BE_DISABLED');
+
+    // Seed an expired audit entry (> 30 days old) and update settings with retention=30d, th-TH, topK=2, logSensitivePrompts=true
+    const ancientIso = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    await srv.repo.recordAudit({
+      actor: 'old@apex.example',
+      actorRole: 'Department User',
+      action: 'document.old_event',
+      resourceType: 'Document',
+      resourceId: 'old-doc-1',
+      severity: 'Low',
+      outcome: 'Success',
+      timestamp: ancientIso,
+    });
+
+    const saveRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        general: {
+          workspaceName: 'Apex Configured Hub',
+          workspaceDescription: 'Custom Workspace Description',
+          defaultLanguage: 'th-TH',
+          theme: 'dark',
+          timezone: 'Asia/Bangkok',
+          appMode: 'DEMO',
+        },
+        retrieval: {
+          chunkSize: 900,
+          chunkOverlap: 180,
+          topK: 2,
+          similarityThreshold: 0.05,
+          hybridWeight: 0.5,
+          maxContextChars: 4000,
+          rerankingEnabled: true,
+        },
+        security: {
+          sessionTimeoutMinutes: 45,
+          maxDocumentSizeMb: 10,
+          allowedFileFormats: ['txt', 'md', 'json', 'csv'],
+          dataRetentionDays: 30,
+          logSensitivePrompts: true,
+          enforceServerSideRbac: true,
+        },
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    // Expired record was purged
+    const oldAuditCheck = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?q=old-doc-1`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(oldAuditCheck.total, 0);
+
+    // /api/session/me returns workspaceDescription & workspaceDefaults
+    const me = await (
+      await fetch(`${srv.baseUrl}/api/session/me`, { headers: { 'X-Nexus-User-Id': 'user-admin' } })
+    ).json();
+    assert.equal(me.workspaceDescription, 'Custom Workspace Description');
+    assert.equal(me.workspaceDefaults.topK, 2);
+    assert.equal(me.workspaceDefaults.defaultLanguage, 'th-TH');
+    assert.equal(me.workspaceDefaults.timezone, 'Asia/Bangkok');
+
+    // /api/search omitting topK inherits settings.retrieval.topK = 2
+    const searchRes = await (
+      await fetch(`${srv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+        body: JSON.stringify({ query: 'VPN MFA policy password', mode: 'hybrid' }),
+      })
+    ).json();
+    assert.ok(searchRes.results.length <= 2);
+
+    // /api/chat/query inherits th-TH language directive and records chat.query_executed audit when logSensitivePrompts=true
+    const chatRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'VPN MFA timeout secret check',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.match(capturedSystemInstructions[0], /th-TH/);
+
+    const promptAudit = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?action=chat.query_executed`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(promptAudit.total, 1);
+    assert.ok(promptAudit.logs[0].sanitizedMetadata.promptPreview.includes('VPN MFA timeout'));
+  } finally {
+    await srv.close();
+  }
+});
+

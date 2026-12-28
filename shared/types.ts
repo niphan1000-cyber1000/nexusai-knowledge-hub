@@ -554,11 +554,34 @@ export interface IntegrationStatus {
   gemini: IntegrationCheck;
 }
 
+export interface WorkspaceDefaults {
+  defaultLanguage: string;
+  timezone: string;
+  defaultModel: string;
+  streamingEnabled: boolean;
+  topK: number;
+  similarityThreshold: number;
+  hybridWeight: number;
+  maxContextChars: number;
+  rerankingEnabled: boolean;
+  sessionTimeoutMinutes: number;
+}
+
+export interface AuditLogQueryResult {
+  logs: AuditEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 export interface SessionContext {
   user: User;
   appMode: AppMode;
   authMode: AuthMode;
   workspaceName: string;
+  workspaceDescription?: string;
+  workspaceDefaults?: WorkspaceDefaults;
   allowDemoIdentitySwitch: boolean;
   integrations: IntegrationStatus;
 }

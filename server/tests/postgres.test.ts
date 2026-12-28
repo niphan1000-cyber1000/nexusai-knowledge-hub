@@ -806,6 +806,78 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trg
   assert.equal(failPool.releasedCount, 1);
 });
 
+test('[MOCKED PG] queryAuditLogs uses parameterized WHERE + COUNT(*) + LIMIT/OFFSET across full history and purgeExpiredRecords prunes old rows', async () => {
+  const seenSql: Array<{ sql: string; values: unknown[] }> = [];
+  const pool = new MockPool((sql, values) => {
+    seenSql.push({ sql, values });
+    if (sql.includes('SELECT COUNT(*)::text AS total FROM audit_events')) {
+      return { rows: [{ total: '145' }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT * FROM audit_events')) {
+      return {
+        rows: [
+          {
+            id: 'aud-pg-101',
+            timestamp: '2026-10-01T12:00:00.000Z',
+            actor: 'sec@apex.example',
+            actor_role: 'Security Auditor',
+            action: 'auth.oidc_login_success',
+            resource_type: 'Auth',
+            resource_id: 'oidc-sub-1',
+            severity: 'Informational',
+            outcome: 'Success',
+            correlation_id: 'corr-101',
+            sanitized_metadata: { method: 'oidc-pkce-popup' },
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('DELETE FROM audit_events')) {
+      return { rows: [], rowCount: 12 };
+    }
+    if (sql.includes('DELETE FROM ai_traces')) {
+      return { rows: [], rowCount: 30 };
+    }
+    if (sql.includes('DELETE FROM conversations')) {
+      return { rows: [], rowCount: 4 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+  const result = await repo.queryAuditLogs({
+    resourceType: 'Auth',
+    q: 'oidc-sub-1',
+    from: '2026-09-01T00:00:00.000Z',
+    to: '2026-12-31T23:59:59.000Z',
+    limit: 50,
+    offset: 100,
+  });
+
+  assert.equal(result.total, 145);
+  assert.equal(result.limit, 50);
+  assert.equal(result.offset, 100);
+  assert.equal(result.hasMore, true);
+  assert.equal(result.logs.length, 1);
+  assert.equal(result.logs[0].action, 'auth.oidc_login_success');
+
+  const dataQuery = seenSql.find((q) => q.sql.includes('SELECT * FROM audit_events'));
+  assert.ok(dataQuery);
+  assert.match(dataQuery.sql, /LIMIT \$5 OFFSET \$6/);
+  assert.equal(dataQuery.values[4], 50);
+  assert.equal(dataQuery.values[5], 100);
+
+  const purged = await repo.purgeExpiredRecords(90);
+  assert.deepEqual(purged, {
+    deletedAuditLogs: 12,
+    deletedTraces: 30,
+    deletedConversations: 4,
+  });
+  assert.ok(pool.events.includes('BEGIN'));
+  assert.ok(pool.events.includes('COMMIT'));
+});
+
 // -----------------------------------------------------------------------------
 // Live PostgreSQL + pgvector integration suite (runs ONLY when TEST_DATABASE_URL is set)
 // -----------------------------------------------------------------------------

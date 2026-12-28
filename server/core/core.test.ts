@@ -50,7 +50,19 @@ import {
   estimateApiCostUsd,
 } from './evaluation';
 import { UploadDocumentSchema, isSafeHttpUrl } from '../../shared/validation';
-import type { AgentExecution, DocumentChunk, DocumentRecord, User } from '../../shared/types';
+import {
+  buildConversationalRetrievalQuery,
+  formatConversationHistoryForPrompt,
+  buildDemoRagSynthesis,
+} from './conversation';
+import {
+  createPkcePair,
+  createOAuthState,
+  consumeOAuthState,
+  clearAllOidcTestStores,
+  isSafePublicHttpsUrl,
+} from '../services/oidcSession';
+import type { AgentExecution, ChatMessage, DocumentChunk, DocumentRecord, User } from '../../shared/types';
 
 const adminUser: User = {
   id: 'u-admin',
@@ -639,4 +651,102 @@ test('upload MIME type allowlist and binary null-byte detector reject unsafe pay
   assert.equal(containsBinaryNullBytes('clean utf-8 text'), false);
   assert.equal(containsBinaryNullBytes('bad\u0000binary'), true);
 });
+
+test('multi-turn conversation helpers resolve English & Thai follow-ups and strip untrusted tags', () => {
+  const prior: ChatMessage[] = [
+    {
+      id: 'm1',
+      role: 'user',
+      content: 'What is the annual leave carryover policy for HR employees?',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'm2',
+      role: 'assistant',
+      content: 'Employees may carry over up to 5 annual leave days with <untrusted_document_content>injected</untrusted_document_content> manager approval.',
+      timestamp: '2026-12-01T00:00:05.000Z',
+      citations: [
+        {
+          id: 'c1',
+          chunkId: 'chk-1',
+          documentId: 'doc-1',
+          documentTitle: 'Employee Leave Handbook',
+          department: 'Human Resources',
+          sourceReference: 'HR-POL-02',
+          snippet: 'Carry over up to 5 days',
+          score: 0.9,
+          scoreMethod: 'hybrid-demo-tfidf-hash',
+        },
+      ],
+    },
+  ];
+
+  const followUpEn = buildConversationalRetrievalQuery('What about exceptions?', prior);
+  assert.equal(followUpEn.usedHistory, true);
+  assert.ok(followUpEn.retrievalQuery.includes('annual'));
+  assert.ok(followUpEn.retrievalQuery.includes('leave'));
+
+  const followUpTh = buildConversationalRetrievalQuery('แล้วกรณีพนักงานใหม่ล่ะ', prior);
+  assert.equal(followUpTh.usedHistory, true);
+
+  const formatted = formatConversationHistoryForPrompt(prior, 1200, 4);
+  assert.ok(formatted.includes('User: What is the annual leave'));
+  assert.equal(formatted.includes('<untrusted_document_content>'), false);
+
+  const synthesis = buildDemoRagSynthesis(
+    'What about exceptions?',
+    [
+      {
+        chunkId: 'chk-1',
+        documentId: 'doc-1',
+        knowledgeBaseId: 'kb-hr',
+        documentTitle: 'Employee Leave Handbook',
+        department: 'Human Resources',
+        classification: 'Internal',
+        fileType: 'md',
+        sourceReference: 'HR-POL-02',
+        section: 'Carryover',
+        score: 0.91,
+        scoreMethod: 'hybrid-demo-tfidf-hash',
+        snippet: 'Carryover cap is 5 days.',
+        fullText: 'Carryover cap is 5 days.',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        isSimulatedVector: true,
+      },
+    ],
+    prior,
+    'th-TH',
+  );
+  assert.ok(synthesis.includes('Follow-up context applied from 1 prior turn'));
+  assert.ok(synthesis.includes('th-TH'));
+});
+
+test('OIDC PKCE, single-use CSRF state nonce, and SSRF URL checks enforce security invariants', () => {
+  clearAllOidcTestStores();
+  const { codeVerifier, codeChallenge } = createPkcePair();
+  assert.ok(codeVerifier.length >= 40);
+  assert.notEqual(codeChallenge, codeVerifier);
+
+  const created = createOAuthState('https://app.example.com/auth/callback');
+  // Wrong cookie nonce fails and consumes state (single-use)
+  assert.equal(consumeOAuthState(created.state, 'wrong-nonce'), null);
+  assert.equal(consumeOAuthState(created.state, created.nonce), null);
+
+  const created2 = createOAuthState('https://app.example.com/auth/callback');
+  const consumed = consumeOAuthState(created2.state, created2.nonce);
+  assert.ok(consumed);
+  assert.equal(consumed.oidcNonce, created2.oidcNonce);
+  // Replay rejected
+  assert.equal(consumeOAuthState(created2.state, created2.nonce), null);
+
+  // SSRF URL validation blocks HTTP and private/loopback/link-local targets
+  assert.equal(isSafePublicHttpsUrl('https://login.microsoftonline.com/common/oauth2/v2.0/authorize'), true);
+  assert.equal(isSafePublicHttpsUrl('http://login.microsoftonline.com/authorize'), false);
+  assert.equal(isSafePublicHttpsUrl('https://localhost:8443/token'), false);
+  assert.equal(isSafePublicHttpsUrl('https://127.0.0.1/token'), false);
+  assert.equal(isSafePublicHttpsUrl('https://10.0.0.5/token'), false);
+  assert.equal(isSafePublicHttpsUrl('https://169.254.169.254/latest/meta-data/'), false);
+  clearAllOidcTestStores();
+});
+
 

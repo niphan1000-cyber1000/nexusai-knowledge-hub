@@ -29,7 +29,14 @@ export function EvaluationPage() {
   const [tcExpected, setTcExpected] = useState('');
   const [tcSource, setTcSource] = useState('VPN Troubleshooting Guide');
   const [tcDept, setTcDept] = useState<Department>('Information Technology');
-  const { showToast } = useAppContext();
+  const { showToast, workspaceDefaults } = useAppContext();
+  const [modelTouched, setModelTouched] = useState(false);
+
+  useEffect(() => {
+    if (workspaceDefaults?.defaultModel && !modelTouched) {
+      setModel(workspaceDefaults.defaultModel);
+    }
+  }, [workspaceDefaults?.defaultModel, modelTouched]);
 
   const load = async () => {
     try {
@@ -134,7 +141,14 @@ export function EvaluationPage() {
         </label>
         <label className="w-44">
           <span className="text-slate-400">Model Label</span>
-          <select value={model} onChange={(e) => setModel(e.target.value)} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100">
+          <select
+            value={model}
+            onChange={(e) => {
+              setModelTouched(true);
+              setModel(e.target.value);
+            }}
+            className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
+          >
             <option value="gemini-helium">gemini-helium</option>
             <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
             <option value="gemini-4-neon">gemini-4-neon</option>

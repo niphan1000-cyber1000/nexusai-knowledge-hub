@@ -62,11 +62,11 @@ export const UpdateDocumentMetadataSchema = z.object({
 export const SearchRequestSchema = z.object({
   query: z.string().trim().min(1).max(500),
   mode: z.enum(['hybrid', 'keyword', 'vector']).default('hybrid'),
-  topK: z.number().int().min(1).max(25).default(8),
-  similarityThreshold: z.number().min(0).max(1).default(0.1),
-  hybridWeight: z.number().min(0).max(1).default(0.55),
-  maxContextChars: z.number().int().min(500).max(20000).default(8000),
-  rerankEnabled: z.boolean().default(true),
+  topK: z.number().int().min(1).max(25).optional(),
+  similarityThreshold: z.number().min(0).max(1).optional(),
+  hybridWeight: z.number().min(0).max(1).optional(),
+  maxContextChars: z.number().int().min(500).max(24000).optional(),
+  rerankEnabled: z.boolean().optional(),
   knowledgeBaseIds: z.array(z.string().trim().min(1)).optional(),
   departments: z.array(DepartmentSchema).optional(),
   fileTypes: z.array(FileTypeSchema).optional(),
@@ -80,9 +80,9 @@ export const ChatQuerySchema = z.object({
   query: z.string().trim().min(1).max(2000),
   knowledgeBaseId: z.string().trim().default('all'),
   departmentFilter: z.union([DepartmentSchema, z.literal('All')]).default('All'),
-  model: z.string().trim().min(2).max(60).default('gemini-helium'),
+  model: z.string().trim().min(2).max(60).optional(),
   searchMode: z.enum(['hybrid', 'keyword', 'vector']).default('hybrid'),
-  topK: z.number().int().min(1).max(12).default(5),
+  topK: z.number().int().min(1).max(20).optional(),
   allowLexicalFallback: z.boolean().default(false),
 });
 
@@ -116,7 +116,7 @@ export const CreateEvaluationDatasetSchema = z.object({
 
 export const RunEvaluationSchema = z.object({
   datasetId: z.string().trim().min(1).max(80),
-  model: z.string().trim().min(2).max(60).default('gemini-helium'),
+  model: z.string().trim().min(2).max(60).optional(),
   passThreshold: z.number().min(0.1).max(1).default(0.65),
 });
 

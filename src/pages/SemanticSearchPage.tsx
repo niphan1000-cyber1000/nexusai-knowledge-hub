@@ -54,7 +54,18 @@ export function SemanticSearchPage() {
   const [meta, setMeta] = useState<{ latencyMs: number; isSimulatedVector: boolean; mode: SearchMode } | null>(null);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<RetrievalResult | null>(null);
-  const { showToast, currentUser } = useAppContext();
+  const { showToast, currentUser, workspaceDefaults } = useAppContext();
+  const [defaultsApplied, setDefaultsApplied] = useState(false);
+
+  useEffect(() => {
+    if (workspaceDefaults && !defaultsApplied) {
+      setTopK(workspaceDefaults.topK);
+      setThreshold(workspaceDefaults.similarityThreshold);
+      setHybridWeight(workspaceDefaults.hybridWeight);
+      setRerankEnabled(workspaceDefaults.rerankingEnabled);
+      setDefaultsApplied(true);
+    }
+  }, [workspaceDefaults, defaultsApplied]);
 
   const runSearch = async (qText = query) => {
     const clean = qText.trim();
@@ -67,7 +78,7 @@ export function SemanticSearchPage() {
         topK,
         similarityThreshold: threshold,
         hybridWeight,
-        maxContextChars: 9000,
+        maxContextChars: workspaceDefaults?.maxContextChars ?? 9000,
         rerankEnabled,
         departments: department !== 'All' ? [department] : undefined,
         classifications: classification !== 'All' ? [classification] : undefined,
