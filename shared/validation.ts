@@ -164,9 +164,21 @@ export const UpdateSettingsSchema = z.object({
     maxDocumentSizeMb: z.number().int().min(1).max(25),
     allowedFileFormats: z.array(FileTypeSchema).min(1),
     dataRetentionDays: z.number().int().min(7).max(3650),
+    chatRetentionDays: z.number().int().min(7).max(3650).optional(),
     logSensitivePrompts: z.boolean(),
     enforceServerSideRbac: z.boolean(),
   }).optional(),
+});
+
+export const RetentionPreviewSchema = z.object({
+  auditRetentionDays: z.number().int().min(7).max(3650).optional(),
+  chatRetentionDays: z.number().int().min(7).max(3650).optional(),
+});
+
+export const RetentionPurgeSchema = z.object({
+  confirm: z.literal(true),
+  auditRetentionDays: z.number().int().min(7).max(3650).optional(),
+  chatRetentionDays: z.number().int().min(7).max(3650).optional(),
 });
 
 export function isSafeHttpUrl(raw: string): boolean {

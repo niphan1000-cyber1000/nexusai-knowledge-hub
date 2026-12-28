@@ -37,9 +37,10 @@ export const REQUIRED_SCHEMA_TABLES = [
   'ai_traces',
   'audit_events',
   'application_settings',
+  'oidc_sessions',
 ] as const;
 
-export const CURRENT_SCHEMA_VERSION = '003';
+export const CURRENT_SCHEMA_VERSION = '004';
 
 export const MIGRATION_FILES = [
   {
@@ -51,6 +52,11 @@ export const MIGRATION_FILES = [
     version: '003',
     name: '003_thai_pg_trgm_and_english_fts',
     file: '003_thai_pg_trgm_and_english_fts.sql',
+  },
+  {
+    version: '004',
+    name: '004_oidc_sessions_and_retention',
+    file: '004_oidc_sessions_and_retention.sql',
   },
 ] as const;
 

@@ -26,6 +26,7 @@ import type {
   GovernanceFinding,
   IntegrationCheck,
   KnowledgeBase,
+  RetentionPurgePreview,
   RetrievalParams,
   RetrievalResult,
   User,
@@ -39,7 +40,16 @@ import {
   type PoolLike,
   verifyDatabaseSchema,
 } from './migrations';
-import type { AuditEventInput, AuditLogQuery, HybridDbSearchResult, KnowledgeRepository } from './repository';
+import {
+  normalizeRetentionPolicy,
+  type AuditEventInput,
+  type AuditLogQuery,
+  type HybridDbSearchResult,
+  type KnowledgeRepository,
+  type OidcSessionRecord,
+  type RetentionPolicyDays,
+  type RetentionPurgeResult,
+} from './repository';
 
 export interface PostgresRepositoryOptions {
   databaseUrl?: string;
@@ -442,7 +452,7 @@ export class PostgresRepository implements KnowledgeRepository {
         return {
           status: 'degraded',
           label: 'Schema Migration Required',
-          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply migrations 002 and 003.`,
+          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply migrations 002, 003, and 004.`,
         };
       }
       if (!schema.pgtrgmInstalled) {
@@ -468,7 +478,7 @@ export class PostgresRepository implements KnowledgeRepository {
       return {
         status: 'connected',
         label: `PostgreSQL + pgvector ${schema.pgvectorVersion ?? ''}`.trim(),
-        detail: `Verified connectivity, pgvector extension, pg_trgm Thai search, schema v003, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
+        detail: `Verified connectivity, pgvector extension, pg_trgm Thai search, schema v004, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
       };
     } catch (err) {
       this.lastVerifiedConnected = false;
@@ -669,6 +679,11 @@ export class PostgresRepository implements KnowledgeRepository {
       general: {
         ...res.rows[0].value.general,
         appMode: 'LIVE',
+      },
+      security: {
+        ...DEFAULT_SETTINGS.security,
+        ...(res.rows[0].value.security ?? {}),
+        enforceServerSideRbac: true,
       },
     };
   }
@@ -1836,31 +1851,130 @@ export class PostgresRepository implements KnowledgeRepository {
     return mapAuditRow(res.rows[0]);
   }
 
-  async purgeExpiredRecords(retentionDays: number): Promise<{
-    deletedAuditLogs: number;
-    deletedTraces: number;
-    deletedConversations: number;
-  }> {
-    const safeDays = Math.max(7, Math.min(3650, Math.floor(retentionDays)));
-    const cutoffIso = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+  async previewExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgePreview> {
+    const resolved = normalizeRetentionPolicy(policy);
+    const [aRes, tRes, cRes] = await Promise.all([
+      this.runQuery<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM audit_events WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
+        [resolved.auditCutoffAt],
+      ),
+      this.runQuery<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM ai_traces WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
+        [resolved.auditCutoffAt],
+      ),
+      this.runQuery<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM conversations WHERE is_demo_data = FALSE AND updated_at < $1::timestamptz',
+        [resolved.chatCutoffAt],
+      ),
+    ]);
+    const auditLogs = Number(aRes.rows[0]?.cnt ?? 0);
+    const traces = Number(tRes.rows[0]?.cnt ?? 0);
+    const conversations = Number(cRes.rows[0]?.cnt ?? 0);
+    return {
+      auditRetentionDays: resolved.auditRetentionDays,
+      chatRetentionDays: resolved.chatRetentionDays,
+      auditCutoffAt: resolved.auditCutoffAt,
+      chatCutoffAt: resolved.chatCutoffAt,
+      counts: {
+        auditLogs,
+        traces,
+        conversations,
+        total: auditLogs + traces + conversations,
+      },
+    };
+  }
+
+  async purgeExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgeResult> {
+    const resolved = normalizeRetentionPolicy(policy);
     return this.withTransaction(async (client) => {
       const aRes = await client.query(
         'DELETE FROM audit_events WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
-        [cutoffIso],
+        [resolved.auditCutoffAt],
       );
       const tRes = await client.query(
         'DELETE FROM ai_traces WHERE is_demo_data = FALSE AND timestamp < $1::timestamptz',
-        [cutoffIso],
+        [resolved.auditCutoffAt],
       );
       const cRes = await client.query(
         'DELETE FROM conversations WHERE is_demo_data = FALSE AND updated_at < $1::timestamptz',
-        [cutoffIso],
+        [resolved.chatCutoffAt],
       );
       return {
         deletedAuditLogs: aRes.rowCount ?? 0,
         deletedTraces: tRes.rowCount ?? 0,
         deletedConversations: cRes.rowCount ?? 0,
+        auditCutoffAt: resolved.auditCutoffAt,
+        chatCutoffAt: resolved.chatCutoffAt,
       };
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent Encrypted OIDC Sessions (PostgreSQL)
+  // ---------------------------------------------------------------------------
+  async saveOidcSessionRecord(record: OidcSessionRecord): Promise<void> {
+    await this.runQuery(
+      `INSERT INTO oidc_sessions (
+         session_id_hash, user_id, token_ciphertext, created_at, last_active_at, max_expires_at, updated_at
+       ) VALUES ($1,$2,$3,$4::timestamptz,$5::timestamptz,$6::timestamptz,NOW())
+       ON CONFLICT (session_id_hash) DO UPDATE SET
+         user_id = EXCLUDED.user_id,
+         token_ciphertext = EXCLUDED.token_ciphertext,
+         last_active_at = EXCLUDED.last_active_at,
+         max_expires_at = EXCLUDED.max_expires_at,
+         updated_at = NOW()`,
+      [
+        record.sessionIdHash,
+        record.userId,
+        record.tokenCiphertext,
+        record.createdAt,
+        record.lastActiveAt,
+        record.maxExpiresAt,
+      ],
+    );
+  }
+
+  async getOidcSessionRecord(sessionIdHash: string): Promise<OidcSessionRecord | null> {
+    const res = await this.runQuery(
+      `SELECT session_id_hash, user_id, token_ciphertext, created_at, last_active_at, max_expires_at
+         FROM oidc_sessions
+        WHERE session_id_hash = $1
+        LIMIT 1`,
+      [sessionIdHash],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      sessionIdHash: String(row.session_id_hash),
+      userId: row.user_id ? String(row.user_id) : null,
+      tokenCiphertext: String(row.token_ciphertext),
+      createdAt: new Date(row.created_at as string | Date).toISOString(),
+      lastActiveAt: new Date(row.last_active_at as string | Date).toISOString(),
+      maxExpiresAt: new Date(row.max_expires_at as string | Date).toISOString(),
+    };
+  }
+
+  async touchOidcSessionRecord(sessionIdHash: string, lastActiveAt: string): Promise<void> {
+    await this.runQuery(
+      `UPDATE oidc_sessions
+          SET last_active_at = $2::timestamptz,
+              updated_at = NOW()
+        WHERE session_id_hash = $1`,
+      [sessionIdHash, lastActiveAt],
+    );
+  }
+
+  async deleteOidcSessionRecord(sessionIdHash: string): Promise<void> {
+    await this.runQuery('DELETE FROM oidc_sessions WHERE session_id_hash = $1', [sessionIdHash]);
+  }
+
+  async purgeExpiredOidcSessions(idleCutoffIso: string): Promise<number> {
+    const res = await this.runQuery(
+      `DELETE FROM oidc_sessions
+        WHERE max_expires_at <= NOW()
+           OR last_active_at <= $1::timestamptz`,
+      [idleCutoffIso],
+    );
+    return res.rowCount ?? 0;
   }
 }

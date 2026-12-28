@@ -60,6 +60,9 @@ import {
   createOAuthState,
   consumeOAuthState,
   clearAllOidcTestStores,
+  decryptOidcToken,
+  encryptOidcToken,
+  hashOidcSessionId,
   isSafePublicHttpsUrl,
 } from '../services/oidcSession';
 import type { AgentExecution, ChatMessage, DocumentChunk, DocumentRecord, User } from '../../shared/types';
@@ -749,4 +752,110 @@ test('OIDC PKCE, single-use CSRF state nonce, and SSRF URL checks enforce securi
   clearAllOidcTestStores();
 });
 
+test('multi-turn conversation ignores abandoned prior topic on short standalone topic switches (VPN -> procurement approval limit)', () => {
+  const vpnHistory: ChatMessage[] = [
+    {
+      id: 'm-vpn-u',
+      role: 'user',
+      content: 'How do I fix VPN GW-408 MFA timeout errors?',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'm-vpn-a',
+      role: 'assistant',
+      content: 'Restart the Apex Endpoint Agent and wait 30 seconds before reconnecting.',
+      timestamp: '2026-12-01T00:00:05.000Z',
+      citations: [
+        {
+          id: 'c-vpn',
+          chunkId: 'chk-vpn',
+          documentId: 'doc-vpn',
+          documentTitle: 'VPN Troubleshooting Guide',
+          department: 'Information Technology',
+          sourceReference: 'IT-SOP-104',
+          snippet: 'Disconnect stale VPN session',
+          score: 0.92,
+          scoreMethod: 'hybrid-demo-tfidf-hash',
+        },
+      ],
+    },
+  ];
 
+  // Short 3-word standalone topic switch must NOT merge VPN terms
+  const switchEn = buildConversationalRetrievalQuery('procurement approval limit', vpnHistory);
+  assert.equal(switchEn.usedHistory, false);
+  assert.equal(switchEn.retrievalQuery, 'procurement approval limit');
+  assert.equal(switchEn.retrievalQuery.toLowerCase().includes('vpn'), false);
+
+  // Framing verb + unrelated topic switch also must NOT pull VPN terms
+  const explainSwitch = buildConversationalRetrievalQuery('Explain procurement approval limit', vpnHistory);
+  assert.equal(explainSwitch.usedHistory, false);
+  assert.equal(explainSwitch.retrievalQuery, 'Explain procurement approval limit');
+
+  // Thai short standalone topic switch after English/VPN turn must NOT pull VPN terms
+  const switchTh = buildConversationalRetrievalQuery('นโยบายการลาพักร้อน', vpnHistory);
+  assert.equal(switchTh.usedHistory, false);
+  assert.equal(switchTh.retrievalQuery, 'นโยบายการลาพักร้อน');
+
+  // Follow-up AFTER topic switch pulls strictly the new active topic (Procurement), never the abandoned VPN turn
+  const afterSwitchHistory: ChatMessage[] = [
+    ...vpnHistory,
+    {
+      id: 'm-proc-u',
+      role: 'user',
+      content: 'procurement approval limit',
+      timestamp: '2026-12-01T00:01:00.000Z',
+    },
+    {
+      id: 'm-proc-a',
+      role: 'assistant',
+      content: 'Purchases over $25,000 require CFO approval.',
+      timestamp: '2026-12-01T00:01:05.000Z',
+      citations: [
+        {
+          id: 'c-proc',
+          chunkId: 'chk-proc',
+          documentId: 'doc-procurement',
+          documentTitle: 'Procurement Approval Procedure',
+          department: 'Procurement',
+          sourceReference: 'FIN-PROC-04',
+          snippet: 'Over $25,000 requires CFO approval.',
+          score: 0.94,
+          scoreMethod: 'hybrid-demo-tfidf-hash',
+        },
+      ],
+    },
+  ];
+  const procFollowUp = buildConversationalRetrievalQuery('What about exceptions?', afterSwitchHistory);
+  assert.equal(procFollowUp.usedHistory, true);
+  assert.equal(procFollowUp.retrievalQuery.toLowerCase().includes('procurement'), true);
+  assert.equal(procFollowUp.retrievalQuery.toLowerCase().includes('vpn'), false);
+});
+
+test('encryptOidcToken & hashOidcSessionId enforce AES-256-GCM confidentiality, tamper detection, and non-reversible session hashing', () => {
+  const secret = 'test-oidc-session-master-secret-32chars-minimum';
+  const rawToken = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.sig';
+  const ct1 = encryptOidcToken(rawToken, secret);
+  const ct2 = encryptOidcToken(rawToken, secret);
+
+  // Unique random IVs produce distinct ciphertexts and never leak plaintext token
+  assert.notEqual(ct1, ct2);
+  assert.equal(ct1.startsWith('v1:'), true);
+  assert.equal(ct1.includes(rawToken), false);
+  assert.equal(decryptOidcToken(ct1, secret), rawToken);
+  assert.equal(decryptOidcToken(ct2, secret), rawToken);
+
+  // Wrong key or tampered tag/ciphertext fails closed cleanly
+  assert.equal(decryptOidcToken(ct1, 'wrong-master-secret'), null);
+  const parts = ct1.split(':');
+  const tamperedTag = parts[2].slice(0, -2) + (parts[2].endsWith('AA') ? 'BB' : 'AA');
+  assert.equal(decryptOidcToken([parts[0], parts[1], tamperedTag, parts[3]].join(':'), secret), null);
+
+  // Session cookie digest uses keyed HMAC-SHA256 and never matches raw cookie ID
+  const rawSessionId = 'abc123sessioncookie';
+  const hashA = hashOidcSessionId(rawSessionId, secret);
+  const hashB = hashOidcSessionId(rawSessionId, 'different-secret');
+  assert.notEqual(hashA, rawSessionId);
+  assert.notEqual(hashA, hashB);
+  assert.equal(hashA.length, 64);
+});

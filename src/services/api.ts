@@ -22,6 +22,7 @@ import type {
   IntegrationStatus,
   KnowledgeBase,
   OverviewDashboardData,
+  RetentionPurgePreview,
   RetrievalResult,
   SearchMode,
   SessionContext,
@@ -423,4 +424,23 @@ export const api = {
   getSettings: () => request<{ settings: ApplicationSettings; integrations: IntegrationStatus }>('/api/settings'),
   updateSettings: (body: Partial<ApplicationSettings>) =>
     request<{ settings: ApplicationSettings; integrations: IntegrationStatus }>('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),
+  previewRetentionPurge: (body?: { auditRetentionDays?: number; chatRetentionDays?: number }) =>
+    request<{ preview: RetentionPurgePreview }>('/api/retention/preview', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  executeRetentionPurge: (body: { confirm: true; auditRetentionDays?: number; chatRetentionDays?: number }) =>
+    request<{
+      purged: boolean;
+      auditRetentionDays: number;
+      chatRetentionDays: number;
+      deletedAuditLogs: number;
+      deletedTraces: number;
+      deletedConversations: number;
+      auditCutoffAt: string;
+      chatCutoffAt: string;
+    }>('/api/retention/purge', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

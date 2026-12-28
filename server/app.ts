@@ -19,6 +19,8 @@ import {
   CreateEvaluationDatasetSchema,
   CreateKnowledgeBaseSchema,
   GovernanceScanSchema,
+  RetentionPreviewSchema,
+  RetentionPurgeSchema,
   RunEvaluationSchema,
   SearchRequestSchema,
   UpdateDocumentMetadataSchema,
@@ -28,6 +30,7 @@ import {
   UploadDocumentSchema,
 } from '../shared/validation';
 import type {
+  ApplicationSettings,
   Citation,
   Conversation,
   EvaluationCaseResult,
@@ -83,15 +86,15 @@ import {
   clearCookieAttributeHeader,
   consumeOAuthState,
   createOAuthState,
-  deleteOidcSession,
-  getOidcSessionToken,
+  deletePersistedOidcSession,
+  getPersistedOidcSessionToken,
   getRedirectUri,
   isAllowedCookieMutationOrigin,
   isSafePublicHttpsUrl,
   parseCookieHeader,
   renderOAuthCallbackHtml,
   resolveOidcEndpoints,
-  saveOidcSession,
+  savePersistedOidcSession,
   setCookieAttributeHeader,
 } from './services/oidcSession';
 import { checkLiveModeRequirements, loadRuntimeConfig, type RuntimeConfig } from './services/config';
@@ -557,7 +560,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
       const settings = await repository.getSettings();
       const timeoutMinutes = settings.security.sessionTimeoutMinutes;
-      const sessionId = saveOidcSession(sessionToken, timeoutMinutes);
+      const sessionId = await savePersistedOidcSession(
+        {
+          token: sessionToken,
+          userId: verifiedUser.id,
+          sessionTimeoutMinutes: timeoutMinutes,
+        },
+        repository,
+      );
       setCookieAttributeHeader(res, SESSION_COOKIE_NAME, sessionId, {
         req,
         path: '/',
@@ -588,17 +598,17 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     }
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', asyncHandler(async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const sessionId = cookies[SESSION_COOKIE_NAME];
     if (sessionId && !isAllowedCookieMutationOrigin(req)) {
       sendError(res, 403, 'CSRF_ORIGIN_REJECTED', 'Cross-origin logout request rejected.');
       return;
     }
-    deleteOidcSession(sessionId);
+    await deletePersistedOidcSession(sessionId, repository);
     clearCookieAttributeHeader(res, SESSION_COOKIE_NAME, req, '/');
     res.json({ ok: true });
-  });
+  }));
 
   // ---------------------------------------------------------------------------
   // Authentication Boundary for all remaining /api endpoints
@@ -613,7 +623,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       const sessionId = cookies[SESSION_COOKIE_NAME];
       if (!sessionId) return null;
       const settings = await repository.getSettings();
-      return getOidcSessionToken(sessionId, settings.security.sessionTimeoutMinutes);
+      return getPersistedOidcSessionToken(sessionId, settings.security.sessionTimeoutMinutes, repository);
     },
     validateCookieMutationOrigin: isAllowedCookieMutationOrigin,
   });
@@ -1541,7 +1551,8 @@ Please rephrase your request as a factual question about authorized Apex Global 
       )
       .join('\n\n');
 
-    const conversationHistory = formatConversationHistoryForPrompt(priorMessages);
+    const activeHistory = usedHistory ? priorMessages : [];
+    const conversationHistory = usedHistory ? formatConversationHistoryForPrompt(activeHistory) : '';
     const promptParts: string[] = [];
     if (conversationHistory) {
       promptParts.push(`Prior Conversation History:\n<conversation_history>\n${conversationHistory}\n</conversation_history>`);
@@ -1634,7 +1645,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         isSimulatedResponse = false;
         groundingStatus = 'grounded-live';
       } catch {
-        answerText = buildDemoRagSynthesis(query, retrievedResults, priorMessages, settings.general.defaultLanguage);
+        answerText = buildDemoRagSynthesis(query, retrievedResults, activeHistory, settings.general.defaultLanguage);
         outputTokens = estimateTokens(answerText);
         generationLatencyMs = Date.now() - genStart;
         isSimulatedResponse = true;
@@ -1642,7 +1653,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         emitChunkedText(answerText);
       }
     } else {
-      answerText = buildDemoRagSynthesis(query, retrievedResults, priorMessages, settings.general.defaultLanguage);
+      answerText = buildDemoRagSynthesis(query, retrievedResults, activeHistory, settings.general.defaultLanguage);
       outputTokens = estimateTokens(answerText);
       generationLatencyMs = Date.now() - genStart;
       isSimulatedResponse = true;
@@ -2319,21 +2330,25 @@ Please rephrase your request as a factual question about authorized Apex Global 
       return;
     }
 
-    const safePatch = {
-      ...parsed.data,
+    const existingSettings = await repository.getSettings();
+    const safePatch: Partial<ApplicationSettings> = {
+      ...(parsed.data.aiModel ? { aiModel: parsed.data.aiModel } : {}),
+      ...(parsed.data.retrieval ? { retrieval: parsed.data.retrieval } : {}),
       ...(parsed.data.general
         ? { general: { ...parsed.data.general, appMode: config.mode } }
         : {}),
       ...(parsed.data.security
-        ? { security: { ...parsed.data.security, enforceServerSideRbac: true } }
+        ? {
+            security: {
+              ...parsed.data.security,
+              chatRetentionDays:
+                parsed.data.security.chatRetentionDays ?? existingSettings.security.chatRetentionDays ?? 90,
+              enforceServerSideRbac: true,
+            },
+          }
         : {}),
     };
     const updated = await repository.updateSettings(safePatch);
-    const purged = await repository.purgeExpiredRecords(updated.security.dataRetentionDays).catch(() => ({
-      deletedAuditLogs: 0,
-      deletedTraces: 0,
-      deletedConversations: 0,
-    }));
 
     await repository.recordAudit({
       actor: user.email,
@@ -2347,16 +2362,73 @@ Please rephrase your request as a factual question about authorized Apex Global 
         appMode: updated.general.appMode,
         defaultModel: updated.aiModel.defaultModel,
         topK: updated.retrieval.topK,
-        dataRetentionDays: updated.security.dataRetentionDays,
-        purgedAuditLogs: purged.deletedAuditLogs,
-        purgedTraces: purged.deletedTraces,
-        purgedConversations: purged.deletedConversations,
+        auditRetentionDays: updated.security.dataRetentionDays,
+        chatRetentionDays: updated.security.chatRetentionDays,
       },
     }).catch(() => undefined);
 
     res.json({
       settings: updated,
       integrations: await getIntegrationStatus(),
+    });
+  }));
+
+  // ---------------------------------------------------------------------------
+  // Explicit Two-Step Data Retention Preview & Confirmed Purge (Platform Admin)
+  // ---------------------------------------------------------------------------
+  app.post('/api/retention/preview', requirePermission('settings:write'), asyncHandler(async (req, res) => {
+    const parsed = RetentionPreviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      sendError(res, 400, 'VALIDATION_ERROR', 'Invalid retention preview payload.', parsed.error.flatten());
+      return;
+    }
+    const settings = await repository.getSettings();
+    const auditRetentionDays = parsed.data.auditRetentionDays ?? settings.security.dataRetentionDays;
+    const chatRetentionDays = parsed.data.chatRetentionDays ?? settings.security.chatRetentionDays;
+    const preview = await repository.previewExpiredRecords({ auditRetentionDays, chatRetentionDays });
+    res.json({ preview });
+  }));
+
+  app.post('/api/retention/purge', requirePermission('settings:write'), asyncHandler(async (req, res) => {
+    const user = getAuthenticatedUser(res)!;
+    const parsed = RetentionPurgeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'Retention purge requires explicit confirmation ({ confirm: true }) and valid day thresholds.',
+        parsed.error.flatten(),
+      );
+      return;
+    }
+    const settings = await repository.getSettings();
+    const auditRetentionDays = parsed.data.auditRetentionDays ?? settings.security.dataRetentionDays;
+    const chatRetentionDays = parsed.data.chatRetentionDays ?? settings.security.chatRetentionDays;
+    const purged = await repository.purgeExpiredRecords({ auditRetentionDays, chatRetentionDays });
+
+    await repository.recordAudit({
+      actor: user.email,
+      actorRole: user.role,
+      action: 'retention.purged',
+      resourceType: 'Settings',
+      resourceId: 'retention-policy',
+      severity: 'High',
+      outcome: 'Success',
+      metadata: {
+        auditRetentionDays,
+        chatRetentionDays,
+        deletedAuditLogs: purged.deletedAuditLogs,
+        deletedTraces: purged.deletedTraces,
+        deletedConversations: purged.deletedConversations,
+      },
+    }).catch(() => undefined);
+
+    res.json({
+      purged: true,
+      auditRetentionDays,
+      chatRetentionDays,
+      ...purged,
     });
   }));
 

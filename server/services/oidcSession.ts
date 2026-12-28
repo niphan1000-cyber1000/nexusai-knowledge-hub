@@ -40,6 +40,7 @@ const globalStore = globalThis as typeof globalThis & {
   __nexusOAuthPendingStates?: Map<string, PendingOAuthState>;
   __nexusOidcSessions?: Map<string, OidcSessionEntry>;
   __nexusOidcDiscovery?: Map<string, DiscoveryCacheEntry>;
+  __nexusEphemeralSessionSecret?: Buffer;
 };
 
 const pendingStates = (globalStore.__nexusOAuthPendingStates ??= new Map());
@@ -48,6 +49,88 @@ const discoveryCache = (globalStore.__nexusOidcDiscovery ??= new Map());
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+const TOKEN_ENVELOPE_VERSION = 'v1';
+const TOKEN_AAD = Buffer.from('nexusai-oidc-session-v1', 'utf8');
+
+function resolveMasterSecret(secretOverride?: string): Buffer {
+  const configured =
+    secretOverride?.trim() ||
+    process.env['OIDC_SESSION_SECRET']?.trim() ||
+    process.env['SESSION_ENCRYPTION_KEY']?.trim();
+  if (configured) {
+    return crypto.createHash('sha256').update(configured, 'utf8').digest();
+  }
+  if (!globalStore.__nexusEphemeralSessionSecret) {
+    globalStore.__nexusEphemeralSessionSecret = crypto.randomBytes(32);
+  }
+  return globalStore.__nexusEphemeralSessionSecret;
+}
+
+function derivePurposeKey(info: string, secretOverride?: string): Buffer {
+  const ikm = resolveMasterSecret(secretOverride);
+  return Buffer.from(
+    crypto.hkdfSync('sha256', ikm, Buffer.from('nexusai-oidc-salt', 'utf8'), Buffer.from(info, 'utf8'), 32),
+  );
+}
+
+export function hashOidcSessionId(rawSessionId: string, secretOverride?: string): string {
+  const hmacKey = derivePurposeKey('oidc-session-id-hmac', secretOverride);
+  return crypto.createHmac('sha256', hmacKey).update(rawSessionId, 'utf8').digest('hex');
+}
+
+export function encryptOidcToken(plaintextToken: string, secretOverride?: string): string {
+  const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+  cipher.setAAD(TOKEN_AAD);
+  const ciphertext = Buffer.concat([cipher.update(plaintextToken, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${TOKEN_ENVELOPE_VERSION}:${iv.toString('base64url')}:${authTag.toString('base64url')}:${ciphertext.toString('base64url')}`;
+}
+
+export function decryptOidcToken(payload: string, secretOverride?: string): string | null {
+  if (!payload || typeof payload !== 'string') return null;
+  const parts = payload.split(':');
+  if (parts.length !== 4 || parts[0] !== TOKEN_ENVELOPE_VERSION) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const authTag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    if (iv.length !== 12 || authTag.length !== 16) return null;
+
+    const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, iv);
+    decipher.setAAD(TOKEN_AAD);
+    decipher.setAuthTag(authTag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return plain.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export interface OidcSessionStoreAdapter {
+  saveOidcSessionRecord?(record: {
+    sessionIdHash: string;
+    userId: string | null;
+    tokenCiphertext: string;
+    createdAt: string;
+    lastActiveAt: string;
+    maxExpiresAt: string;
+  }): Promise<void>;
+  getOidcSessionRecord?(sessionIdHash: string): Promise<{
+    sessionIdHash: string;
+    userId: string | null;
+    tokenCiphertext: string;
+    createdAt: string;
+    lastActiveAt: string;
+    maxExpiresAt: string;
+  } | null>;
+  touchOidcSessionRecord?(sessionIdHash: string, lastActiveAt: string): Promise<void>;
+  deleteOidcSessionRecord?(sessionIdHash: string): Promise<void>;
+  purgeExpiredOidcSessions?(idleCutoffIso: string): Promise<number>;
 }
 
 export function getRequestOrigin(req: Request): string {
@@ -242,8 +325,8 @@ export function saveOidcSession(
     sessions.delete(oldestKey);
   }
   const sessionId = crypto.randomBytes(32).toString('hex');
-  sessions.set(sessionId, {
-    token,
+  sessions.set(hashOidcSessionId(sessionId), {
+    token: encryptOidcToken(token),
     createdAt: now,
     lastActiveAt: now,
     maxExpiresAt: now + maxTokenLifetimeMs,
@@ -256,20 +339,92 @@ export function getOidcSessionToken(
   sessionTimeoutMinutes: number,
 ): string | null {
   if (!sessionId) return null;
-  const entry = sessions.get(sessionId);
+  const sessionHash = hashOidcSessionId(sessionId);
+  const entry = sessions.get(sessionHash);
   if (!entry) return null;
   const now = Date.now();
   const idleCutoff = entry.lastActiveAt + Math.max(1, sessionTimeoutMinutes) * 60_000;
   if (entry.maxExpiresAt <= now || idleCutoff <= now) {
-    sessions.delete(sessionId);
+    sessions.delete(sessionHash);
     return null;
   }
   entry.lastActiveAt = now;
-  return entry.token;
+  return decryptOidcToken(entry.token);
 }
 
 export function deleteOidcSession(sessionId: string | undefined): void {
-  if (sessionId) sessions.delete(sessionId);
+  if (sessionId) sessions.delete(hashOidcSessionId(sessionId));
+}
+
+export async function savePersistedOidcSession(
+  params: {
+    token: string;
+    userId?: string | null;
+    sessionTimeoutMinutes: number;
+    maxTokenLifetimeMs?: number;
+  },
+  store?: OidcSessionStoreAdapter,
+): Promise<string> {
+  const maxLife = params.maxTokenLifetimeMs ?? 24 * 60 * 60 * 1000;
+  if (store?.saveOidcSessionRecord) {
+    const now = Date.now();
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    const sessionIdHash = hashOidcSessionId(sessionId);
+    const tokenCiphertext = encryptOidcToken(params.token);
+    const idleCutoffIso = new Date(now - Math.max(1, params.sessionTimeoutMinutes) * 60_000).toISOString();
+    await store.purgeExpiredOidcSessions?.(idleCutoffIso).catch(() => undefined);
+    await store.saveOidcSessionRecord({
+      sessionIdHash,
+      userId: params.userId ?? null,
+      tokenCiphertext,
+      createdAt: new Date(now).toISOString(),
+      lastActiveAt: new Date(now).toISOString(),
+      maxExpiresAt: new Date(now + maxLife).toISOString(),
+    });
+    return sessionId;
+  }
+  return saveOidcSession(params.token, params.sessionTimeoutMinutes, maxLife);
+}
+
+export async function getPersistedOidcSessionToken(
+  sessionId: string | undefined,
+  sessionTimeoutMinutes: number,
+  store?: OidcSessionStoreAdapter,
+): Promise<string | null> {
+  if (!sessionId) return null;
+  if (store?.getOidcSessionRecord) {
+    const sessionIdHash = hashOidcSessionId(sessionId);
+    const record = await store.getOidcSessionRecord(sessionIdHash);
+    if (!record) return null;
+    const now = Date.now();
+    const maxExpiresMs = Date.parse(record.maxExpiresAt);
+    const lastActiveMs = Date.parse(record.lastActiveAt);
+    const idleCutoff = lastActiveMs + Math.max(1, sessionTimeoutMinutes) * 60_000;
+    if (Number.isNaN(maxExpiresMs) || Number.isNaN(lastActiveMs) || maxExpiresMs <= now || idleCutoff <= now) {
+      await store.deleteOidcSessionRecord?.(sessionIdHash).catch(() => undefined);
+      return null;
+    }
+    const token = decryptOidcToken(record.tokenCiphertext);
+    if (!token) {
+      await store.deleteOidcSessionRecord?.(sessionIdHash).catch(() => undefined);
+      return null;
+    }
+    await store.touchOidcSessionRecord?.(sessionIdHash, new Date(now).toISOString()).catch(() => undefined);
+    return token;
+  }
+  return getOidcSessionToken(sessionId, sessionTimeoutMinutes);
+}
+
+export async function deletePersistedOidcSession(
+  sessionId: string | undefined,
+  store?: OidcSessionStoreAdapter,
+): Promise<void> {
+  if (!sessionId) return;
+  if (store?.deleteOidcSessionRecord) {
+    await store.deleteOidcSessionRecord(hashOidcSessionId(sessionId));
+    return;
+  }
+  deleteOidcSession(sessionId);
 }
 
 export function clearAllOidcTestStores(): void {

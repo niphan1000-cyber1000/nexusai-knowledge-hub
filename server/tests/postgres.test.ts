@@ -766,7 +766,7 @@ test('[MOCKED PG] cancelAgentExecution rejects cancelling terminal execution wit
   );
 });
 
-test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trgm + english FTS) and rolls back on SQL failure', async () => {
+test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, and 004 atomically (pg_trgm, english FTS, oidc_sessions) and rolls back on SQL failure', async () => {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');
   const mig003 = await fs.readFile(
@@ -780,11 +780,20 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trg
   assert.match(mig003, /ALTER TABLE document_chunks/i);
   assert.match(mig003, /VALUES \('003'/);
 
+  const mig004 = await fs.readFile(
+    path.resolve(process.cwd(), 'database/migrations/004_oidc_sessions_and_retention.sql'),
+    'utf8',
+  );
+  assert.match(mig004, /CREATE TABLE IF NOT EXISTS oidc_sessions/i);
+  assert.match(mig004, /session_id_hash TEXT PRIMARY KEY/i);
+  assert.match(mig004, /token_ciphertext TEXT NOT NULL/i);
+  assert.match(mig004, /VALUES \('004'/);
+
   const okPool = new MockPool(() => ({ rows: [], rowCount: 0 }));
   const res = await runEnterpriseMigrations(okPool);
   assert.equal(res.applied, true);
   assert.equal(res.version, CURRENT_SCHEMA_VERSION);
-  assert.deepEqual(res.versionsApplied, ['002', '003']);
+  assert.deepEqual(res.versionsApplied, ['002', '003', '004']);
   assert.ok(okPool.events.includes('BEGIN'));
   assert.ok(okPool.events.includes('COMMIT'));
   assert.equal(okPool.releasedCount, 1);
@@ -792,7 +801,7 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trg
   const recordedVersions = okPool.queries
     .filter((q) => q.text.includes('INSERT INTO schema_migrations') && q.values.length > 0)
     .map((q) => q.values[0]);
-  assert.deepEqual(recordedVersions, ['002', '003']);
+  assert.deepEqual(recordedVersions, ['002', '003', '004']);
 
   const failPool = new MockPool((sql) => {
     if (sql.includes('CREATE EXTENSION IF NOT EXISTS pg_trgm')) {
@@ -806,7 +815,7 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002 and 003 atomically (pg_trg
   assert.equal(failPool.releasedCount, 1);
 });
 
-test('[MOCKED PG] queryAuditLogs uses parameterized WHERE + COUNT(*) + LIMIT/OFFSET across full history and purgeExpiredRecords prunes old rows', async () => {
+test('[MOCKED PG] queryAuditLogs uses parameterized WHERE + COUNT(*) + LIMIT/OFFSET and previewExpiredRecords/purgeExpiredRecords separate audit vs chat retention', async () => {
   const seenSql: Array<{ sql: string; values: unknown[] }> = [];
   const pool = new MockPool((sql, values) => {
     seenSql.push({ sql, values });
@@ -832,6 +841,15 @@ test('[MOCKED PG] queryAuditLogs uses parameterized WHERE + COUNT(*) + LIMIT/OFF
         ],
         rowCount: 1,
       };
+    }
+    if (sql.includes('SELECT COUNT(*)::text AS cnt FROM audit_events')) {
+      return { rows: [{ cnt: '7' }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT COUNT(*)::text AS cnt FROM ai_traces')) {
+      return { rows: [{ cnt: '19' }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT COUNT(*)::text AS cnt FROM conversations')) {
+      return { rows: [{ cnt: '5' }], rowCount: 1 };
     }
     if (sql.includes('DELETE FROM audit_events')) {
       return { rows: [], rowCount: 12 };
@@ -868,14 +886,98 @@ test('[MOCKED PG] queryAuditLogs uses parameterized WHERE + COUNT(*) + LIMIT/OFF
   assert.equal(dataQuery.values[4], 50);
   assert.equal(dataQuery.values[5], 100);
 
-  const purged = await repo.purgeExpiredRecords(90);
-  assert.deepEqual(purged, {
-    deletedAuditLogs: 12,
-    deletedTraces: 30,
-    deletedConversations: 4,
+  const preview = await repo.previewExpiredRecords({ auditRetentionDays: 180, chatRetentionDays: 14 });
+  assert.equal(preview.auditRetentionDays, 180);
+  assert.equal(preview.chatRetentionDays, 14);
+  assert.deepEqual(preview.counts, {
+    auditLogs: 7,
+    traces: 19,
+    conversations: 5,
+    total: 31,
   });
+  // Verify distinct cutoffs were passed for audit vs chat
+  assert.ok(Date.parse(preview.chatCutoffAt) > Date.parse(preview.auditCutoffAt));
+
+  const purgeSqlStart = seenSql.length;
+  const purged = await repo.purgeExpiredRecords({ auditRetentionDays: 180, chatRetentionDays: 14 });
+  assert.equal(purged.deletedAuditLogs, 12);
+  assert.equal(purged.deletedTraces, 30);
+  assert.equal(purged.deletedConversations, 4);
   assert.ok(pool.events.includes('BEGIN'));
   assert.ok(pool.events.includes('COMMIT'));
+
+  const purgeQueries = seenSql.slice(purgeSqlStart);
+  const delAudit = purgeQueries.find((q) => q.sql.includes('DELETE FROM audit_events'))!;
+  const delConv = purgeQueries.find((q) => q.sql.includes('DELETE FROM conversations'))!;
+  assert.notEqual(delAudit.values[0], delConv.values[0]);
+  assert.ok(Date.parse(String(delConv.values[0])) > Date.parse(String(delAudit.values[0])));
+});
+
+test('[MOCKED PG] PostgresRepository persists encrypted OIDC sessions in oidc_sessions without storing raw session IDs or plaintext tokens', async () => {
+  const {
+    savePersistedOidcSession,
+    getPersistedOidcSessionToken,
+    deletePersistedOidcSession,
+  } = await import('../services/oidcSession');
+
+  const stored = new Map<string, Record<string, unknown>>();
+  const pool = new MockPool((sql, values) => {
+    if (sql.includes('DELETE FROM oidc_sessions') && sql.includes('max_expires_at <=')) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('INSERT INTO oidc_sessions')) {
+      const row = {
+        session_id_hash: values[0],
+        user_id: values[1],
+        token_ciphertext: values[2],
+        created_at: values[3],
+        last_active_at: values[4],
+        max_expires_at: values[5],
+      };
+      stored.set(String(values[0]), row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('SELECT') && sql.includes('FROM oidc_sessions')) {
+      const row = stored.get(String(values[0]));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('UPDATE oidc_sessions')) {
+      const row = stored.get(String(values[0]));
+      if (row) row.last_active_at = values[1];
+      return { rows: [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('DELETE FROM oidc_sessions WHERE session_id_hash = $1')) {
+      const existed = stored.delete(String(values[0]));
+      return { rows: [], rowCount: existed ? 1 : 0 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+  const rawToken = 'oidc-secret-jwt-access-token-xyz';
+  const sessionId = await savePersistedOidcSession(
+    {
+      token: rawToken,
+      userId: 'oidc-user-9',
+      sessionTimeoutMinutes: 30,
+    },
+    repo,
+  );
+
+  assert.equal(stored.size, 1);
+  assert.equal(stored.has(sessionId), false, 'Raw cookie sessionId must never be stored as DB key');
+  const [savedRow] = Array.from(stored.values());
+  assert.equal(String(savedRow.token_ciphertext).startsWith('v1:'), true);
+  assert.equal(String(savedRow.token_ciphertext).includes(rawToken), false);
+  assert.equal(savedRow.user_id, 'oidc-user-9');
+
+  const resolved = await getPersistedOidcSessionToken(sessionId, 30, repo);
+  assert.equal(resolved, rawToken);
+
+  await deletePersistedOidcSession(sessionId, repo);
+  assert.equal(stored.size, 0);
+  const afterLogout = await getPersistedOidcSessionToken(sessionId, 30, repo);
+  assert.equal(afterLogout, null);
 });
 
 // -----------------------------------------------------------------------------

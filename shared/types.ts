@@ -535,8 +535,22 @@ export interface ApplicationSettings {
     maxDocumentSizeMb: number;
     allowedFileFormats: DocumentFileType[];
     dataRetentionDays: number;
+    chatRetentionDays: number;
     logSensitivePrompts: boolean;
     enforceServerSideRbac: boolean;
+  };
+}
+
+export interface RetentionPurgePreview {
+  auditRetentionDays: number;
+  chatRetentionDays: number;
+  auditCutoffAt: string;
+  chatCutoffAt: string;
+  counts: {
+    auditLogs: number;
+    traces: number;
+    conversations: number;
+    total: number;
   };
 }
 

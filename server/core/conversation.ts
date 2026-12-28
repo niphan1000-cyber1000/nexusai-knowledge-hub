@@ -5,8 +5,16 @@
 import type { ChatMessage, RetrievalResult } from '../../shared/types';
 import { tokenize } from './retrieval';
 
-const FOLLOW_UP_CUE_RE =
-  /(?:\b(it|its|they|them|their|those|that|this|these|more|details?|elaborate|explain|clarify|why|how about|what about|compare|summarize|summary|continue|exception|exceptions|same|above)\b|(?:แล้วถ้า|แล้วของ|แล้วกรณี|เพิ่มเติม|ขยายความ|สรุปให้|อธิบายเพิ่ม|ข้อ\s*\d+|เรื่องนี้|เรื่องนั้น|อันนี้|อันนั้น|กรณีนี้|แบบเดียวกัน|ตามข้างต้น))/i;
+const ANAPHORA_OR_FOLLOWUP_RE =
+  /(?:\b(it|its|they|them|their|those|that|this|these|same|above|previous|former|latter|what about|how about|and what|tell me more|more details?|more info|follow[- ]?up|continue|elaborate|clarify|exception|exceptions|instead)\b|(?:แล้วถ้า|แล้วของ|แล้วกรณี|เพิ่มเติม|ขยายความ|อธิบายเพิ่ม|ข้อ\s*\d+|เรื่องนี้|เรื่องนั้น|อันนี้|อันนั้น|กรณีนี้|กรณีนั้น|แบบเดียวกัน|ตามข้างต้น))/i;
+
+const GENERIC_FRAMING_TOKENS = new Set([
+  'tell', 'me', 'about', 'explain', 'summarize', 'summary', 'compare', 'clarify', 'elaborate',
+  'why', 'how', 'what', 'when', 'where', 'who', 'which', 'many', 'much', 'long', 'else',
+  'details', 'detail', 'info', 'information', 'please', 'give', 'show', 'list',
+  'ช่วย', 'บอก', 'อธิบาย', 'สรุป', 'หน่อย', 'คือ', 'อะไร', 'กี่', 'เท่าไร', 'เท่าไหร่',
+  'ยังไง', 'อย่างไร', 'ทำไม', 'แค่ไหน', 'นาน', 'บ้าง', 'ไหม', 'มั้ย', 'ครับ', 'ค่ะ', 'คะ',
+]);
 
 function isEligibleHistoryMessage(msg: ChatMessage): boolean {
   if (msg.role === 'assistant' && msg.retrievalDetails?.groundingStatus === 'injection-blocked') {
@@ -17,7 +25,9 @@ function isEligibleHistoryMessage(msg: ChatMessage): boolean {
 
 /**
  * Formulates a retrieval query that preserves follow-up context from prior turns
- * when the current user message relies on earlier questions or anaphora.
+ * ONLY when the current message has anaphora/continuation cues, is underspecified,
+ * or briefly continues the same overlapping topic — never pulling prior keywords on
+ * short standalone topic switches (e.g., VPN -> "procurement approval limit").
  */
 export function buildConversationalRetrievalQuery(
   currentQuery: string,
@@ -37,7 +47,28 @@ export function buildConversationalRetrievalQuery(
   }
 
   const queryTokens = tokenize(clean);
-  const looksLikeFollowUp = FOLLOW_UP_CUE_RE.test(clean) || queryTokens.length <= 4;
+  const contentTokens = queryTokens.filter((t) => !GENERIC_FRAMING_TOKENS.has(t));
+
+  const lastAssistant = [...previousMessages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && isEligibleHistoryMessage(m));
+
+  const priorTopicTokens = new Set<string>();
+  for (const prevMsg of recentUsers.slice(-1)) {
+    for (const tok of tokenize(prevMsg.content)) priorTopicTokens.add(tok);
+  }
+  if (lastAssistant?.citations && lastAssistant.citations.length > 0) {
+    for (const tok of tokenize(lastAssistant.citations[0].documentTitle)) {
+      priorTopicTokens.add(tok);
+    }
+  }
+
+  const hasAnaphoraCue = ANAPHORA_OR_FOLLOWUP_RE.test(clean);
+  const isUnderspecified = contentTokens.length <= 1;
+  const hasPriorOverlap = contentTokens.some((t) => priorTopicTokens.has(t));
+  const looksLikeFollowUp =
+    hasAnaphoraCue || isUnderspecified || (queryTokens.length <= 3 && hasPriorOverlap);
+
   const lastUserQuestion = recentUsers[recentUsers.length - 1]?.content.trim() ?? '';
 
   if (!looksLikeFollowUp) {
@@ -47,9 +78,10 @@ export function buildConversationalRetrievalQuery(
   const anchorParts: string[] = [];
   const seenTokens = new Set(queryTokens);
 
-  // Pull salient topic terms from the most recent 1-2 user turns + cited titles if available
-  for (const prevMsg of recentUsers.slice(-2)) {
-    const prevTokens = tokenize(prevMsg.content);
+  // Pull salient topic terms strictly from the immediate prior turn so abandoned earlier topics never leak in
+  const latestPrevUser = recentUsers[recentUsers.length - 1];
+  if (latestPrevUser) {
+    const prevTokens = tokenize(latestPrevUser.content);
     const freshTerms = prevTokens.filter((t) => !seenTokens.has(t)).slice(0, 8);
     if (freshTerms.length > 0) {
       for (const t of freshTerms) seenTokens.add(t);
@@ -58,9 +90,6 @@ export function buildConversationalRetrievalQuery(
   }
 
   // Also grab document titles from the latest assistant response citations if relevant
-  const lastAssistant = [...previousMessages]
-    .reverse()
-    .find((m) => m.role === 'assistant' && isEligibleHistoryMessage(m));
   if (lastAssistant?.citations && lastAssistant.citations.length > 0) {
     const titleTokens = tokenize(lastAssistant.citations[0].documentTitle)
       .filter((t) => !seenTokens.has(t))

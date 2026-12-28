@@ -124,6 +124,7 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
     maxDocumentSizeMb: 10,
     allowedFileFormats: ['txt', 'md', 'csv', 'json'],
     dataRetentionDays: 90,
+    chatRetentionDays: 90,
     logSensitivePrompts: false,
     enforceServerSideRbac: true,
   },

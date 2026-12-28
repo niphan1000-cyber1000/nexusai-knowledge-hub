@@ -1940,17 +1940,40 @@ test('Workspace settings enforce retrieval defaults, defaultLanguage, logSensiti
     const rbacBody = await rbacDisableRes.json();
     assert.equal(rbacBody.error.code, 'RBAC_CANNOT_BE_DISABLED');
 
-    // Seed an expired audit entry (> 30 days old) and update settings with retention=30d, th-TH, topK=2, logSensitivePrompts=true
-    const ancientIso = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    // Seed audit events (100d old + 20d old) and a 20d-old conversation; saving settings MUST NOT auto-delete anything
+    const oldAudit100Iso = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    const audit20Iso = new Date(Date.now() - 20 * 86_400_000).toISOString();
     await srv.repo.recordAudit({
       actor: 'old@apex.example',
       actorRole: 'Department User',
       action: 'document.old_event',
       resourceType: 'Document',
-      resourceId: 'old-doc-1',
+      resourceId: 'old-doc-100d',
       severity: 'Low',
       outcome: 'Success',
-      timestamp: ancientIso,
+      timestamp: oldAudit100Iso,
+    });
+    await srv.repo.recordAudit({
+      actor: 'recent@apex.example',
+      actorRole: 'Department User',
+      action: 'document.recent_event',
+      resourceType: 'Document',
+      resourceId: 'mid-doc-20d',
+      severity: 'Low',
+      outcome: 'Success',
+      timestamp: audit20Iso,
+    });
+    await srv.repo.saveConversation({
+      id: 'conv-old-20d',
+      title: 'Old Chat 20d',
+      ownerId: 'user-admin',
+      knowledgeBaseId: 'all',
+      departmentFilter: 'All',
+      model: 'gemini-helium',
+      createdAt: audit20Iso,
+      updatedAt: audit20Iso,
+      messages: [],
+      isDemoData: true,
     });
 
     const saveRes = await fetch(`${srv.baseUrl}/api/settings`, {
@@ -1979,6 +2002,7 @@ test('Workspace settings enforce retrieval defaults, defaultLanguage, logSensiti
           maxDocumentSizeMb: 10,
           allowedFileFormats: ['txt', 'md', 'json', 'csv'],
           dataRetentionDays: 30,
+          chatRetentionDays: 14,
           logSensitivePrompts: true,
           enforceServerSideRbac: true,
         },
@@ -1986,13 +2010,68 @@ test('Workspace settings enforce retrieval defaults, defaultLanguage, logSensiti
     });
     assert.equal(saveRes.status, 200);
 
-    // Expired record was purged
+    // Saving settings MUST NOT delete expired records automatically
+    const stillThereAudit = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?q=old-doc-100d`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(stillThereAudit.total, 1);
+
+    // Non-admin cannot preview or purge retention data
+    const nonAdminPreview = await fetch(`${srv.baseUrl}/api/retention/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-auditor' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(nonAdminPreview.status, 403);
+
+    // Preview returns exact separated counts (100d audit matches 30d audit retention; 20d audit is spared; 20d chat matches 14d chat retention)
+    const previewRes = await fetch(`${srv.baseUrl}/api/retention/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(previewRes.status, 200);
+    const { preview } = await previewRes.json();
+    assert.equal(preview.auditRetentionDays, 30);
+    assert.equal(preview.chatRetentionDays, 14);
+    assert.equal(preview.counts.auditLogs, 1);
+    assert.ok(preview.counts.conversations >= 1);
+
+    // Purge without explicit { confirm: true } MUST be rejected 400
+    const unconfirmedPurge = await fetch(`${srv.baseUrl}/api/retention/purge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ confirm: false }),
+    });
+    assert.equal(unconfirmedPurge.status, 400);
+
+    // Confirmed purge deletes 100d audit and 20d chat while preserving 20d audit log
+    const confirmedPurge = await fetch(`${srv.baseUrl}/api/retention/purge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ confirm: true }),
+    });
+    assert.equal(confirmedPurge.status, 200);
+    const purgeBody = await confirmedPurge.json();
+    assert.equal(purgeBody.purged, true);
+    assert.equal(purgeBody.deletedAuditLogs, 1);
+    assert.ok(purgeBody.deletedConversations >= 1);
+
     const oldAuditCheck = await (
-      await fetch(`${srv.baseUrl}/api/audit-logs?q=old-doc-1`, {
+      await fetch(`${srv.baseUrl}/api/audit-logs?q=old-doc-100d`, {
         headers: { 'X-Nexus-User-Id': 'user-auditor' },
       })
     ).json();
     assert.equal(oldAuditCheck.total, 0);
+
+    const preservedAuditCheck = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?q=mid-doc-20d`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.equal(preservedAuditCheck.total, 1);
 
     // /api/session/me returns workspaceDescription & workspaceDefaults
     const me = await (
@@ -2034,6 +2113,213 @@ test('Workspace settings enforce retrieval defaults, defaultLanguage, logSensiti
     ).json();
     assert.equal(promptAudit.total, 1);
     assert.ok(promptAudit.logs[0].sanitizedMetadata.promptPreview.includes('VPN MFA timeout'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Multi-turn chat topic switch retrieves Procurement Approval Procedure without VPN keyword pollution', async () => {
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => false,
+  });
+  try {
+    // Turn 1: VPN question
+    const turn1Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'How do I fix VPN GW-408 MFA timeout errors?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(turn1Res.status, 200);
+    const turn1 = await turn1Res.json();
+    assert.equal(
+      turn1.assistantMessage.citations.some((c: { documentTitle: string }) => c.documentTitle.includes('VPN')),
+      true,
+    );
+
+    // Turn 2: Short standalone topic switch ("procurement approval limit") inside the SAME conversation
+    const turn2Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: turn1.conversation.id,
+        query: 'procurement approval limit',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(turn2Res.status, 200);
+    const turn2 = await turn2Res.json();
+    assert.ok(turn2.assistantMessage.citations.length > 0);
+    assert.equal(turn2.assistantMessage.citations[0].documentTitle, 'Procurement Approval Procedure');
+    assert.equal(turn2.assistantMessage.content.includes('Follow-up context applied'), false);
+    assert.equal(
+      turn2.assistantMessage.retrievalDetails.pipelineStages.some((s: { name: string }) =>
+        s.name.includes('Multi-turn follow-up context resolution'),
+      ),
+      false,
+    );
+
+    // Turn 3: Genuine follow-up on procurement exceptions stays scoped to Procurement (never VPN)
+    const turn3Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: turn1.conversation.id,
+        query: 'What about exceptions?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(turn3Res.status, 200);
+    const turn3 = await turn3Res.json();
+    assert.equal(turn3.assistantMessage.citations[0].documentTitle, 'Procurement Approval Procedure');
+    assert.equal(
+      turn3.assistantMessage.retrievalDetails.pipelineStages.some((s: { name: string }) =>
+        s.name.includes('Multi-turn follow-up context resolution'),
+      ),
+      true,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('LIVE OIDC session persists encrypted token in repository store across callback, authenticated API access, and logout', async () => {
+  const { OidcJwtAuthProvider } = await import('../services/oidcAuth');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const rawJwk = publicKey.export({ format: 'jwk' });
+  const jwk = { ...rawJwk, kty: rawJwk.kty ?? 'RSA', kid: 'pg-oidc-k1', use: 'sig', alg: 'RS256' };
+  const issuer = 'https://login.example.com/pg-tenant/v2.0';
+  const audience = 'api://nexus-pg-sessions';
+  const clientId = 'pg-sso-client';
+
+  // Wrap a DemoRepository with real encrypted DB-style OIDC session storage hooks
+  const persistedOidcTable = new Map<string, {
+    sessionIdHash: string;
+    userId: string | null;
+    tokenCiphertext: string;
+    createdAt: string;
+    lastActiveAt: string;
+    maxExpiresAt: string;
+  }>();
+  const repo = new DemoRepository({ seed: true, initialMode: 'LIVE' }) as DemoRepository & {
+    saveOidcSessionRecord: (rec: NonNullable<Parameters<NonNullable<typeof DemoRepository.prototype>['getUserById']>[0]> extends never ? never : {
+      sessionIdHash: string;
+      userId: string | null;
+      tokenCiphertext: string;
+      createdAt: string;
+      lastActiveAt: string;
+      maxExpiresAt: string;
+    }) => Promise<void>;
+    getOidcSessionRecord: (h: string) => Promise<{
+      sessionIdHash: string;
+      userId: string | null;
+      tokenCiphertext: string;
+      createdAt: string;
+      lastActiveAt: string;
+      maxExpiresAt: string;
+    } | null>;
+    touchOidcSessionRecord: (h: string, ts: string) => Promise<void>;
+    deleteOidcSessionRecord: (h: string) => Promise<void>;
+    purgeExpiredOidcSessions: (cutoff: string) => Promise<number>;
+  };
+  repo.saveOidcSessionRecord = async (rec) => {
+    persistedOidcTable.set(rec.sessionIdHash, rec);
+  };
+  repo.getOidcSessionRecord = async (h) => persistedOidcTable.get(h) ?? null;
+  repo.touchOidcSessionRecord = async (h, ts) => {
+    const row = persistedOidcTable.get(h);
+    if (row) row.lastActiveAt = ts;
+  };
+  repo.deleteOidcSessionRecord = async (h) => {
+    persistedOidcTable.delete(h);
+  };
+  repo.purgeExpiredOidcSessions = async () => 0;
+
+  let issuedNonce = '';
+  let mintedAccessToken = '';
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: 'https://login.example.com/pg-tenant/discovery/v2.0/keys',
+    roleClaim: 'roles',
+    roleMappings: [{ claimValue: 'Nexus.Admin', role: 'Platform Administrator', maxClassification: 'Restricted' }],
+    fetchJwks: async () => ({ keys: [jwk] }),
+  });
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '', oidcIssuer: issuer, oidcAudience: audience, oidcClientId: clientId },
+    liveAuthProvider: provider,
+    repository: repo,
+    isGeminiAvailable: () => true,
+    fetchOidcDiscovery: async () => ({
+      authorization_endpoint: 'https://login.example.com/pg-tenant/oauth2/v2.0/authorize',
+      token_endpoint: 'https://login.example.com/pg-tenant/oauth2/v2.0/token',
+    }),
+    exchangeOidcCode: async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const idToken = signRs256Jwt(
+        { iss: issuer, aud: clientId, sub: 'pg-oidc-sub-1', nonce: issuedNonce, exp: now + 300, email: 'pg.sso@apex.example', name: 'PG SSO', roles: ['Nexus.Admin'] },
+        privateKey,
+        { kid: 'pg-oidc-k1' },
+      );
+      mintedAccessToken = signRs256Jwt(
+        { iss: issuer, aud: audience, sub: 'pg-oidc-sub-1', exp: now + 300, email: 'pg.sso@apex.example', name: 'PG SSO', roles: ['Nexus.Admin'] },
+        privateKey,
+        { kid: 'pg-oidc-k1' },
+      );
+      return { id_token: idToken, access_token: mintedAccessToken };
+    },
+  });
+
+  try {
+    const authUrlRes = await fetch(`${srv.baseUrl}/api/auth/url`);
+    const { url } = await authUrlRes.json();
+    const parsed = new URL(url);
+    issuedNonce = parsed.searchParams.get('nonce')!;
+    const state = parsed.searchParams.get('state')!;
+    const stateCookie = (authUrlRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const cbRes = await fetch(
+      `${srv.baseUrl}/auth/callback?code=code-pg-1&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: stateCookie } },
+    );
+    assert.equal(cbRes.status, 200);
+    const setCookies = cbRes.headers.getSetCookie ? cbRes.headers.getSetCookie() : [cbRes.headers.get('set-cookie') ?? ''];
+    const sessCookie = setCookies.find((c) => c.includes('oidc_session=') && !c.includes('Max-Age=0'))!.split(';')[0];
+    const rawSessionId = sessCookie.split('=')[1];
+
+    // Verify encrypted record persisted in DB store with hashed session key & encrypted token
+    assert.equal(persistedOidcTable.size, 1);
+    assert.equal(persistedOidcTable.has(rawSessionId), false);
+    const [storedRow] = Array.from(persistedOidcTable.values());
+    assert.equal(storedRow.tokenCiphertext.startsWith('v1:'), true);
+    assert.equal(storedRow.tokenCiphertext.includes(mintedAccessToken), false);
+
+    // Session cookie authenticates /api/session/me via persisted encrypted DB lookup
+    const meRes = await fetch(`${srv.baseUrl}/api/session/me`, { headers: { Cookie: sessCookie } });
+    assert.equal(meRes.status, 200);
+    const me = await meRes.json();
+    assert.equal(me.user.email, 'pg.sso@apex.example');
+
+    // Logout removes persisted DB session
+    const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: sessCookie, Origin: srv.baseUrl },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(persistedOidcTable.size, 0);
+
+    const meAfterLogout = await fetch(`${srv.baseUrl}/api/session/me`, { headers: { Cookie: sessCookie } });
+    assert.equal(meAfterLogout.status, 401);
   } finally {
     await srv.close();
   }

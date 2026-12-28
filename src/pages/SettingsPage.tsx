@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Save } from 'lucide-react';
-import type { ApplicationSettings, IntegrationStatus } from '../../shared/types';
+import { AlertTriangle, Save, Trash2 } from 'lucide-react';
+import type { ApplicationSettings, IntegrationStatus, RetentionPurgePreview } from '../../shared/types';
 import { api } from '../services/api';
 import { useAppContext } from '../context/AppContext';
 import { PageHeader, Panel, StateLabel } from '../components/ui/DataPrimitives';
@@ -12,6 +12,9 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<ApplicationSettings | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [saving, setSaving] = useState(false);
+  const [retentionPreview, setRetentionPreview] = useState<RetentionPurgePreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [purging, setPurging] = useState(false);
   const [accessDenied, setAccessDenied] = useState<string | null>(null);
   const { showToast, refreshContext, currentUser } = useAppContext();
   const isAdmin = currentUser?.role === 'Platform Administrator';
@@ -43,6 +46,43 @@ export function SettingsPage() {
       showToast(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handlePreviewRetention = async () => {
+    if (!settings) return;
+    setPreviewLoading(true);
+    try {
+      const res = await api.previewRetentionPurge({
+        auditRetentionDays: settings.security.dataRetentionDays,
+        chatRetentionDays: settings.security.chatRetentionDays ?? settings.security.dataRetentionDays,
+      });
+      setRetentionPreview(res.preview);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to preview expired records.', 'error');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleConfirmPurge = async () => {
+    if (!retentionPreview) return;
+    setPurging(true);
+    try {
+      const res = await api.executeRetentionPurge({
+        confirm: true,
+        auditRetentionDays: retentionPreview.auditRetentionDays,
+        chatRetentionDays: retentionPreview.chatRetentionDays,
+      });
+      setRetentionPreview(null);
+      showToast(
+        `Purged ${res.deletedAuditLogs} audit logs, ${res.deletedTraces} traces, and ${res.deletedConversations} chats.`,
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to purge expired records.', 'error');
+    } finally {
+      setPurging(false);
     }
   };
 
@@ -242,7 +282,7 @@ export function SettingsPage() {
 
           {tab === 'security' && (
             <div className="space-y-4">
-              <div className="grid sm:grid-cols-3 gap-4">
+              <div className="grid sm:grid-cols-2 gap-4">
                 <label className="block">
                   <span className="text-slate-300 font-medium">Session Timeout (min)</span>
                   <input type="number" min={5} max={480} value={settings.security.sessionTimeoutMinutes} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, sessionTimeoutMinutes: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
@@ -252,18 +292,109 @@ export function SettingsPage() {
                   <input type="number" min={1} max={25} value={settings.security.maxDocumentSizeMb} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, maxDocumentSizeMb: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
                 </label>
                 <label className="block">
-                  <span className="text-slate-300 font-medium">Retention (days)</span>
-                  <input type="number" min={7} max={3650} value={settings.security.dataRetentionDays} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, dataRetentionDays: Number(e.target.value) } })} className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono" />
+                  <span className="text-slate-300 font-medium">Audit Log &amp; Trace Retention (days)</span>
+                  <input
+                    type="number"
+                    min={7}
+                    max={3650}
+                    value={settings.security.dataRetentionDays}
+                    onChange={(e) => {
+                      setRetentionPreview(null);
+                      setSettings({ ...settings, security: { ...settings.security, dataRetentionDays: Number(e.target.value) } });
+                    }}
+                    className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-300 font-medium">Chat History Retention (days)</span>
+                  <input
+                    type="number"
+                    min={7}
+                    max={3650}
+                    value={settings.security.chatRetentionDays ?? settings.security.dataRetentionDays}
+                    onChange={(e) => {
+                      setRetentionPreview(null);
+                      setSettings({ ...settings, security: { ...settings.security, chatRetentionDays: Number(e.target.value) } });
+                    }}
+                    className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono"
+                  />
                 </label>
               </div>
+              <p className="text-[11px] text-slate-400 bg-[#0A101D] border border-slate-800 rounded-lg p-3">
+                Saving retention settings updates workspace policy only and never deletes existing records automatically. Use the explicit purge tool below to inspect counts and confirm deletion.
+              </p>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={settings.security.logSensitivePrompts} onChange={(e) => setSettings({ ...settings, security: { ...settings.security, logSensitivePrompts: e.target.checked } })} className="accent-cyan-500 w-4 h-4" />
                 <span className="text-slate-300">Log sanitized prompt previews in audit trail (not recommended in strict privacy environments)</span>
               </label>
               <label className="flex items-center gap-2 cursor-not-allowed opacity-80">
                 <input type="checkbox" checked={true} disabled readOnly className="accent-cyan-500 w-4 h-4" />
-                <span className="text-slate-400">Enforce backend department & classification authorization filters (Locked ON)</span>
+                <span className="text-slate-400">Enforce backend department &amp; classification authorization filters (Locked ON)</span>
               </label>
+
+              <div className="rounded-lg bg-[#0A101D] border border-slate-800 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-slate-100 font-semibold text-xs">Manual Data Retention Purge</h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Preview expired audit logs, traces, and chat conversations separately before confirming permanent removal.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!isAdmin || previewLoading || purging}
+                    onClick={() => void handlePreviewRetention()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-amber-300" />
+                    {previewLoading ? 'Counting...' : 'Preview Expired Records'}
+                  </button>
+                </div>
+
+                {retentionPreview && (
+                  <div className="rounded-lg bg-amber-950/20 border border-amber-700/40 p-3.5 space-y-3">
+                    <div className="flex items-start gap-2 text-amber-200">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="space-y-1 text-[11px]">
+                        <p className="font-semibold">
+                          {retentionPreview.counts.total === 0
+                            ? 'No expired records match these retention thresholds.'
+                            : `${retentionPreview.counts.total} expired record${retentionPreview.counts.total === 1 ? '' : 's'} ready for permanent removal:`}
+                        </p>
+                        <div className="grid sm:grid-cols-3 gap-2 pt-1 font-mono text-slate-200">
+                          <div className="rounded bg-[#070B14] border border-slate-800 px-2.5 py-1.5">
+                            Audit Logs ({retentionPreview.auditRetentionDays}d): <span className="text-amber-300">{retentionPreview.counts.auditLogs}</span>
+                          </div>
+                          <div className="rounded bg-[#070B14] border border-slate-800 px-2.5 py-1.5">
+                            AI Traces ({retentionPreview.auditRetentionDays}d): <span className="text-amber-300">{retentionPreview.counts.traces}</span>
+                          </div>
+                          <div className="rounded bg-[#070B14] border border-slate-800 px-2.5 py-1.5">
+                            Chat History ({retentionPreview.chatRetentionDays}d): <span className="text-amber-300">{retentionPreview.counts.conversations}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRetentionPreview(null)}
+                        disabled={purging}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmPurge()}
+                        disabled={purging || retentionPreview.counts.total === 0}
+                        className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {purging ? 'Purging...' : `Confirm Purge (${retentionPreview.counts.total})`}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

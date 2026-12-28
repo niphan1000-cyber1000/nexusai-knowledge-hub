@@ -18,6 +18,7 @@ import type {
   GovernanceFinding,
   IntegrationCheck,
   KnowledgeBase,
+  RetentionPurgePreview,
   RetrievalMetadata,
   RetrievalParams,
   RetrievalResult,
@@ -64,6 +65,56 @@ export interface HybridDbSearchResult {
   chunksConsidered: number;
   authorizedChunks: number;
   retrievalBackend: NonNullable<RetrievalMetadata['retrievalBackend']>;
+}
+
+export interface RetentionPolicyDays {
+  auditRetentionDays: number;
+  chatRetentionDays: number;
+}
+
+export interface RetentionPurgeResult {
+  deletedAuditLogs: number;
+  deletedTraces: number;
+  deletedConversations: number;
+  auditCutoffAt: string;
+  chatCutoffAt: string;
+}
+
+export interface OidcSessionRecord {
+  sessionIdHash: string;
+  userId: string | null;
+  tokenCiphertext: string;
+  createdAt: string;
+  lastActiveAt: string;
+  maxExpiresAt: string;
+}
+
+export function normalizeRetentionPolicy(
+  policy: RetentionPolicyDays | number,
+): {
+  auditRetentionDays: number;
+  chatRetentionDays: number;
+  auditCutoffAt: string;
+  chatCutoffAt: string;
+  auditCutoffMs: number;
+  chatCutoffMs: number;
+} {
+  const clamp = (d: number) => Math.max(7, Math.min(3650, Math.floor(d)));
+  const rawAudit = typeof policy === 'number' ? policy : policy.auditRetentionDays;
+  const rawChat = typeof policy === 'number' ? policy : policy.chatRetentionDays;
+  const auditRetentionDays = clamp(rawAudit);
+  const chatRetentionDays = clamp(rawChat);
+  const now = Date.now();
+  const auditCutoffMs = now - auditRetentionDays * 86_400_000;
+  const chatCutoffMs = now - chatRetentionDays * 86_400_000;
+  return {
+    auditRetentionDays,
+    chatRetentionDays,
+    auditCutoffAt: new Date(auditCutoffMs).toISOString(),
+    chatCutoffAt: new Date(chatCutoffMs).toISOString(),
+    auditCutoffMs,
+    chatCutoffMs,
+  };
 }
 
 export interface KnowledgeRepository {
@@ -141,7 +192,15 @@ export interface KnowledgeRepository {
   listAuditLogs(limit?: number): Promise<AuditEvent[]>;
   queryAuditLogs(query: AuditLogQuery): Promise<AuditLogQueryResult>;
   recordAudit(event: AuditEventInput): Promise<AuditEvent>;
-  purgeExpiredRecords(retentionDays: number): Promise<{ deletedAuditLogs: number; deletedTraces: number; deletedConversations: number }>;
+  previewExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgePreview>;
+  purgeExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgeResult>;
+
+  // Persistent OIDC sessions (PostgreSQL encrypted storage)
+  saveOidcSessionRecord?(record: OidcSessionRecord): Promise<void>;
+  getOidcSessionRecord?(sessionIdHash: string): Promise<OidcSessionRecord | null>;
+  touchOidcSessionRecord?(sessionIdHash: string, lastActiveAt: string): Promise<void>;
+  deleteOidcSessionRecord?(sessionIdHash: string): Promise<void>;
+  purgeExpiredOidcSessions?(idleCutoffIso: string): Promise<number>;
 }
 
 export class DemoRepository implements KnowledgeRepository {
@@ -542,23 +601,39 @@ export class DemoRepository implements KnowledgeRepository {
     return created;
   }
 
-  async purgeExpiredRecords(retentionDays: number): Promise<{
-    deletedAuditLogs: number;
-    deletedTraces: number;
-    deletedConversations: number;
-  }> {
-    const safeDays = Math.max(7, Math.min(3650, Math.floor(retentionDays)));
-    const cutoffMs = Date.now() - safeDays * 86_400_000;
+  async previewExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgePreview> {
+    const resolved = normalizeRetentionPolicy(policy);
+    const auditLogs = this.auditLogs.filter((l) => Date.parse(l.timestamp) < resolved.auditCutoffMs).length;
+    const traces = this.traces.filter((t) => Date.parse(t.timestamp) < resolved.auditCutoffMs).length;
+    const conversations = this.conversations.filter((c) => Date.parse(c.updatedAt) < resolved.chatCutoffMs).length;
+    return {
+      auditRetentionDays: resolved.auditRetentionDays,
+      chatRetentionDays: resolved.chatRetentionDays,
+      auditCutoffAt: resolved.auditCutoffAt,
+      chatCutoffAt: resolved.chatCutoffAt,
+      counts: {
+        auditLogs,
+        traces,
+        conversations,
+        total: auditLogs + traces + conversations,
+      },
+    };
+  }
+
+  async purgeExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgeResult> {
+    const resolved = normalizeRetentionPolicy(policy);
     const beforeAudits = this.auditLogs.length;
-    this.auditLogs = this.auditLogs.filter((l) => Date.parse(l.timestamp) >= cutoffMs);
+    this.auditLogs = this.auditLogs.filter((l) => Date.parse(l.timestamp) >= resolved.auditCutoffMs);
     const beforeTraces = this.traces.length;
-    this.traces = this.traces.filter((t) => Date.parse(t.timestamp) >= cutoffMs);
+    this.traces = this.traces.filter((t) => Date.parse(t.timestamp) >= resolved.auditCutoffMs);
     const beforeConvs = this.conversations.length;
-    this.conversations = this.conversations.filter((c) => Date.parse(c.updatedAt) >= cutoffMs);
+    this.conversations = this.conversations.filter((c) => Date.parse(c.updatedAt) >= resolved.chatCutoffMs);
     return {
       deletedAuditLogs: beforeAudits - this.auditLogs.length,
       deletedTraces: beforeTraces - this.traces.length,
       deletedConversations: beforeConvs - this.conversations.length,
+      auditCutoffAt: resolved.auditCutoffAt,
+      chatCutoffAt: resolved.chatCutoffAt,
     };
   }
 }
