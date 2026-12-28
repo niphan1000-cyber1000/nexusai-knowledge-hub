@@ -45,6 +45,7 @@ export const UploadDocumentSchema = z.object({
   classification: ClassificationSchema.default('Internal'),
   fileName: z.string().trim().min(1).max(180),
   fileSizeBytes: z.number().int().min(1).max(10 * 1024 * 1024),
+  contentType: z.string().trim().max(120).optional(),
   content: z.string().max(1_500_000).default(''),
 });
 

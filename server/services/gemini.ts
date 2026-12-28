@@ -81,12 +81,16 @@ export async function generateGroundedResponse(params: {
   };
 }
 
-export async function embedTextsWithGemini(texts: string[]): Promise<number[][]> {
+export async function embedTextsWithGemini(
+  texts: string[],
+  expectedDimensions?: number,
+): Promise<number[][]> {
   if (texts.length === 0) return [];
   const ai = getClient();
   const result = await ai.models.embedContent({
     model: GEMINI_EMBEDDING_MODEL,
     contents: texts,
+    ...(expectedDimensions ? { config: { outputDimensionality: expectedDimensions } } : {}),
   });
   const embeddings = result.embeddings ?? [];
   if (embeddings.length !== texts.length) {
@@ -103,11 +107,11 @@ export async function embedTextsWithGemini(texts: string[]): Promise<number[][]>
     }
     return vals;
   });
-  const expectedDim = vectors[0].length;
-  for (let i = 1; i < vectors.length; i += 1) {
-    if (vectors[i].length !== expectedDim) {
+  const actualDim = expectedDimensions ?? vectors[0].length;
+  for (let i = 0; i < vectors.length; i += 1) {
+    if (vectors[i].length !== actualDim) {
       throw makeGeminiError(
-        `Inconsistent embedding dimensions returned by Gemini (${vectors[i].length} vs ${expectedDim}).`,
+        `Embedding dimension mismatch returned by Gemini for item ${i} (${vectors[i].length} vs expected ${actualDim}).`,
         'EMBEDDING_DIMENSION_MISMATCH',
         502,
       );

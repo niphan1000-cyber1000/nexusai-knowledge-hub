@@ -9,6 +9,8 @@ import {
   scanPii,
   sanitizeFileName,
   isAuthorizedForDocument,
+  isDocumentWithinKnowledgeBasePolicy,
+  isAuthorizedForKbAndDocument,
   hasPermission,
   canAccessConversation,
   canManageDocument,
@@ -20,6 +22,16 @@ import {
   SlidingWindowRateLimiter,
   sanitizeMetadataForLog,
 } from './security';
+import {
+  applyApprovalDecision,
+  applyAgentCancellation,
+  isValidAgentTransition,
+  isTerminalAgentStatus,
+} from './agentStateMachine';
+import {
+  isAllowedUploadContentType,
+  containsBinaryNullBytes,
+} from '../services/ingestion';
 import {
   chunkText,
   buildDemoEmbeddingVector,
@@ -35,7 +47,7 @@ import {
   estimateApiCostUsd,
 } from './evaluation';
 import { UploadDocumentSchema, isSafeHttpUrl } from '../../shared/validation';
-import type { DocumentChunk, DocumentRecord, User } from '../../shared/types';
+import type { AgentExecution, DocumentChunk, DocumentRecord, User } from '../../shared/types';
 
 const adminUser: User = {
   id: 'u-admin',
@@ -364,3 +376,130 @@ test('CosineVectorRetriever skips chunks with incompatible embedding models or d
   assert.equal(out.results.length, 1);
   assert.equal(out.results[0].documentTitle, 'Live Match Chunk');
 });
+
+function makePendingAgentRun(overrides: Partial<AgentExecution> = {}): AgentExecution {
+  return {
+    id: 'run-test-1',
+    agentId: 'it-support',
+    agentName: 'IT Support Triage Agent',
+    ownerId: 'u-hr',
+    department: 'Human Resources',
+    objective: 'Escalate VPN outage ticket',
+    status: 'Waiting for approval',
+    mode: 'DEMO',
+    isSimulated: true,
+    startedAt: '2026-12-27T00:00:00.000Z',
+    durationMs: 120,
+    stepsUsed: 3,
+    maxSteps: 6,
+    steps: [
+      {
+        id: 'step-1',
+        stepNumber: 1,
+        stage: 'Review',
+        title: 'Await approval',
+        detail: 'Needs operator confirmation',
+        durationMs: 10,
+        status: 'waiting',
+        timestamp: '2026-12-27T00:00:01.000Z',
+      },
+    ],
+    citations: [],
+    finalOutput: 'Pending approval',
+    pendingApproval: {
+      id: 'app-1',
+      actionTitle: 'Create P2 Incident',
+      actionDescription: 'Escalate to Network Ops',
+      riskLevel: 'Medium',
+      proposedPayload: { queue: 'network-ops', priority: 'P2' },
+    },
+    isDemoData: true,
+    ...overrides,
+  };
+}
+
+test('agentStateMachine allows valid transitions and blocks duplicate, post-cancel, and terminal mutations', () => {
+  assert.equal(isValidAgentTransition('Pending', 'Running'), true);
+  assert.equal(isValidAgentTransition('Waiting for approval', 'Completed'), true);
+  assert.equal(isValidAgentTransition('Waiting for approval', 'Cancelled'), true);
+  assert.equal(isValidAgentTransition('Completed', 'Cancelled'), false);
+  assert.equal(isValidAgentTransition('Cancelled', 'Completed'), false);
+  assert.equal(isTerminalAgentStatus('Completed'), true);
+  assert.equal(isTerminalAgentStatus('Waiting for approval'), false);
+
+  const pending = makePendingAgentRun();
+  const approved = applyApprovalDecision(pending, 'Approved', adminUser, 'Looks good', '2026-12-27T01:00:00.000Z');
+  assert.equal(approved.status, 'Completed');
+  assert.equal(approved.pendingApproval?.decision, 'Approved');
+  assert.equal(approved.pendingApproval?.decidedBy, adminUser.email);
+  assert.equal(approved.steps[0].status, 'completed');
+
+  // Duplicate approval blocked
+  assert.throws(
+    () => applyApprovalDecision(approved, 'Approved', adminUser, 'Again'),
+    (err: Error & { code?: string; status?: number }) => err.code === 'APPROVAL_ALREADY_DECIDED' && err.status === 409,
+  );
+
+  // Cancel after completion blocked
+  assert.throws(
+    () => applyAgentCancellation(approved),
+    (err: Error & { code?: string; status?: number }) => err.code === 'INVALID_STATE_TRANSITION' && err.status === 409,
+  );
+
+  // Cancel then approve blocked
+  const cancelled = applyAgentCancellation(pending, '2026-12-27T01:05:00.000Z');
+  assert.equal(cancelled.status, 'Cancelled');
+  assert.equal(cancelled.steps[0].status, 'skipped');
+  assert.throws(
+    () => applyApprovalDecision(cancelled, 'Approved', adminUser, 'Too late'),
+    (err: Error & { code?: string; status?: number }) => err.code === 'INVALID_STATE_TRANSITION' && err.status === 409,
+  );
+
+  // Missing pending approval returns 404
+  assert.throws(
+    () => applyApprovalDecision(makePendingAgentRun({ pendingApproval: undefined }), 'Approved', adminUser, ''),
+    (err: Error & { code?: string; status?: number }) => err.code === 'APPROVAL_NOT_FOUND' && err.status === 404,
+  );
+
+  // Reject transitions to Cancelled
+  const rejected = applyApprovalDecision(pending, 'Rejected', adminUser, 'Policy hold');
+  assert.equal(rejected.status, 'Cancelled');
+  assert.equal(rejected.pendingApproval?.decision, 'Rejected');
+});
+
+test('dual KB + Document policy enforces department equality and classification ceiling', () => {
+  const hrInternalKb = { department: 'Human Resources' as const, classification: 'Internal' as const };
+  assert.equal(isDocumentWithinKnowledgeBasePolicy({ department: 'Human Resources', classification: 'Public' }, hrInternalKb), true);
+  assert.equal(isDocumentWithinKnowledgeBasePolicy({ department: 'Human Resources', classification: 'Internal' }, hrInternalKb), true);
+  assert.equal(isDocumentWithinKnowledgeBasePolicy({ department: 'Human Resources', classification: 'Confidential' }, hrInternalKb), false);
+  assert.equal(isDocumentWithinKnowledgeBasePolicy({ department: 'Cybersecurity', classification: 'Internal' }, hrInternalKb), false);
+
+  assert.equal(
+    isAuthorizedForKbAndDocument(deptUser, hrInternalKb, { department: 'Human Resources', classification: 'Internal' }),
+    true,
+  );
+  // Even if doc itself is Internal HR, a Confidential KB blocks access for Internal-max deptUser
+  assert.equal(
+    isAuthorizedForKbAndDocument(
+      deptUser,
+      { department: 'Human Resources', classification: 'Confidential' },
+      { department: 'Human Resources', classification: 'Internal' },
+    ),
+    false,
+  );
+});
+
+test('upload MIME type allowlist and binary null-byte detector reject unsafe payloads', () => {
+  assert.equal(isAllowedUploadContentType(undefined), true);
+  assert.equal(isAllowedUploadContentType('text/plain; charset=utf-8'), true);
+  assert.equal(isAllowedUploadContentType('text/markdown'), true);
+  assert.equal(isAllowedUploadContentType('application/json'), true);
+  assert.equal(isAllowedUploadContentType('text/csv'), true);
+  assert.equal(isAllowedUploadContentType('application/pdf'), false);
+  assert.equal(isAllowedUploadContentType('application/vnd.openxmlformats-officedocument.wordprocessingml.document'), false);
+  assert.equal(isAllowedUploadContentType('application/octet-stream'), false);
+
+  assert.equal(containsBinaryNullBytes('clean utf-8 text'), false);
+  assert.equal(containsBinaryNullBytes('bad\u0000binary'), true);
+});
+

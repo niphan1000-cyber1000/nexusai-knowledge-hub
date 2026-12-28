@@ -65,7 +65,7 @@ export function getAuthMode(res: Response): AuthMode {
 export interface CreateAuthMiddlewareOptions {
   getMode: () => AppMode;
   allowDemoIdentity: boolean;
-  lookupDemoUser: (id: string) => User | null;
+  lookupDemoUser: (id: string) => User | null | Promise<User | null>;
   liveAuthProvider: AuthProvider;
 }
 
@@ -137,7 +137,13 @@ export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): Requ
       return;
     }
 
-    const demoUser = options.lookupDemoUser(userId);
+    let demoUser: User | null = null;
+    try {
+      demoUser = await options.lookupDemoUser(userId);
+    } catch {
+      sendAuthError(res, 503, 'AUTH_LOOKUP_FAILED', 'Failed to resolve DEMO user identity.');
+      return;
+    }
     if (!demoUser) {
       sendAuthError(
         res,

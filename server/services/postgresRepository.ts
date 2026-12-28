@@ -1,0 +1,1603 @@
+/**
+ * Production-oriented PostgreSQL + pgvector implementation of KnowledgeRepository.
+ * Uses node-postgres (`pg`), connection pooling, strictly parameterized SQL,
+ * explicit transactions, typed row mapping, conditional atomic approval updates,
+ * and honest dependency health verification.
+ *
+ * Never silently falls back to in-memory storage or returns fabricated empty arrays
+ * when the database cannot be reached or fails.
+ */
+import crypto from 'node:crypto';
+import { Pool } from 'pg';
+import type {
+  AIRequestTrace,
+  AgentExecution,
+  ApplicationSettings,
+  AuditEvent,
+  Citation,
+  Conversation,
+  DataClassification,
+  Department,
+  DocumentChunk,
+  DocumentRecord,
+  EvaluationDataset,
+  EvaluationRun,
+  GovernanceFinding,
+  IntegrationCheck,
+  KnowledgeBase,
+  RetrievalParams,
+  RetrievalResult,
+  User,
+  UserRole,
+} from '../../shared/types';
+import { DEFAULT_SETTINGS } from '../data/seed';
+import { CLASSIFICATION_RANK, sanitizeMetadataForLog } from '../core/security';
+import { extractSnippet, LIVE_EMBEDDING_MODEL } from '../core/retrieval';
+import {
+  type PoolClientLike,
+  type PoolLike,
+  verifyDatabaseSchema,
+} from './migrations';
+import type { AuditEventInput, HybridDbSearchResult, KnowledgeRepository } from './repository';
+
+export interface PostgresRepositoryOptions {
+  databaseUrl?: string;
+  pool?: PoolLike;
+  expectedEmbeddingModel?: string;
+  expectedEmbeddingDimensions?: number;
+  connectionTimeoutMs?: number;
+}
+
+function makeDbError(message: string, code = 'DATABASE_UNAVAILABLE', status = 503): Error & { code: string; status: number } {
+  const err = new Error(message) as Error & { code: string; status: number };
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+function formatPgVector(vector: number[]): string {
+  for (let i = 0; i < vector.length; i += 1) {
+    if (!Number.isFinite(vector[i])) {
+      throw makeDbError(`Embedding vector contains non-finite value at index ${i}.`, 'EMBEDDING_INVALID_RESPONSE', 400);
+    }
+  }
+  return `[${vector.join(',')}]`;
+}
+
+function allowedClassificationsFor(max: DataClassification): DataClassification[] {
+  const rank = CLASSIFICATION_RANK[max];
+  return (Object.keys(CLASSIFICATION_RANK) as DataClassification[]).filter(
+    (c) => CLASSIFICATION_RANK[c] <= rank,
+  );
+}
+
+function safeAllowedDepartments(user: User): Department[] {
+  if (user.role === 'Platform Administrator' || user.role === 'Security Auditor') {
+    return [
+      'Information Technology',
+      'Cybersecurity',
+      'Human Resources',
+      'Finance',
+      'Legal and Compliance',
+      'Operations',
+      'Engineering',
+      'Procurement',
+      'Customer Support',
+    ];
+  }
+  return user.allowedDepartments;
+}
+
+function mapUserRow(row: Record<string, unknown>): User {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    email: String(row.email),
+    role: row.role as UserRole,
+    department: row.department as Department,
+    allowedDepartments: Array.isArray(row.allowed_departments) ? (row.allowed_departments as Department[]) : [],
+    maxClassification: row.max_classification as DataClassification,
+    isSimulatedIdentity: Boolean(row.is_simulated_identity),
+  };
+}
+
+function mapKbRow(row: Record<string, unknown>): KnowledgeBase {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    department: row.department as Department,
+    classification: row.classification as DataClassification,
+    owner: String(row.owner),
+    ownerId: row.owner_id ? String(row.owner_id) : undefined,
+    documentCount: Number(row.document_count ?? 0),
+    chunkCount: Number(row.chunk_count ?? 0),
+    embeddingModel: String(row.embedding_model ?? LIVE_EMBEDDING_MODEL),
+    embeddingDimensions: row.embedding_dimensions ? Number(row.embedding_dimensions) : undefined,
+    vectorBackend: 'pgvector',
+    createdAt: new Date(row.created_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapDocumentRow(row: Record<string, unknown>): DocumentRecord {
+  return {
+    id: String(row.id),
+    knowledgeBaseId: String(row.knowledge_base_id),
+    title: String(row.title),
+    description: String(row.description ?? ''),
+    department: row.department as Department,
+    category: String(row.category ?? 'General'),
+    tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+    owner: String(row.owner),
+    ownerId: row.owner_id ? String(row.owner_id) : undefined,
+    classification: row.classification as DataClassification,
+    fileType: row.file_type as DocumentRecord['fileType'],
+    fileName: String(row.file_name),
+    fileSizeBytes: Number(row.file_size_bytes ?? 0),
+    version: String(row.version ?? 'v1.0'),
+    uploadTimestamp: new Date(row.created_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    processingStatus: row.processing_status as DocumentRecord['processingStatus'],
+    processingProgress: Number(row.processing_progress ?? 0),
+    errorMessage: row.error_message ? String(row.error_message) : undefined,
+    chunkCount: Number(row.chunk_count ?? 0),
+    embeddingModel: row.embedding_model ? String(row.embedding_model) : undefined,
+    embeddingDimensions: row.embedding_dimensions ? Number(row.embedding_dimensions) : undefined,
+    sourceReference: String(row.source_reference),
+    contentPreview: String(row.content_preview ?? ''),
+    rawText: row.raw_text != null ? String(row.raw_text) : undefined,
+    pipeline: Array.isArray(row.pipeline) ? (row.pipeline as DocumentRecord['pipeline']) : [],
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function parsePgVectorString(raw: unknown): number[] {
+  if (Array.isArray(raw)) return raw.map(Number);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().replace(/^\[|\]$/g, '');
+    if (!trimmed) return [];
+    return trimmed.split(',').map((n) => Number(n));
+  }
+  return [];
+}
+
+function mapChunkRow(row: Record<string, unknown>): DocumentChunk {
+  const embedding = parsePgVectorString(row.embedding);
+  return {
+    id: String(row.id),
+    documentId: String(row.document_id),
+    knowledgeBaseId: String(row.knowledge_base_id),
+    documentTitle: String(row.document_title),
+    department: row.department as Department,
+    classification: row.classification as DataClassification,
+    fileType: row.file_type as DocumentChunk['fileType'],
+    sourceReference: String(row.source_reference),
+    section: row.section ? String(row.section) : undefined,
+    pageNumber: row.page_number != null ? Number(row.page_number) : undefined,
+    chunkIndex: Number(row.chunk_index ?? 0),
+    text: String(row.content),
+    tokenEstimate: Number(row.token_estimate ?? 0),
+    embedding,
+    embeddingSource: row.embedding_source as DocumentChunk['embeddingSource'],
+    embeddingModel: String(row.embedding_model),
+    embeddingDimensions: Number(row.embedding_dimensions ?? embedding.length),
+    isDemoData: Boolean(row.is_demo_data),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+  };
+}
+
+function mapAgentExecutionRow(row: Record<string, unknown>): AgentExecution {
+  const pendingRaw = row.pending_approval as AgentExecution['pendingApproval'] | null;
+  const pendingApproval = pendingRaw
+    ? {
+        ...pendingRaw,
+        ...(row.approval_decision ? { decision: row.approval_decision as 'Approved' | 'Rejected' } : {}),
+        ...(row.approval_decided_by ? { decidedBy: String(row.approval_decided_by) } : {}),
+        ...(row.approval_decided_at
+          ? { decidedAt: new Date(row.approval_decided_at as string | Date).toISOString() }
+          : {}),
+        ...(row.approval_decision_note != null ? { decisionNote: String(row.approval_decision_note) } : {}),
+      }
+    : undefined;
+
+  return {
+    id: String(row.id),
+    agentId: row.agent_id as AgentExecution['agentId'],
+    agentName: String(row.agent_name),
+    ownerId: row.owner_id ? String(row.owner_id) : '',
+    department: row.department ? (row.department as Department) : undefined,
+    objective: String(row.objective),
+    targetDocumentId: row.target_document_id ? String(row.target_document_id) : undefined,
+    status: row.status as AgentExecution['status'],
+    mode: row.mode as AgentExecution['mode'],
+    isSimulated: Boolean(row.is_simulated),
+    startedAt: new Date(row.started_at as string | Date).toISOString(),
+    completedAt: row.completed_at ? new Date(row.completed_at as string | Date).toISOString() : undefined,
+    durationMs: Number(row.duration_ms ?? 0),
+    stepsUsed: Number(row.steps_used ?? 0),
+    maxSteps: Number(row.max_steps ?? 8),
+    steps: Array.isArray(row.steps) ? (row.steps as AgentExecution['steps']) : [],
+    citations: Array.isArray(row.citations) ? (row.citations as Citation[]) : [],
+    finalOutput: String(row.final_output ?? ''),
+    severityEstimate: row.severity_estimate ? (row.severity_estimate as AgentExecution['severityEstimate']) : undefined,
+    pendingApproval,
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapGovernanceRow(row: Record<string, unknown>): GovernanceFinding {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    area: row.area as GovernanceFinding['area'],
+    riskLevel: row.risk_level as GovernanceFinding['riskLevel'],
+    status: row.status as GovernanceFinding['status'],
+    description: String(row.description),
+    recommendation: String(row.recommendation),
+    resourceRef: String(row.resource_ref ?? ''),
+    owner: String(row.owner),
+    detectedAt: new Date(row.detected_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapEvalDatasetRow(row: Record<string, unknown>): EvaluationDataset {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    ownerId: row.owner_id ? String(row.owner_id) : undefined,
+    knowledgeBaseId: String(row.knowledge_base_id ?? 'all'),
+    testCases: Array.isArray(row.test_cases) ? (row.test_cases as EvaluationDataset['testCases']) : [],
+    createdAt: new Date(row.created_at as string | Date).toISOString(),
+    updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapEvalRunRow(row: Record<string, unknown>): EvaluationRun {
+  return {
+    id: String(row.id),
+    datasetId: String(row.dataset_id ?? ''),
+    datasetName: String(row.dataset_name),
+    ownerId: row.owner_id ? String(row.owner_id) : undefined,
+    model: String(row.model),
+    evaluationMethod: row.evaluation_method as EvaluationRun['evaluationMethod'],
+    passThreshold: Number(row.pass_threshold),
+    startedAt: new Date(row.started_at as string | Date).toISOString(),
+    completedAt: new Date(row.completed_at as string | Date).toISOString(),
+    totalCases: Number(row.total_cases ?? 0),
+    passedCases: Number(row.passed_cases ?? 0),
+    passRate: Number(row.pass_rate ?? 0),
+    aggregate: (row.aggregate ?? {}) as EvaluationRun['aggregate'],
+    results: Array.isArray(row.results) ? (row.results as EvaluationRun['results']) : [],
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapTraceRow(row: Record<string, unknown>): AIRequestTrace {
+  return {
+    id: String(row.id),
+    timestamp: new Date(row.timestamp as string | Date).toISOString(),
+    operationType: row.operation_type as AIRequestTrace['operationType'],
+    modelName: String(row.model_name),
+    status: row.status as AIRequestTrace['status'],
+    totalLatencyMs: Number(row.total_latency_ms ?? 0),
+    retrievalDurationMs: Number(row.retrieval_duration_ms ?? 0),
+    generationDurationMs: Number(row.generation_duration_ms ?? 0),
+    inputTokens: Number(row.input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+    totalTokens: Number(row.total_tokens ?? 0),
+    estimatedCostUsd: Number(row.estimated_cost_usd ?? 0),
+    usageType: row.usage_type as AIRequestTrace['usageType'],
+    stages: Array.isArray(row.stages) ? (row.stages as AIRequestTrace['stages']) : [],
+    errorSummary: row.error_summary ? String(row.error_summary) : undefined,
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+function mapAuditRow(row: Record<string, unknown>): AuditEvent {
+  return {
+    id: String(row.id),
+    timestamp: new Date(row.timestamp as string | Date).toISOString(),
+    actor: String(row.actor),
+    actorRole: row.actor_role as AuditEvent['actorRole'],
+    action: String(row.action),
+    resourceType: row.resource_type as AuditEvent['resourceType'],
+    resourceId: String(row.resource_id),
+    severity: row.severity as AuditEvent['severity'],
+    outcome: row.outcome as AuditEvent['outcome'],
+    correlationId: String(row.correlation_id),
+    sanitizedMetadata: (row.sanitized_metadata ?? {}) as Record<string, string | number | boolean>,
+    isDemoData: Boolean(row.is_demo_data),
+  };
+}
+
+export class PostgresRepository implements KnowledgeRepository {
+  readonly backendName = 'pgvector' as const;
+  readonly containsDemoSeedData = false;
+
+  private readonly pool: PoolLike | null;
+  private readonly databaseUrl: string | undefined;
+  private readonly expectedEmbeddingModel: string;
+  private readonly expectedEmbeddingDimensions: number;
+  private lastVerifiedConnected = false;
+
+  constructor(options: PostgresRepositoryOptions = {}) {
+    this.databaseUrl = options.databaseUrl?.trim() || undefined;
+    this.expectedEmbeddingModel = options.expectedEmbeddingModel ?? LIVE_EMBEDDING_MODEL;
+    this.expectedEmbeddingDimensions = options.expectedEmbeddingDimensions ?? 768;
+
+    if (options.pool) {
+      this.pool = options.pool;
+    } else if (this.databaseUrl) {
+      this.pool = new Pool({
+        connectionString: this.databaseUrl,
+        max: 15,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
+      }) as unknown as PoolLike;
+    } else {
+      this.pool = null;
+    }
+  }
+
+  private requirePool(): PoolLike {
+    if (!this.pool) {
+      throw makeDbError(
+        'PostgreSQL DATABASE_URL is not configured. LIVE persistence cannot execute without a database connection.',
+        'DATABASE_UNCONFIGURED',
+        503,
+      );
+    }
+    return this.pool;
+  }
+
+  private async runQuery<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+    const pool = this.requirePool();
+    try {
+      return await pool.query<T>(text, values);
+    } catch (err) {
+      if ((err as { status?: number; code?: string }).status && (err as { code?: string }).code?.startsWith('EMBEDDING_')) {
+        throw err;
+      }
+      this.lastVerifiedConnected = false;
+      const msg = err instanceof Error ? err.message : 'Database query failed.';
+      throw makeDbError(`PostgreSQL query failed: ${msg}`, 'DATABASE_ERROR', 503);
+    }
+  }
+
+  async withTransaction<T>(fn: (client: PoolClientLike) => Promise<T>): Promise<T> {
+    const pool = this.requirePool();
+    const client = await pool.connect().catch((err) => {
+      this.lastVerifiedConnected = false;
+      throw makeDbError(
+        `Failed to acquire PostgreSQL connection: ${err instanceof Error ? err.message : 'unknown error'}`,
+        'DATABASE_UNAVAILABLE',
+        503,
+      );
+    });
+    try {
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Honest dependency readiness check:
+   * Executes SELECT 1, checks pgvector extension, checks required tables & migration,
+   * and verifies document_chunks.embedding dimension matches configured EMBEDDING_DIMENSIONS.
+   */
+  async checkHealth(): Promise<IntegrationCheck> {
+    if (!this.pool) {
+      this.lastVerifiedConnected = false;
+      return {
+        status: 'unconfigured',
+        label: 'PostgreSQL Unconfigured',
+        detail: 'DATABASE_URL is not configured. LIVE persistence is unavailable.',
+      };
+    }
+
+    try {
+      await this.pool.query('SELECT 1 AS ok');
+    } catch (err) {
+      this.lastVerifiedConnected = false;
+      return {
+        status: 'unavailable',
+        label: 'Connection Failed',
+        detail: `PostgreSQL connectivity check failed: ${err instanceof Error ? err.message : 'unreachable'}.`,
+      };
+    }
+
+    try {
+      const schema = await verifyDatabaseSchema(this.pool);
+      if (!schema.pgvectorInstalled) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'pgvector Extension Missing',
+          detail: 'Connected to PostgreSQL, but CREATE EXTENSION vector has not been applied.',
+        };
+      }
+      if (schema.missingTables.length > 0) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Schema Migration Required',
+          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply 002_full_enterprise_schema.sql.`,
+        };
+      }
+      if (
+        schema.embeddingColumnDimension !== null &&
+        schema.embeddingColumnDimension !== this.expectedEmbeddingDimensions
+      ) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Embedding Dimension Mismatch',
+          detail: `document_chunks.embedding is vector(${schema.embeddingColumnDimension}), expected vector(${this.expectedEmbeddingDimensions}).`,
+        };
+      }
+      this.lastVerifiedConnected = true;
+      return {
+        status: 'connected',
+        label: `PostgreSQL + pgvector ${schema.pgvectorVersion ?? ''}`.trim(),
+        detail: `Verified connectivity, pgvector extension, schema v002, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
+      };
+    } catch (err) {
+      this.lastVerifiedConnected = false;
+      return {
+        status: 'unavailable',
+        label: 'Schema Check Failed',
+        detail: err instanceof Error ? err.message : 'Unable to verify PostgreSQL schema.',
+      };
+    }
+  }
+
+  isConnected(): boolean {
+    return this.lastVerifiedConnected;
+  }
+
+  async close(): Promise<void> {
+    if (this.pool) {
+      this.lastVerifiedConnected = false;
+      await this.pool.end();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Identity
+  // ---------------------------------------------------------------------------
+  async listDemoUsers(): Promise<User[]> {
+    return [];
+  }
+
+  async getUserById(id?: string): Promise<User | null> {
+    if (!id || !id.trim()) return null;
+    const res = await this.runQuery('SELECT * FROM users WHERE id = $1 LIMIT 1', [id.trim()]);
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
+  async resolveUserByExternalIdentity(issuer: string, subject: string): Promise<User | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM users WHERE issuer = $1 AND external_subject = $2 LIMIT 1',
+      [issuer, subject],
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
+  async upsertUser(user: User, externalSubject?: string, issuer?: string): Promise<User> {
+    const res = await this.runQuery(
+      `INSERT INTO users (
+         id, external_subject, issuer, name, email, role, department,
+         allowed_departments, max_classification, is_simulated_identity, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         external_subject = COALESCE(EXCLUDED.external_subject, users.external_subject),
+         issuer = COALESCE(EXCLUDED.issuer, users.issuer),
+         name = EXCLUDED.name,
+         email = EXCLUDED.email,
+         role = EXCLUDED.role,
+         department = EXCLUDED.department,
+         allowed_departments = EXCLUDED.allowed_departments,
+         max_classification = EXCLUDED.max_classification,
+         is_simulated_identity = FALSE,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        user.id,
+        externalSubject ?? null,
+        issuer ?? null,
+        user.name,
+        user.email,
+        user.role,
+        user.department,
+        user.allowedDepartments,
+        user.maxClassification,
+        false,
+      ],
+    );
+    return mapUserRow(res.rows[0]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings
+  // ---------------------------------------------------------------------------
+  async getSettings(): Promise<ApplicationSettings> {
+    const res = await this.runQuery<{ value: ApplicationSettings }>(
+      'SELECT value FROM application_settings WHERE key = $1 LIMIT 1',
+      ['workspace'],
+    );
+    if (!res.rows[0]) {
+      const defaults = structuredClone(DEFAULT_SETTINGS);
+      defaults.general.appMode = 'LIVE';
+      return defaults;
+    }
+    return {
+      ...res.rows[0].value,
+      general: {
+        ...res.rows[0].value.general,
+        appMode: 'LIVE',
+      },
+    };
+  }
+
+  async updateSettings(patch: Partial<ApplicationSettings>): Promise<ApplicationSettings> {
+    const current = await this.getSettings();
+    const merged: ApplicationSettings = {
+      general: { ...current.general, ...(patch.general ?? {}), appMode: 'LIVE' },
+      aiModel: { ...current.aiModel, ...(patch.aiModel ?? {}) },
+      retrieval: { ...current.retrieval, ...(patch.retrieval ?? {}) },
+      security: { ...current.security, ...(patch.security ?? {}) },
+    };
+    await this.runQuery(
+      `INSERT INTO application_settings (key, value, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      ['workspace', JSON.stringify(merged)],
+    );
+    return merged;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Knowledge Bases
+  // ---------------------------------------------------------------------------
+  async listKnowledgeBases(): Promise<KnowledgeBase[]> {
+    const res = await this.runQuery(
+      `SELECT kb.*,
+              COALESCE(d.doc_count, 0) AS document_count,
+              COALESCE(d.chunk_count, 0) AS chunk_count
+         FROM knowledge_bases kb
+         LEFT JOIN (
+           SELECT knowledge_base_id,
+                  COUNT(*)::int AS doc_count,
+                  COALESCE(SUM(CASE WHEN processing_status = 'Indexed' THEN chunk_count ELSE 0 END), 0)::int AS chunk_count
+             FROM documents
+            WHERE is_demo_data = FALSE
+            GROUP BY knowledge_base_id
+         ) d ON d.knowledge_base_id = kb.id
+        WHERE kb.is_demo_data = FALSE
+        ORDER BY kb.updated_at DESC`,
+    );
+    return res.rows.map(mapKbRow);
+  }
+
+  async getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null> {
+    const res = await this.runQuery(
+      `SELECT kb.*,
+              COALESCE((SELECT COUNT(*)::int FROM documents d WHERE d.knowledge_base_id = kb.id AND d.is_demo_data = FALSE), 0) AS document_count,
+              COALESCE((SELECT SUM(CASE WHEN d.processing_status = 'Indexed' THEN d.chunk_count ELSE 0 END)::int FROM documents d WHERE d.knowledge_base_id = kb.id AND d.is_demo_data = FALSE), 0) AS chunk_count
+         FROM knowledge_bases kb
+        WHERE kb.id = $1 AND kb.is_demo_data = FALSE
+        LIMIT 1`,
+      [id],
+    );
+    return res.rows[0] ? mapKbRow(res.rows[0]) : null;
+  }
+
+  async saveKnowledgeBase(kb: KnowledgeBase): Promise<KnowledgeBase> {
+    const res = await this.runQuery(
+      `INSERT INTO knowledge_bases (
+         id, name, description, department, classification, owner, owner_id,
+         embedding_model, embedding_dimensions, vector_backend, is_demo_data, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pgvector',FALSE,$10,$11)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         description = EXCLUDED.description,
+         department = EXCLUDED.department,
+         classification = EXCLUDED.classification,
+         owner = EXCLUDED.owner,
+         embedding_model = EXCLUDED.embedding_model,
+         embedding_dimensions = EXCLUDED.embedding_dimensions,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        kb.id,
+        kb.name,
+        kb.description,
+        kb.department,
+        kb.classification,
+        kb.owner,
+        kb.ownerId ?? null,
+        kb.embeddingModel || this.expectedEmbeddingModel,
+        kb.embeddingDimensions ?? this.expectedEmbeddingDimensions,
+        kb.createdAt,
+        kb.updatedAt,
+      ],
+    );
+    return mapKbRow(res.rows[0]);
+  }
+
+  async deleteKnowledgeBase(id: string): Promise<{ deleted: boolean; removedDocumentIds: string[] }> {
+    return this.withTransaction(async (client) => {
+      const docs = await client.query<{ id: string }>(
+        'SELECT id FROM documents WHERE knowledge_base_id = $1 AND is_demo_data = FALSE',
+        [id],
+      );
+      const removedDocumentIds = docs.rows.map((r) => r.id);
+      const del = await client.query(
+        'DELETE FROM knowledge_bases WHERE id = $1 AND is_demo_data = FALSE RETURNING id',
+        [id],
+      );
+      return { deleted: (del.rowCount ?? 0) > 0, removedDocumentIds };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Documents & Chunks
+  // ---------------------------------------------------------------------------
+  async listDocuments(): Promise<DocumentRecord[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM documents WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+    );
+    return res.rows.map(mapDocumentRow);
+  }
+
+  async getDocumentById(id: string): Promise<DocumentRecord | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM documents WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+      [id],
+    );
+    return res.rows[0] ? mapDocumentRow(res.rows[0]) : null;
+  }
+
+  private async upsertDocumentWithClient(client: PoolClientLike, doc: DocumentRecord): Promise<DocumentRecord> {
+    const res = await client.query(
+      `INSERT INTO documents (
+         id, knowledge_base_id, title, description, department, category, tags, owner, owner_id,
+         classification, file_type, file_name, file_size_bytes, version, source_reference,
+         processing_status, processing_progress, error_message, chunk_count,
+         embedding_model, embedding_dimensions, content_preview, raw_text, pipeline,
+         is_demo_data, created_at, updated_at
+       ) VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,FALSE,$25,$26
+       )
+       ON CONFLICT (id) DO UPDATE SET
+         knowledge_base_id = EXCLUDED.knowledge_base_id,
+         title = EXCLUDED.title,
+         description = EXCLUDED.description,
+         department = EXCLUDED.department,
+         category = EXCLUDED.category,
+         tags = EXCLUDED.tags,
+         owner = EXCLUDED.owner,
+         classification = EXCLUDED.classification,
+         processing_status = EXCLUDED.processing_status,
+         processing_progress = EXCLUDED.processing_progress,
+         error_message = EXCLUDED.error_message,
+         chunk_count = EXCLUDED.chunk_count,
+         embedding_model = EXCLUDED.embedding_model,
+         embedding_dimensions = EXCLUDED.embedding_dimensions,
+         content_preview = EXCLUDED.content_preview,
+         raw_text = EXCLUDED.raw_text,
+         pipeline = EXCLUDED.pipeline,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        doc.id,
+        doc.knowledgeBaseId,
+        doc.title,
+        doc.description,
+        doc.department,
+        doc.category,
+        doc.tags,
+        doc.owner,
+        doc.ownerId ?? null,
+        doc.classification,
+        doc.fileType,
+        doc.fileName,
+        doc.fileSizeBytes,
+        doc.version,
+        doc.sourceReference,
+        doc.processingStatus,
+        doc.processingProgress,
+        doc.errorMessage ?? null,
+        doc.chunkCount,
+        doc.embeddingModel ?? null,
+        doc.embeddingDimensions ?? null,
+        doc.contentPreview,
+        doc.rawText ?? null,
+        JSON.stringify(doc.pipeline ?? []),
+        doc.uploadTimestamp,
+        doc.updatedAt,
+      ],
+    );
+    return mapDocumentRow(res.rows[0]);
+  }
+
+  private async insertChunksWithClient(client: PoolClientLike, chunks: DocumentChunk[]): Promise<void> {
+    for (const c of chunks) {
+      if (!c.embedding || c.embedding.length !== this.expectedEmbeddingDimensions) {
+        throw makeDbError(
+          `Chunk "${c.id}" embedding dimension ${c.embedding?.length ?? 0} does not match PostgreSQL vector(${this.expectedEmbeddingDimensions}).`,
+          'EMBEDDING_DIMENSION_MISMATCH',
+          400,
+        );
+      }
+      if ((c.embeddingModel || c.embeddingSource) !== this.expectedEmbeddingModel) {
+        throw makeDbError(
+          `Chunk "${c.id}" embedding model "${c.embeddingModel || c.embeddingSource}" is incompatible with LIVE model "${this.expectedEmbeddingModel}".`,
+          'EMBEDDING_MODEL_MISMATCH',
+          400,
+        );
+      }
+      await client.query(
+        `INSERT INTO document_chunks (
+           id, document_id, knowledge_base_id, document_title, department, classification,
+           file_type, source_reference, section, page_number, chunk_index, content,
+           token_estimate, embedding, embedding_source, embedding_model, embedding_dimensions,
+           is_demo_data, updated_at
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::vector,$15,$16,$17,FALSE,$18
+         )`,
+        [
+          c.id,
+          c.documentId,
+          c.knowledgeBaseId,
+          c.documentTitle,
+          c.department,
+          c.classification,
+          c.fileType,
+          c.sourceReference,
+          c.section ?? null,
+          c.pageNumber ?? null,
+          c.chunkIndex,
+          c.text,
+          c.tokenEstimate,
+          formatPgVector(c.embedding),
+          c.embeddingSource,
+          c.embeddingModel || c.embeddingSource,
+          c.embedding.length,
+          c.updatedAt,
+        ],
+      );
+    }
+  }
+
+  async saveDocument(doc: DocumentRecord): Promise<DocumentRecord> {
+    return this.withTransaction(async (client) => {
+      const saved = await this.upsertDocumentWithClient(client, doc);
+      await client.query(
+        `UPDATE document_chunks
+            SET document_title = $2,
+                department = $3,
+                classification = $4,
+                updated_at = $5
+          WHERE document_id = $1 AND is_demo_data = FALSE`,
+        [doc.id, doc.title, doc.department, doc.classification, doc.updatedAt],
+      );
+      return saved;
+    });
+  }
+
+  async saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): Promise<DocumentRecord> {
+    return this.withTransaction(async (client) => {
+      const saved = await this.upsertDocumentWithClient(client, doc);
+      await client.query('DELETE FROM document_chunks WHERE document_id = $1 AND is_demo_data = FALSE', [doc.id]);
+      await this.insertChunksWithClient(client, chunks);
+      return saved;
+    });
+  }
+
+  async replaceDocumentChunks(docId: string, chunks: DocumentChunk[]): Promise<void> {
+    await this.withTransaction(async (client) => {
+      await client.query('DELETE FROM document_chunks WHERE document_id = $1 AND is_demo_data = FALSE', [docId]);
+      await this.insertChunksWithClient(client, chunks);
+    });
+  }
+
+  async deleteDocument(id: string): Promise<boolean> {
+    const res = await this.runQuery(
+      'DELETE FROM documents WHERE id = $1 AND is_demo_data = FALSE RETURNING id',
+      [id],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async listChunks(): Promise<DocumentChunk[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM document_chunks WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+    );
+    return res.rows.map(mapChunkRow);
+  }
+
+  async listChunksByDocumentId(docId: string): Promise<DocumentChunk[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM document_chunks WHERE document_id = $1 AND is_demo_data = FALSE ORDER BY chunk_index ASC',
+      [docId],
+    );
+    return res.rows.map(mapChunkRow);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Real PostgreSQL + pgvector Hybrid / Vector / FTS Retrieval
+  // Enforces BOTH Knowledge Base AND Document authorization in SQL.
+  // ---------------------------------------------------------------------------
+  async searchChunksHybrid(params: {
+    query: string;
+    queryVector: number[] | null;
+    retrievalParams: RetrievalParams;
+    user: User;
+    expectedEmbeddingModel: string;
+    expectedEmbeddingDimensions: number;
+  }): Promise<HybridDbSearchResult> {
+    const { query, queryVector, retrievalParams, user, expectedEmbeddingModel, expectedEmbeddingDimensions } = params;
+
+    if (retrievalParams.mode !== 'keyword') {
+      if (!queryVector || queryVector.length !== expectedEmbeddingDimensions) {
+        throw makeDbError(
+          `Query embedding dimension (${queryVector?.length ?? 0}) does not match PostgreSQL vector(${expectedEmbeddingDimensions}).`,
+          'EMBEDDING_DIMENSION_MISMATCH',
+          400,
+        );
+      }
+      if (expectedEmbeddingModel !== this.expectedEmbeddingModel) {
+        throw makeDbError(
+          `Embedding model "${expectedEmbeddingModel}" does not match configured LIVE model "${this.expectedEmbeddingModel}".`,
+          'EMBEDDING_MODEL_MISMATCH',
+          400,
+        );
+      }
+    }
+
+    const allowedDepts = safeAllowedDepartments(user);
+    const allowedClasses = allowedClassificationsFor(user.maxClassification);
+    if (allowedDepts.length === 0 || allowedClasses.length === 0) {
+      return {
+        results: [],
+        incompatibleChunksSkipped: 0,
+        chunksConsidered: 0,
+        authorizedChunks: 0,
+        retrievalBackend:
+          retrievalParams.mode === 'keyword'
+            ? 'postgres-fts-lexical'
+            : retrievalParams.mode === 'vector'
+              ? 'postgres-pgvector-cosine'
+              : 'postgres-pgvector-hybrid',
+      };
+    }
+
+    const values: unknown[] = [];
+    const bind = (val: unknown): string => {
+      values.push(val);
+      return `$${values.length}`;
+    };
+
+    const whereClauses: string[] = [
+      'c.is_demo_data = FALSE',
+      'd.is_demo_data = FALSE',
+      'kb.is_demo_data = FALSE',
+      "d.processing_status = 'Indexed'",
+    ];
+
+    // Enforce BOTH Knowledge Base AND Document department + classification authorization
+    const pDepts = bind(allowedDepts);
+    const pClasses = bind(allowedClasses);
+    whereClauses.push(`c.department = ANY(${pDepts}::text[])`);
+    whereClauses.push(`kb.department = ANY(${pDepts}::text[])`);
+    whereClauses.push(`c.classification = ANY(${pClasses}::text[])`);
+    whereClauses.push(`kb.classification = ANY(${pClasses}::text[])`);
+
+    if (retrievalParams.knowledgeBaseIds && retrievalParams.knowledgeBaseIds.length > 0 && !retrievalParams.knowledgeBaseIds.includes('all')) {
+      whereClauses.push(`c.knowledge_base_id = ANY(${bind(retrievalParams.knowledgeBaseIds)}::text[])`);
+    }
+    if (retrievalParams.departments && retrievalParams.departments.length > 0) {
+      whereClauses.push(`c.department = ANY(${bind(retrievalParams.departments)}::text[])`);
+    }
+    if (retrievalParams.fileTypes && retrievalParams.fileTypes.length > 0) {
+      whereClauses.push(`c.file_type = ANY(${bind(retrievalParams.fileTypes)}::text[])`);
+    }
+    if (retrievalParams.classifications && retrievalParams.classifications.length > 0) {
+      whereClauses.push(`c.classification = ANY(${bind(retrievalParams.classifications)}::text[])`);
+    }
+    if (retrievalParams.updatedAfter) {
+      whereClauses.push(`c.updated_at >= ${bind(retrievalParams.updatedAfter)}::timestamptz`);
+    }
+
+    const topK = Math.max(1, Math.min(50, retrievalParams.topK));
+    const threshold = Math.max(0, Math.min(1, retrievalParams.similarityThreshold));
+
+    if (retrievalParams.mode === 'keyword') {
+      const pQuery = bind(query);
+      const pThreshold = bind(threshold);
+      const pLimit = bind(topK);
+      const sql = `
+        SELECT c.id, c.document_id, c.knowledge_base_id, c.document_title,
+               c.department, c.classification, c.file_type, c.source_reference,
+               c.section, c.page_number, c.content, c.updated_at,
+               c.embedding_model, c.embedding_dimensions,
+               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS keyword_score,
+               0::float8 AS vector_score,
+               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS combined_score
+          FROM document_chunks c
+          JOIN documents d ON d.id = c.document_id
+          JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
+         WHERE ${whereClauses.join(' AND ')}
+           AND c.tsv @@ plainto_tsquery('english', ${pQuery})
+           AND LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) >= ${pThreshold}
+         ORDER BY combined_score DESC
+         LIMIT ${pLimit}
+      `;
+      const res = await this.runQuery(sql, values);
+      return {
+        results: res.rows.map((row) => this.mapSearchRow(row, query, 'bm25-lexical')),
+        incompatibleChunksSkipped: 0,
+        chunksConsidered: res.rows.length,
+        authorizedChunks: res.rows.length,
+        retrievalBackend: 'postgres-fts-lexical',
+      };
+    }
+
+    const pModel = bind(expectedEmbeddingModel);
+    const pDims = bind(expectedEmbeddingDimensions);
+    const pVector = bind(formatPgVector(queryVector!));
+    const pThreshold = bind(threshold);
+    const pLimit = bind(topK);
+
+    // Count incompatible rows inside the authorized scope transparently
+    const mismatchRes = await this.runQuery<{ skipped: string }>(
+      `SELECT COUNT(*)::text AS skipped
+         FROM document_chunks c
+         JOIN documents d ON d.id = c.document_id
+         JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
+        WHERE c.is_demo_data = FALSE
+          AND c.department = ANY($1::text[])
+          AND kb.department = ANY($1::text[])
+          AND c.classification = ANY($2::text[])
+          AND kb.classification = ANY($2::text[])
+          AND (c.embedding_model <> $3 OR c.embedding_dimensions <> $4)`,
+      [allowedDepts, allowedClasses, expectedEmbeddingModel, expectedEmbeddingDimensions],
+    );
+    const incompatibleChunksSkipped = Number(mismatchRes.rows[0]?.skipped ?? 0);
+
+    whereClauses.push(`c.embedding_model = ${pModel}`);
+    whereClauses.push(`c.embedding_dimensions = ${pDims}`);
+
+    if (retrievalParams.mode === 'vector') {
+      const sql = `
+        SELECT c.id, c.document_id, c.knowledge_base_id, c.document_title,
+               c.department, c.classification, c.file_type, c.source_reference,
+               c.section, c.page_number, c.content, c.updated_at,
+               c.embedding_model, c.embedding_dimensions,
+               0::float8 AS keyword_score,
+               GREATEST(0, LEAST(1, 1 - (c.embedding <=> ${pVector}::vector))) AS vector_score,
+               GREATEST(0, LEAST(1, 1 - (c.embedding <=> ${pVector}::vector))) AS combined_score
+          FROM document_chunks c
+          JOIN documents d ON d.id = c.document_id
+          JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
+         WHERE ${whereClauses.join(' AND ')}
+           AND (1 - (c.embedding <=> ${pVector}::vector)) >= ${pThreshold}
+         ORDER BY c.embedding <=> ${pVector}::vector ASC
+         LIMIT ${pLimit}
+      `;
+      const res = await this.runQuery(sql, values);
+      return {
+        results: res.rows.map((row) => this.mapSearchRow(row, query, 'gemini-embedding-cosine')),
+        incompatibleChunksSkipped,
+        chunksConsidered: res.rows.length + incompatibleChunksSkipped,
+        authorizedChunks: res.rows.length,
+        retrievalBackend: 'postgres-pgvector-cosine',
+      };
+    }
+
+    // Hybrid: combine PostgreSQL FTS rank and pgvector cosine similarity with configurable weight
+    const wVec = Math.max(0, Math.min(1, retrievalParams.hybridWeight));
+    const wKw = 1 - wVec;
+    const pQuery = bind(query);
+    const pWVec = bind(wVec);
+    const pWKw = bind(wKw);
+
+    const sql = `
+      WITH scored AS (
+        SELECT c.id, c.document_id, c.knowledge_base_id, c.document_title,
+               c.department, c.classification, c.file_type, c.source_reference,
+               c.section, c.page_number, c.content, c.updated_at,
+               c.embedding_model, c.embedding_dimensions,
+               LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS keyword_score,
+               GREATEST(0.0, LEAST(1.0, 1 - (c.embedding <=> ${pVector}::vector))) AS vector_score
+          FROM document_chunks c
+          JOIN documents d ON d.id = c.document_id
+          JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
+         WHERE ${whereClauses.join(' AND ')}
+      )
+      SELECT *,
+             (keyword_score * ${pWKw} + vector_score * ${pWVec}) AS combined_score
+        FROM scored
+       WHERE (keyword_score * ${pWKw} + vector_score * ${pWVec}) >= ${pThreshold}
+       ORDER BY combined_score DESC
+       LIMIT ${pLimit}
+    `;
+    const res = await this.runQuery(sql, values);
+    return {
+      results: res.rows.map((row) => this.mapSearchRow(row, query, 'hybrid-gemini-bm25')),
+      incompatibleChunksSkipped,
+      chunksConsidered: res.rows.length + incompatibleChunksSkipped,
+      authorizedChunks: res.rows.length,
+      retrievalBackend: 'postgres-pgvector-hybrid',
+    };
+  }
+
+  private mapSearchRow(
+    row: Record<string, unknown>,
+    query: string,
+    scoreMethod: RetrievalResult['scoreMethod'],
+  ): RetrievalResult {
+    const content = String(row.content);
+    const combined = Number(Number(row.combined_score ?? 0).toFixed(3));
+    return {
+      chunkId: String(row.id),
+      documentId: String(row.document_id),
+      knowledgeBaseId: String(row.knowledge_base_id),
+      documentTitle: String(row.document_title),
+      department: row.department as Department,
+      classification: row.classification as DataClassification,
+      fileType: row.file_type as RetrievalResult['fileType'],
+      section: row.section ? String(row.section) : undefined,
+      pageNumber: row.page_number != null ? Number(row.page_number) : undefined,
+      sourceReference: String(row.source_reference),
+      snippet: extractSnippet(content, query),
+      fullText: content,
+      updatedAt: new Date(row.updated_at as string | Date).toISOString(),
+      score: combined,
+      keywordScore: Number(Number(row.keyword_score ?? 0).toFixed(3)),
+      vectorScore: Number(Number(row.vector_score ?? 0).toFixed(3)),
+      scoreMethod,
+      embeddingModel: String(row.embedding_model),
+      embeddingDimensions: Number(row.embedding_dimensions),
+      isSimulatedVector: false,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Conversations, Messages & Citations
+  // ---------------------------------------------------------------------------
+  private async hydrateConversations(rows: Record<string, unknown>[]): Promise<Conversation[]> {
+    if (rows.length === 0) return [];
+    const convIds = rows.map((r) => String(r.id));
+    const msgRes = await this.runQuery(
+      'SELECT * FROM messages WHERE conversation_id = ANY($1::text[]) ORDER BY created_at ASC',
+      [convIds],
+    );
+    const msgIds = msgRes.rows.map((m) => String(m.id));
+    const citMap = new Map<string, Citation[]>();
+    if (msgIds.length > 0) {
+      const citRes = await this.runQuery(
+        'SELECT * FROM citations WHERE message_id = ANY($1::text[]) ORDER BY created_at ASC',
+        [msgIds],
+      );
+      for (const cr of citRes.rows) {
+        const msgId = String(cr.message_id);
+        const list = citMap.get(msgId) ?? [];
+        list.push({
+          id: String(cr.id),
+          chunkId: String(cr.chunk_id ?? ''),
+          documentId: String(cr.document_id ?? ''),
+          documentTitle: String(cr.document_title),
+          department: cr.department as Department,
+          section: cr.section ? String(cr.section) : undefined,
+          pageNumber: cr.page_number != null ? Number(cr.page_number) : undefined,
+          sourceReference: String(cr.source_reference),
+          snippet: String(cr.snippet),
+          score: Number(cr.score ?? 0),
+          scoreMethod: cr.score_method as Citation['scoreMethod'],
+        });
+        citMap.set(msgId, list);
+      }
+    }
+
+    const msgMap = new Map<string, Conversation['messages']>();
+    for (const mr of msgRes.rows) {
+      const convId = String(mr.conversation_id);
+      const list = msgMap.get(convId) ?? [];
+      list.push({
+        id: String(mr.id),
+        role: (mr.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: String(mr.content),
+        timestamp: new Date(mr.created_at as string | Date).toISOString(),
+        citations: citMap.get(String(mr.id)) ?? [],
+        retrievalDetails: (mr.retrieval_details ?? undefined) as Conversation['messages'][number]['retrievalDetails'],
+        feedback: (mr.feedback as 'up' | 'down' | null) ?? null,
+      });
+      msgMap.set(convId, list);
+    }
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      ownerId: r.owner_id ? String(r.owner_id) : '',
+      knowledgeBaseId: String(r.knowledge_base_id ?? 'all'),
+      departmentFilter: (r.department_filter ?? 'All') as Conversation['departmentFilter'],
+      model: String(r.model),
+      createdAt: new Date(r.created_at as string | Date).toISOString(),
+      updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+      messages: msgMap.get(String(r.id)) ?? [],
+      isDemoData: Boolean(r.is_demo_data),
+    }));
+  }
+
+  async listConversations(): Promise<Conversation[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM conversations WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+    );
+    return this.hydrateConversations(res.rows);
+  }
+
+  async getConversationById(id: string): Promise<Conversation | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM conversations WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+      [id],
+    );
+    const hydrated = await this.hydrateConversations(res.rows);
+    return hydrated[0] ?? null;
+  }
+
+  async saveConversation(conv: Conversation): Promise<Conversation> {
+    await this.withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO conversations (
+           id, title, owner_id, knowledge_base_id, department_filter, model, is_demo_data, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7,$8)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           knowledge_base_id = EXCLUDED.knowledge_base_id,
+           department_filter = EXCLUDED.department_filter,
+           model = EXCLUDED.model,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          conv.id,
+          conv.title,
+          conv.ownerId || null,
+          conv.knowledgeBaseId,
+          conv.departmentFilter,
+          conv.model,
+          conv.createdAt,
+          conv.updatedAt,
+        ],
+      );
+
+      for (const m of conv.messages) {
+        await client.query(
+          `INSERT INTO messages (id, conversation_id, role, content, retrieval_details, feedback, created_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
+           ON CONFLICT (id) DO UPDATE SET
+             feedback = EXCLUDED.feedback,
+             retrieval_details = EXCLUDED.retrieval_details`,
+          [
+            m.id,
+            conv.id,
+            m.role,
+            m.content,
+            m.retrievalDetails ? JSON.stringify(m.retrievalDetails) : null,
+            m.feedback ?? null,
+            m.timestamp,
+          ],
+        );
+
+        for (const cit of m.citations ?? []) {
+          await client.query(
+            `INSERT INTO citations (
+               id, message_id, chunk_id, document_id, document_title, department,
+               section, page_number, source_reference, snippet, score, score_method
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              cit.id,
+              m.id,
+              cit.chunkId || null,
+              cit.documentId || null,
+              cit.documentTitle,
+              cit.department,
+              cit.section ?? null,
+              cit.pageNumber ?? null,
+              cit.sourceReference,
+              cit.snippet,
+              cit.score,
+              cit.scoreMethod,
+            ],
+          );
+        }
+      }
+    });
+    return conv;
+  }
+
+  async deleteConversation(id: string): Promise<boolean> {
+    const res = await this.runQuery(
+      'DELETE FROM conversations WHERE id = $1 AND is_demo_data = FALSE RETURNING id',
+      [id],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Agent Executions & Atomic Conditional Approval State Machine
+  // ---------------------------------------------------------------------------
+  async listAgentExecutions(): Promise<AgentExecution[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM agent_executions WHERE is_demo_data = FALSE ORDER BY started_at DESC',
+    );
+    return res.rows.map(mapAgentExecutionRow);
+  }
+
+  async getAgentExecutionById(id: string): Promise<AgentExecution | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM agent_executions WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+      [id],
+    );
+    return res.rows[0] ? mapAgentExecutionRow(res.rows[0]) : null;
+  }
+
+  async saveAgentExecution(execution: AgentExecution): Promise<AgentExecution> {
+    const res = await this.runQuery(
+      `INSERT INTO agent_executions (
+         id, agent_id, agent_name, owner_id, department, objective, target_document_id,
+         status, mode, is_simulated, started_at, completed_at, duration_ms, steps_used,
+         max_steps, steps, citations, final_output, severity_estimate, pending_approval,
+         approval_decision, approval_decided_by, approval_decided_at, approval_decision_note,
+         is_demo_data, updated_at
+       ) VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20::jsonb,$21,$22,$23,$24,FALSE,NOW()
+       )
+       ON CONFLICT (id) DO UPDATE SET
+         status = EXCLUDED.status,
+         completed_at = EXCLUDED.completed_at,
+         duration_ms = EXCLUDED.duration_ms,
+         steps_used = EXCLUDED.steps_used,
+         steps = EXCLUDED.steps,
+         citations = EXCLUDED.citations,
+         final_output = EXCLUDED.final_output,
+         pending_approval = EXCLUDED.pending_approval,
+         approval_decision = COALESCE(agent_executions.approval_decision, EXCLUDED.approval_decision),
+         approval_decided_by = COALESCE(agent_executions.approval_decided_by, EXCLUDED.approval_decided_by),
+         approval_decided_at = COALESCE(agent_executions.approval_decided_at, EXCLUDED.approval_decided_at),
+         approval_decision_note = COALESCE(agent_executions.approval_decision_note, EXCLUDED.approval_decision_note),
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        execution.id,
+        execution.agentId,
+        execution.agentName,
+        execution.ownerId || null,
+        execution.department ?? null,
+        execution.objective,
+        execution.targetDocumentId ?? null,
+        execution.status,
+        execution.mode,
+        execution.isSimulated,
+        execution.startedAt,
+        execution.completedAt ?? null,
+        execution.durationMs,
+        execution.stepsUsed,
+        execution.maxSteps,
+        JSON.stringify(execution.steps),
+        JSON.stringify(execution.citations),
+        execution.finalOutput,
+        execution.severityEstimate ?? null,
+        execution.pendingApproval ? JSON.stringify(execution.pendingApproval) : null,
+        execution.pendingApproval?.decision ?? null,
+        execution.pendingApproval?.decidedBy ?? null,
+        execution.pendingApproval?.decidedAt ?? null,
+        execution.pendingApproval?.decisionNote ?? null,
+      ],
+    );
+    return mapAgentExecutionRow(res.rows[0]);
+  }
+
+  /**
+   * Conditional atomic approval update: guarantees single-winner transition
+   * even under concurrent HTTP requests.
+   */
+  async decideAgentApproval(
+    id: string,
+    decision: 'Approved' | 'Rejected',
+    decider: User,
+    note: string,
+  ): Promise<AgentExecution> {
+    const nextStatus = decision === 'Approved' ? 'Completed' : 'Cancelled';
+    const nowIso = new Date().toISOString();
+
+    return this.withTransaction(async (client) => {
+      const updated = await client.query(
+        `UPDATE agent_executions
+            SET status = $2,
+                completed_at = $3::timestamptz,
+                approval_decision = $4,
+                approval_decided_by = $5,
+                approval_decided_at = $3::timestamptz,
+                approval_decision_note = $6,
+                updated_at = $3::timestamptz
+          WHERE id = $1
+            AND is_demo_data = FALSE
+            AND status = 'Waiting for approval'
+            AND pending_approval IS NOT NULL
+            AND approval_decision IS NULL
+          RETURNING *`,
+        [id, nextStatus, nowIso, decision, decider.email, note],
+      );
+
+      if (updated.rows[0]) {
+        return mapAgentExecutionRow(updated.rows[0]);
+      }
+
+      const existing = await client.query(
+        'SELECT status, approval_decision, approval_decided_by, pending_approval FROM agent_executions WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+        [id],
+      );
+      if (!existing.rows[0]) {
+        throw makeDbError('Agent execution record not found.', 'AGENT_RUN_NOT_FOUND', 404);
+      }
+      const row = existing.rows[0];
+      if (!row.pending_approval) {
+        throw makeDbError('No pending approval exists for this execution.', 'APPROVAL_NOT_FOUND', 404);
+      }
+      if (row.approval_decision) {
+        throw makeDbError(
+          `Approval was already ${String(row.approval_decision).toLowerCase()} by ${String(row.approval_decided_by ?? 'an operator')}.`,
+          'APPROVAL_ALREADY_DECIDED',
+          409,
+        );
+      }
+      throw makeDbError(
+        `Cannot transition agent execution from "${String(row.status)}" to "${nextStatus}".`,
+        'INVALID_STATE_TRANSITION',
+        409,
+      );
+    });
+  }
+
+  async cancelAgentExecution(id: string): Promise<AgentExecution> {
+    const nowIso = new Date().toISOString();
+    const res = await this.runQuery(
+      `UPDATE agent_executions
+          SET status = 'Cancelled',
+              completed_at = $2::timestamptz,
+              updated_at = $2::timestamptz
+        WHERE id = $1
+          AND is_demo_data = FALSE
+          AND status IN ('Pending', 'Running', 'Waiting for approval')
+        RETURNING *`,
+      [id, nowIso],
+    );
+    if (res.rows[0]) {
+      return mapAgentExecutionRow(res.rows[0]);
+    }
+    const existing = await this.getAgentExecutionById(id);
+    if (!existing) {
+      throw makeDbError('Agent execution not found.', 'AGENT_RUN_NOT_FOUND', 404);
+    }
+    throw makeDbError(
+      `Cannot cancel agent execution in terminal state "${existing.status}".`,
+      'INVALID_STATE_TRANSITION',
+      409,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Evaluations
+  // ---------------------------------------------------------------------------
+  async listEvaluationDatasets(): Promise<EvaluationDataset[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM evaluation_datasets WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+    );
+    return res.rows.map(mapEvalDatasetRow);
+  }
+
+  async getEvaluationDatasetById(id: string): Promise<EvaluationDataset | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM evaluation_datasets WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+      [id],
+    );
+    return res.rows[0] ? mapEvalDatasetRow(res.rows[0]) : null;
+  }
+
+  async saveEvaluationDataset(dataset: EvaluationDataset): Promise<EvaluationDataset> {
+    const res = await this.runQuery(
+      `INSERT INTO evaluation_datasets (
+         id, name, description, owner_id, knowledge_base_id, test_cases, is_demo_data, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,FALSE,$7,$8)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         description = EXCLUDED.description,
+         knowledge_base_id = EXCLUDED.knowledge_base_id,
+         test_cases = EXCLUDED.test_cases,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        dataset.id,
+        dataset.name,
+        dataset.description,
+        dataset.ownerId ?? null,
+        dataset.knowledgeBaseId,
+        JSON.stringify(dataset.testCases),
+        dataset.createdAt,
+        dataset.updatedAt,
+      ],
+    );
+    return mapEvalDatasetRow(res.rows[0]);
+  }
+
+  async listEvaluationRuns(): Promise<EvaluationRun[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM evaluation_runs WHERE is_demo_data = FALSE ORDER BY completed_at DESC',
+    );
+    return res.rows.map(mapEvalRunRow);
+  }
+
+  async saveEvaluationRun(run: EvaluationRun): Promise<EvaluationRun> {
+    const res = await this.runQuery(
+      `INSERT INTO evaluation_runs (
+         id, dataset_id, dataset_name, owner_id, model, evaluation_method, pass_threshold,
+         started_at, completed_at, total_cases, passed_cases, pass_rate, aggregate, results, is_demo_data
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,FALSE)
+       RETURNING *`,
+      [
+        run.id,
+        run.datasetId || null,
+        run.datasetName,
+        run.ownerId ?? null,
+        run.model,
+        run.evaluationMethod,
+        run.passThreshold,
+        run.startedAt,
+        run.completedAt,
+        run.totalCases,
+        run.passedCases,
+        run.passRate,
+        JSON.stringify(run.aggregate),
+        JSON.stringify(run.results),
+      ],
+    );
+    return mapEvalRunRow(res.rows[0]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Governance
+  // ---------------------------------------------------------------------------
+  async listGovernanceFindings(): Promise<GovernanceFinding[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM governance_findings WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+    );
+    return res.rows.map(mapGovernanceRow);
+  }
+
+  async getGovernanceFindingById(id: string): Promise<GovernanceFinding | null> {
+    const res = await this.runQuery(
+      'SELECT * FROM governance_findings WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+      [id],
+    );
+    return res.rows[0] ? mapGovernanceRow(res.rows[0]) : null;
+  }
+
+  async saveGovernanceFinding(finding: GovernanceFinding): Promise<GovernanceFinding> {
+    const res = await this.runQuery(
+      `INSERT INTO governance_findings (
+         id, title, area, risk_level, status, description, recommendation,
+         resource_ref, owner, detected_at, is_demo_data, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,FALSE,$11)
+       ON CONFLICT (id) DO UPDATE SET
+         status = EXCLUDED.status,
+         owner = EXCLUDED.owner,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        finding.id,
+        finding.title,
+        finding.area,
+        finding.riskLevel,
+        finding.status,
+        finding.description,
+        finding.recommendation,
+        finding.resourceRef ?? null,
+        finding.owner,
+        finding.detectedAt,
+        finding.updatedAt,
+      ],
+    );
+    return mapGovernanceRow(res.rows[0]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Telemetry & Audit Logs
+  // ---------------------------------------------------------------------------
+  async listTraces(): Promise<AIRequestTrace[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM ai_traces WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT 200',
+    );
+    return res.rows.map(mapTraceRow);
+  }
+
+  async recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace> {
+    const id = `tr-${crypto.randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
+    const res = await this.runQuery(
+      `INSERT INTO ai_traces (
+         id, timestamp, operation_type, model_name, status, total_latency_ms,
+         retrieval_duration_ms, generation_duration_ms, input_tokens, output_tokens,
+         total_tokens, estimated_cost_usd, usage_type, stages, error_summary, is_demo_data
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,FALSE)
+       RETURNING *`,
+      [
+        id,
+        nowIso,
+        trace.operationType,
+        trace.modelName,
+        trace.status,
+        trace.totalLatencyMs,
+        trace.retrievalDurationMs,
+        trace.generationDurationMs,
+        trace.inputTokens,
+        trace.outputTokens,
+        trace.totalTokens,
+        trace.estimatedCostUsd,
+        trace.usageType,
+        JSON.stringify(trace.stages ?? []),
+        trace.errorSummary ?? null,
+      ],
+    );
+    return mapTraceRow(res.rows[0]);
+  }
+
+  async listAuditLogs(): Promise<AuditEvent[]> {
+    const res = await this.runQuery(
+      'SELECT * FROM audit_events WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT 250',
+    );
+    return res.rows.map(mapAuditRow);
+  }
+
+  async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
+    const id = `aud-${crypto.randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
+    const correlationId = event.correlationId ?? `corr-${crypto.randomUUID().slice(0, 6)}`;
+    const sanitized = sanitizeMetadataForLog(event.metadata ?? {});
+    const res = await this.runQuery(
+      `INSERT INTO audit_events (
+         id, timestamp, actor, actor_role, action, resource_type, resource_id,
+         severity, outcome, correlation_id, sanitized_metadata, is_demo_data
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,FALSE)
+       RETURNING *`,
+      [
+        id,
+        nowIso,
+        event.actor,
+        event.actorRole,
+        event.action,
+        event.resourceType,
+        event.resourceId,
+        event.severity,
+        event.outcome,
+        correlationId,
+        JSON.stringify(sanitized),
+      ],
+    );
+    return mapAuditRow(res.rows[0]);
+  }
+}

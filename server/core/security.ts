@@ -243,6 +243,32 @@ export function canManageDocument(
   return canManageKnowledge(user) && isAuthorizedForDocument(user, docDepartment, docClassification);
 }
 
+/**
+ * Enforces that a document stays within its parent Knowledge Base's department
+ * and classification ceiling.
+ */
+export function isDocumentWithinKnowledgeBasePolicy(
+  doc: Pick<DocumentRecord, 'department' | 'classification'>,
+  kb: Pick<KnowledgeBase, 'department' | 'classification'>,
+): boolean {
+  return (
+    doc.department === kb.department &&
+    CLASSIFICATION_RANK[doc.classification] <= CLASSIFICATION_RANK[kb.classification]
+  );
+}
+
+/**
+ * Dual-layer authorization: caller must be authorized for BOTH the Knowledge Base
+ * AND the Document.
+ */
+export function isAuthorizedForKbAndDocument(
+  user: User,
+  kb: Pick<KnowledgeBase, 'department' | 'classification'>,
+  doc: Pick<DocumentRecord, 'department' | 'classification'>,
+): boolean {
+  return canReadKnowledgeBase(user, kb) && isAuthorizedForDocument(user, doc.department, doc.classification);
+}
+
 export function canAccessConversation(user: User, conv: Pick<Conversation, 'ownerId'>): boolean {
   if (user.role === 'Platform Administrator') return true;
   return Boolean(conv.ownerId) && conv.ownerId === user.id;

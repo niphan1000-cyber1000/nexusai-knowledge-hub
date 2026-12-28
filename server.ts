@@ -1,6 +1,7 @@
 /**
  * NexusAI Knowledge Hub — Server Entry Point & Vite Dev Host.
- * All AI credentials stay strictly on the server via process.env.GEMINI_API_KEY.
+ * All AI and database credentials stay strictly on the server via process.env.
+ * Application mode (DEMO vs LIVE) is immutable for the lifetime of the process.
  */
 import 'dotenv/config';
 import fs from 'node:fs';
@@ -9,24 +10,37 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app';
 import { checkLiveModeRequirements, loadRuntimeConfig } from './server/services/config';
-import { UnconfiguredLiveAuthProvider } from './server/services/auth';
+import { createOidcProviderFromEnv } from './server/services/oidcAuth';
 import { createRepository } from './server/services/repository';
 
 async function start() {
   const config = loadRuntimeConfig();
-  const repository = createRepository(config.mode, config.databaseUrl);
-  const liveAuthProvider = new UnconfiguredLiveAuthProvider();
+  const repository = createRepository(config.mode, config.databaseUrl, {
+    expectedEmbeddingDimensions: config.embeddingDimensions,
+  });
 
-  if (config.mode === 'LIVE' && config.failClosedOnLiveStartup) {
-    const check = checkLiveModeRequirements({
-      authProviderConfigured: liveAuthProvider.isConfigured(),
-      databaseConnected: repository.isConnected(),
-      geminiConfigured: config.geminiConfigured,
-    });
-    if (!check.ready) {
-      throw new Error(
-        `Refusing to start in LIVE mode with unsatisfied security/integration requirements:\n- ${check.missing.join('\n- ')}`,
-      );
+  // Wire configurable OIDC / Microsoft Entra ID provider with DB identity resolution in LIVE mode.
+  const { provider: liveAuthProvider } = createOidcProviderFromEnv(
+    config.mode === 'LIVE' && repository.resolveUserByExternalIdentity
+      ? async (issuer, subject) => repository.resolveUserByExternalIdentity!(issuer, subject)
+      : undefined,
+  );
+
+  // Run actual database connectivity/pgvector/schema health check before deciding LIVE readiness.
+  if (config.mode === 'LIVE') {
+    await repository.checkHealth();
+    if (config.failClosedOnLiveStartup) {
+      const check = checkLiveModeRequirements({
+        authProviderConfigured: liveAuthProvider.isConfigured(),
+        databaseConnected: repository.isConnected(),
+        geminiConfigured: config.geminiConfigured,
+      });
+      if (!check.ready) {
+        await repository.close().catch(() => undefined);
+        throw new Error(
+          `Refusing to start in LIVE mode with unsatisfied security/integration requirements:\n- ${check.missing.join('\n- ')}`,
+        );
+      }
     }
   }
 
@@ -52,10 +66,22 @@ async function start() {
     });
   }
 
-  app.listen(config.port, '0.0.0.0', () => {
+  const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(
-      `NexusAI Knowledge Hub server listening on http://localhost:${config.port} (${config.mode} mode, backend: ${repository.backendName})`,
+      `NexusAI Knowledge Hub server listening on http://localhost:${config.port} (${config.mode} mode [immutable], backend: ${repository.backendName})`,
     );
+  });
+
+  const shutdown = async () => {
+    server.close();
+    await repository.close().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => {
+    void shutdown();
+  });
+  process.on('SIGINT', () => {
+    void shutdown();
   });
 }
 

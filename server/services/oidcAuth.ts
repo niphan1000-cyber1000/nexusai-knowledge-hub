@@ -1,0 +1,314 @@
+/**
+ * Configurable OIDC / Microsoft Entra ID AuthProvider.
+ * Performs real cryptographic JWT signature verification using Node crypto + JWKS,
+ * validates issuer, audience, expiration, not-before, and algorithm allowlist,
+ * and maps claims strictly through server-side trusted role rules.
+ *
+ * Fails closed: returns null on any verification failure and reports unconfigured
+ * when issuer, audience, or JWKS URI is missing. Never trusts browser role names.
+ */
+import crypto from 'node:crypto';
+import type { Request } from 'express';
+import type { DataClassification, Department, IntegrationCheck, User, UserRole } from '../../shared/types';
+import { DEPARTMENTS } from '../../shared/types';
+import type { AuthProvider } from './auth';
+
+export interface JwkKey {
+  kid?: string;
+  kty: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+}
+
+export interface OidcRoleMappingRule {
+  claimValue: string;
+  role: UserRole;
+  maxClassification: DataClassification;
+  allowedDepartments?: Department[];
+}
+
+export interface OidcAuthProviderOptions {
+  issuer?: string;
+  audience?: string;
+  jwksUri?: string;
+  roleClaim?: string;
+  roleMappings?: OidcRoleMappingRule[];
+  defaultDepartment?: Department;
+  clockSkewSeconds?: number;
+  /** Optional custom JWKS loader for isolated testing or custom caching */
+  fetchJwks?: (uri: string) => Promise<{ keys: JwkKey[] }>;
+  /** Optional server-side identity resolver (e.g., PostgreSQL users table) */
+  resolveUser?: (issuer: string, subject: string, claims: Record<string, unknown>) => Promise<User | null>;
+}
+
+const ALLOWED_ALGS: Record<string, string> = {
+  RS256: 'RSA-SHA256',
+  RS384: 'RSA-SHA384',
+  RS512: 'RSA-SHA512',
+  ES256: 'SHA256',
+  ES384: 'SHA384',
+  ES512: 'SHA512',
+};
+
+function base64UrlToBuffer(input: string): Buffer {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + pad, 'base64');
+}
+
+function parseJsonSegment<T>(segment: string): T | null {
+  try {
+    return JSON.parse(base64UrlToBuffer(segment).toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidJwksUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export class OidcJwtAuthProvider implements AuthProvider {
+  readonly name = 'oidc-jwt';
+
+  private readonly issuer: string | undefined;
+  private readonly audience: string | undefined;
+  private readonly jwksUri: string | undefined;
+  private readonly roleClaim: string;
+  private readonly roleMappings: OidcRoleMappingRule[];
+  private readonly defaultDepartment: Department;
+  private readonly clockSkewSeconds: number;
+  private readonly fetchJwks: (uri: string) => Promise<{ keys: JwkKey[] }>;
+  private readonly resolveUser?: OidcAuthProviderOptions['resolveUser'];
+
+  private jwksCache: { keys: JwkKey[]; expiresAt: number } | null = null;
+
+  constructor(options: OidcAuthProviderOptions = {}) {
+    this.issuer = options.issuer?.trim() || undefined;
+    this.audience = options.audience?.trim() || undefined;
+    this.jwksUri = options.jwksUri?.trim() || undefined;
+    this.roleClaim = options.roleClaim?.trim() || 'roles';
+    this.roleMappings = options.roleMappings ?? [];
+    this.defaultDepartment = options.defaultDepartment ?? 'Operations';
+    this.clockSkewSeconds = options.clockSkewSeconds ?? 30;
+    this.resolveUser = options.resolveUser;
+    this.fetchJwks =
+      options.fetchJwks ??
+      (async (uri: string) => {
+        if (!isValidJwksUrl(uri)) {
+          throw new Error('OIDC JWKS URI must use HTTPS.');
+        }
+        const res = await fetch(uri, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) {
+          throw new Error(`JWKS fetch returned HTTP ${res.status}.`);
+        }
+        return (await res.json()) as { keys: JwkKey[] };
+      });
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.issuer && this.audience && this.jwksUri);
+  }
+
+  async checkHealth(): Promise<IntegrationCheck> {
+    if (!this.isConfigured()) {
+      return {
+        status: 'unavailable',
+        label: 'OIDC Not Configured',
+        detail: 'Set OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI to enable verified LIVE authentication.',
+      };
+    }
+    return {
+      status: 'configured',
+      label: 'OIDC JWKS Configured',
+      detail: `Configured issuer ${this.issuer} with asymmetric JWT verification (no live IdP ping performed).`,
+    };
+  }
+
+  private async getJwksKey(kid: string | undefined, alg: string): Promise<JwkKey | null> {
+    if (!this.jwksUri) return null;
+    const now = Date.now();
+    if (!this.jwksCache || this.jwksCache.expiresAt < now) {
+      const body = await this.fetchJwks(this.jwksUri);
+      this.jwksCache = {
+        keys: Array.isArray(body.keys) ? body.keys : [],
+        expiresAt: now + 10 * 60_000,
+      };
+    }
+    let key = this.jwksCache.keys.find(
+      (k) => (!kid || k.kid === kid) && (!k.use || k.use === 'sig') && (!k.alg || k.alg === alg),
+    );
+    if (!key && kid) {
+      // One cache refresh in case IdP rotated keys.
+      const body = await this.fetchJwks(this.jwksUri);
+      this.jwksCache = {
+        keys: Array.isArray(body.keys) ? body.keys : [],
+        expiresAt: now + 10 * 60_000,
+      };
+      key = this.jwksCache.keys.find(
+        (k) => k.kid === kid && (!k.use || k.use === 'sig') && (!k.alg || k.alg === alg),
+      );
+    }
+    return key ?? null;
+  }
+
+  async verifyToken(token: string): Promise<Record<string, unknown> | null> {
+    if (!this.isConfigured() || !this.issuer || !this.audience) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = parseJsonSegment<{ alg?: string; kid?: string; typ?: string }>(headerB64);
+    const payload = parseJsonSegment<Record<string, unknown>>(payloadB64);
+    if (!header || !payload || !header.alg) return null;
+
+    const nodeAlg = ALLOWED_ALGS[header.alg];
+    if (!nodeAlg) return null; // Rejects alg=none, HS256, and any unexpected algorithm.
+
+    const jwk = await this.getJwksKey(header.kid, header.alg);
+    if (!jwk) return null;
+
+    let publicKey: crypto.KeyObject;
+    try {
+      publicKey = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+    } catch {
+      return null;
+    }
+
+    const signedData = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+    const signature = base64UrlToBuffer(sigB64);
+    const isEc = header.alg.startsWith('ES');
+
+    const verified = isEc
+      ? crypto.verify(nodeAlg, signedData, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature)
+      : crypto.verify(nodeAlg, signedData, publicKey, signature);
+
+    if (!verified) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.iss !== 'string' || payload.iss !== this.issuer) return null;
+
+    const aud = payload.aud;
+    const audOk =
+      (typeof aud === 'string' && aud === this.audience) ||
+      (Array.isArray(aud) && aud.includes(this.audience));
+    if (!audOk) return null;
+
+    if (typeof payload.exp !== 'number' || payload.exp + this.clockSkewSeconds <= nowSec) return null;
+    if (typeof payload.nbf === 'number' && payload.nbf - this.clockSkewSeconds > nowSec) return null;
+    if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
+
+    return payload;
+  }
+
+  private mapClaimsToUser(claims: Record<string, unknown>): User {
+    const rawRoles = claims[this.roleClaim];
+    const claimValues = Array.isArray(rawRoles)
+      ? rawRoles.filter((v): v is string => typeof v === 'string')
+      : typeof rawRoles === 'string'
+        ? [rawRoles]
+        : [];
+
+    // Strict least-privilege default: unknown or unmapped claims become Department User.
+    let role: UserRole = 'Department User';
+    let maxClassification: DataClassification = 'Internal';
+    let allowedDepartments: Department[] = [this.defaultDepartment];
+
+    for (const rule of this.roleMappings) {
+      if (claimValues.includes(rule.claimValue)) {
+        role = rule.role;
+        maxClassification = rule.maxClassification;
+        allowedDepartments = rule.allowedDepartments ?? (
+          rule.role === 'Platform Administrator' || rule.role === 'Security Auditor'
+            ? [...DEPARTMENTS]
+            : [this.defaultDepartment]
+        );
+        break;
+      }
+    }
+
+    const email =
+      (typeof claims.email === 'string' && claims.email) ||
+      (typeof claims.preferred_username === 'string' && claims.preferred_username) ||
+      `${String(claims.sub)}@oidc.local`;
+
+    const name =
+      (typeof claims.name === 'string' && claims.name) ||
+      email.split('@')[0] ||
+      'Authenticated User';
+
+    return {
+      id: `oidc-${String(claims.sub)}`,
+      name,
+      email,
+      role,
+      department: allowedDepartments[0] ?? this.defaultDepartment,
+      allowedDepartments,
+      maxClassification,
+      isSimulatedIdentity: false,
+    };
+  }
+
+  async verifyRequest(req: Request): Promise<User | null> {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (!token) return null;
+
+    const claims = await this.verifyToken(token);
+    if (!claims || !this.issuer) return null;
+
+    const subject = String(claims.sub);
+    if (this.resolveUser) {
+      const dbUser = await this.resolveUser(this.issuer, subject, claims);
+      if (dbUser) return { ...dbUser, isSimulatedIdentity: false };
+    }
+
+    return this.mapClaimsToUser(claims);
+  }
+}
+
+export function createOidcProviderFromEnv(
+  resolveUser?: OidcAuthProviderOptions['resolveUser'],
+): OidcAuthProviderOptions & { provider: OidcJwtAuthProvider } {
+  const issuer = process.env.OIDC_ISSUER?.trim() || undefined;
+  const audience = process.env.OIDC_AUDIENCE?.trim() || undefined;
+  const jwksUri = process.env.OIDC_JWKS_URI?.trim() || undefined;
+  const roleClaim = process.env.OIDC_ROLE_CLAIM?.trim() || 'roles';
+
+  let roleMappings: OidcRoleMappingRule[] = [];
+  if (process.env.OIDC_ROLE_MAPPINGS_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(process.env.OIDC_ROLE_MAPPINGS_JSON);
+      if (Array.isArray(parsed)) {
+        roleMappings = parsed as OidcRoleMappingRule[];
+      }
+    } catch {
+      roleMappings = [];
+    }
+  }
+
+  const options: OidcAuthProviderOptions = {
+    issuer,
+    audience,
+    jwksUri,
+    roleClaim,
+    roleMappings,
+    resolveUser,
+  };
+
+  return {
+    ...options,
+    provider: new OidcJwtAuthProvider(options),
+  };
+}

@@ -1,7 +1,6 @@
 /**
- * Typed Repository interface, DemoRepository (DEMO mode only), and
- * PostgresRepository integration boundary (LIVE mode fail-closed adapter).
- * Route handlers interact through repository methods instead of mutating arrays directly.
+ * Typed async Repository interface, DemoRepository (DEMO mode only), and
+ * repository factory selecting PostgresRepository strictly in LIVE mode.
  */
 import crypto from 'node:crypto';
 import type {
@@ -18,6 +17,9 @@ import type {
   GovernanceFinding,
   IntegrationCheck,
   KnowledgeBase,
+  RetrievalMetadata,
+  RetrievalParams,
+  RetrievalResult,
   User,
 } from '../../shared/types';
 import {
@@ -33,10 +35,20 @@ import {
   buildSeedDocumentsAndChunks,
 } from '../data/seed';
 import { sanitizeMetadataForLog } from '../core/security';
+import { applyAgentCancellation, applyApprovalDecision } from '../core/agentStateMachine';
+import { PostgresRepository, type PostgresRepositoryOptions } from './postgresRepository';
 
 export interface AuditEventInput extends Omit<AuditEvent, 'id' | 'timestamp' | 'correlationId' | 'sanitizedMetadata' | 'isDemoData'> {
   correlationId?: string;
   metadata?: Record<string, unknown>;
+}
+
+export interface HybridDbSearchResult {
+  results: RetrievalResult[];
+  incompatibleChunksSkipped: number;
+  chunksConsidered: number;
+  authorizedChunks: number;
+  retrievalBackend: NonNullable<RetrievalMetadata['retrievalBackend']>;
 }
 
 export interface KnowledgeRepository {
@@ -45,60 +57,74 @@ export interface KnowledgeRepository {
 
   checkHealth(): Promise<IntegrationCheck>;
   isConnected(): boolean;
+  close(): Promise<void>;
 
-  // Identity (DEMO simulated catalog; returns null for missing/unknown users)
-  listDemoUsers(): User[];
-  getUserById(id?: string): User | null;
+  // Identity
+  listDemoUsers(): Promise<User[]>;
+  getUserById(id?: string): Promise<User | null>;
+  resolveUserByExternalIdentity?(issuer: string, subject: string): Promise<User | null>;
+  upsertUser?(user: User, externalSubject?: string, issuer?: string): Promise<User>;
 
   // Settings
-  getSettings(): ApplicationSettings;
-  updateSettings(patch: Partial<ApplicationSettings>): ApplicationSettings;
+  getSettings(): Promise<ApplicationSettings>;
+  updateSettings(patch: Partial<ApplicationSettings>): Promise<ApplicationSettings>;
 
   // Knowledge bases
-  listKnowledgeBases(): KnowledgeBase[];
-  getKnowledgeBaseById(id: string): KnowledgeBase | null;
-  saveKnowledgeBase(kb: KnowledgeBase): KnowledgeBase;
-  deleteKnowledgeBase(id: string): { deleted: boolean; removedDocumentIds: string[] };
-  recomputeKbCounts(): void;
+  listKnowledgeBases(): Promise<KnowledgeBase[]>;
+  getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null>;
+  saveKnowledgeBase(kb: KnowledgeBase): Promise<KnowledgeBase>;
+  deleteKnowledgeBase(id: string): Promise<{ deleted: boolean; removedDocumentIds: string[] }>;
 
   // Documents & chunks
-  listDocuments(): DocumentRecord[];
-  getDocumentById(id: string): DocumentRecord | null;
-  saveDocument(doc: DocumentRecord): DocumentRecord;
-  saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): DocumentRecord;
-  replaceDocumentChunks(docId: string, chunks: DocumentChunk[]): void;
-  deleteDocument(id: string): boolean;
-  listChunks(): DocumentChunk[];
-  listChunksByDocumentId(docId: string): DocumentChunk[];
+  listDocuments(): Promise<DocumentRecord[]>;
+  getDocumentById(id: string): Promise<DocumentRecord | null>;
+  saveDocument(doc: DocumentRecord): Promise<DocumentRecord>;
+  saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): Promise<DocumentRecord>;
+  replaceDocumentChunks(docId: string, chunks: DocumentChunk[]): Promise<void>;
+  deleteDocument(id: string): Promise<boolean>;
+  listChunks(): Promise<DocumentChunk[]>;
+  listChunksByDocumentId(docId: string): Promise<DocumentChunk[]>;
+
+  // Optional database-native pgvector hybrid retrieval
+  searchChunksHybrid?(params: {
+    query: string;
+    queryVector: number[] | null;
+    retrievalParams: RetrievalParams;
+    user: User;
+    expectedEmbeddingModel: string;
+    expectedEmbeddingDimensions: number;
+  }): Promise<HybridDbSearchResult>;
 
   // Conversations
-  listConversations(): Conversation[];
-  getConversationById(id: string): Conversation | null;
-  saveConversation(conv: Conversation): Conversation;
-  deleteConversation(id: string): boolean;
+  listConversations(): Promise<Conversation[]>;
+  getConversationById(id: string): Promise<Conversation | null>;
+  saveConversation(conv: Conversation): Promise<Conversation>;
+  deleteConversation(id: string): Promise<boolean>;
 
-  // Agents
-  listAgentExecutions(): AgentExecution[];
-  getAgentExecutionById(id: string): AgentExecution | null;
-  saveAgentExecution(execution: AgentExecution): AgentExecution;
+  // Agents (atomic approval/cancellation state machine)
+  listAgentExecutions(): Promise<AgentExecution[]>;
+  getAgentExecutionById(id: string): Promise<AgentExecution | null>;
+  saveAgentExecution(execution: AgentExecution): Promise<AgentExecution>;
+  decideAgentApproval(id: string, decision: 'Approved' | 'Rejected', decider: User, note: string): Promise<AgentExecution>;
+  cancelAgentExecution(id: string): Promise<AgentExecution>;
 
   // Evaluations
-  listEvaluationDatasets(): EvaluationDataset[];
-  getEvaluationDatasetById(id: string): EvaluationDataset | null;
-  saveEvaluationDataset(dataset: EvaluationDataset): EvaluationDataset;
-  listEvaluationRuns(): EvaluationRun[];
-  saveEvaluationRun(run: EvaluationRun): EvaluationRun;
+  listEvaluationDatasets(): Promise<EvaluationDataset[]>;
+  getEvaluationDatasetById(id: string): Promise<EvaluationDataset | null>;
+  saveEvaluationDataset(dataset: EvaluationDataset): Promise<EvaluationDataset>;
+  listEvaluationRuns(): Promise<EvaluationRun[]>;
+  saveEvaluationRun(run: EvaluationRun): Promise<EvaluationRun>;
 
   // Governance
-  listGovernanceFindings(): GovernanceFinding[];
-  getGovernanceFindingById(id: string): GovernanceFinding | null;
-  saveGovernanceFinding(finding: GovernanceFinding): GovernanceFinding;
+  listGovernanceFindings(): Promise<GovernanceFinding[]>;
+  getGovernanceFindingById(id: string): Promise<GovernanceFinding | null>;
+  saveGovernanceFinding(finding: GovernanceFinding): Promise<GovernanceFinding>;
 
   // Telemetry & audit
-  listTraces(): AIRequestTrace[];
-  recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): AIRequestTrace;
-  listAuditLogs(): AuditEvent[];
-  recordAudit(event: AuditEventInput): AuditEvent;
+  listTraces(): Promise<AIRequestTrace[]>;
+  recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace>;
+  listAuditLogs(): Promise<AuditEvent[]>;
+  recordAudit(event: AuditEventInput): Promise<AuditEvent>;
 }
 
 export class DemoRepository implements KnowledgeRepository {
@@ -155,24 +181,25 @@ export class DemoRepository implements KnowledgeRepository {
     return false;
   }
 
-  listDemoUsers(): User[] {
+  async close(): Promise<void> {
+    // Nothing to close for in-memory demo store.
+  }
+
+  async listDemoUsers(): Promise<User[]> {
     return this.users.map((u) => ({ ...u }));
   }
 
-  /**
-   * Never defaults missing or unknown user IDs to Platform Administrator.
-   */
-  getUserById(id?: string): User | null {
+  async getUserById(id?: string): Promise<User | null> {
     if (!id || !id.trim()) return null;
     const found = this.users.find((u) => u.id === id.trim());
     return found ? { ...found } : null;
   }
 
-  getSettings(): ApplicationSettings {
+  async getSettings(): Promise<ApplicationSettings> {
     return this.settings;
   }
 
-  updateSettings(patch: Partial<ApplicationSettings>): ApplicationSettings {
+  async updateSettings(patch: Partial<ApplicationSettings>): Promise<ApplicationSettings> {
     if (patch.general) this.settings.general = { ...this.settings.general, ...patch.general };
     if (patch.aiModel) this.settings.aiModel = { ...this.settings.aiModel, ...patch.aiModel };
     if (patch.retrieval) this.settings.retrieval = { ...this.settings.retrieval, ...patch.retrieval };
@@ -180,37 +207,7 @@ export class DemoRepository implements KnowledgeRepository {
     return this.settings;
   }
 
-  listKnowledgeBases(): KnowledgeBase[] {
-    this.recomputeKbCounts();
-    return this.knowledgeBases;
-  }
-
-  getKnowledgeBaseById(id: string): KnowledgeBase | null {
-    return this.knowledgeBases.find((k) => k.id === id) ?? null;
-  }
-
-  saveKnowledgeBase(kb: KnowledgeBase): KnowledgeBase {
-    const idx = this.knowledgeBases.findIndex((k) => k.id === kb.id);
-    if (idx === -1) {
-      this.knowledgeBases.unshift(kb);
-    } else {
-      this.knowledgeBases[idx] = kb;
-    }
-    return kb;
-  }
-
-  deleteKnowledgeBase(id: string): { deleted: boolean; removedDocumentIds: string[] } {
-    const exists = this.knowledgeBases.some((k) => k.id === id);
-    if (!exists) return { deleted: false, removedDocumentIds: [] };
-    const removedIds = this.documents.filter((d) => d.knowledgeBaseId === id).map((d) => d.id);
-    const removedSet = new Set(removedIds);
-    this.documents = this.documents.filter((d) => d.knowledgeBaseId !== id);
-    this.chunks = this.chunks.filter((c) => !removedSet.has(c.documentId));
-    this.knowledgeBases = this.knowledgeBases.filter((k) => k.id !== id);
-    return { deleted: true, removedDocumentIds: removedIds };
-  }
-
-  recomputeKbCounts(): void {
+  private recomputeKbCounts(): void {
     this.knowledgeBases = this.knowledgeBases.map((kb) => {
       const kbDocs = this.documents.filter((d) => d.knowledgeBaseId === kb.id);
       const indexedChunks = kbDocs
@@ -224,15 +221,45 @@ export class DemoRepository implements KnowledgeRepository {
     });
   }
 
-  listDocuments(): DocumentRecord[] {
+  async listKnowledgeBases(): Promise<KnowledgeBase[]> {
+    this.recomputeKbCounts();
+    return this.knowledgeBases;
+  }
+
+  async getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null> {
+    return this.knowledgeBases.find((k) => k.id === id) ?? null;
+  }
+
+  async saveKnowledgeBase(kb: KnowledgeBase): Promise<KnowledgeBase> {
+    const idx = this.knowledgeBases.findIndex((k) => k.id === kb.id);
+    if (idx === -1) {
+      this.knowledgeBases.unshift(kb);
+    } else {
+      this.knowledgeBases[idx] = kb;
+    }
+    return kb;
+  }
+
+  async deleteKnowledgeBase(id: string): Promise<{ deleted: boolean; removedDocumentIds: string[] }> {
+    const exists = this.knowledgeBases.some((k) => k.id === id);
+    if (!exists) return { deleted: false, removedDocumentIds: [] };
+    const removedIds = this.documents.filter((d) => d.knowledgeBaseId === id).map((d) => d.id);
+    const removedSet = new Set(removedIds);
+    this.documents = this.documents.filter((d) => d.knowledgeBaseId !== id);
+    this.chunks = this.chunks.filter((c) => !removedSet.has(c.documentId));
+    this.knowledgeBases = this.knowledgeBases.filter((k) => k.id !== id);
+    return { deleted: true, removedDocumentIds: removedIds };
+  }
+
+  async listDocuments(): Promise<DocumentRecord[]> {
     return this.documents;
   }
 
-  getDocumentById(id: string): DocumentRecord | null {
+  async getDocumentById(id: string): Promise<DocumentRecord | null> {
     return this.documents.find((d) => d.id === id) ?? null;
   }
 
-  saveDocument(doc: DocumentRecord): DocumentRecord {
+  async saveDocument(doc: DocumentRecord): Promise<DocumentRecord> {
     const idx = this.documents.findIndex((d) => d.id === doc.id);
     if (idx === -1) {
       this.documents.unshift(doc);
@@ -251,19 +278,19 @@ export class DemoRepository implements KnowledgeRepository {
     return doc;
   }
 
-  saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): DocumentRecord {
+  async saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): Promise<DocumentRecord> {
     this.chunks = this.chunks.filter((c) => c.documentId !== doc.id);
     this.chunks.push(...chunks);
     return this.saveDocument(doc);
   }
 
-  replaceDocumentChunks(docId: string, chunks: DocumentChunk[]): void {
+  async replaceDocumentChunks(docId: string, chunks: DocumentChunk[]): Promise<void> {
     this.chunks = this.chunks.filter((c) => c.documentId !== docId);
     this.chunks.push(...chunks);
     this.recomputeKbCounts();
   }
 
-  deleteDocument(id: string): boolean {
+  async deleteDocument(id: string): Promise<boolean> {
     const before = this.documents.length;
     this.documents = this.documents.filter((d) => d.id !== id);
     this.chunks = this.chunks.filter((c) => c.documentId !== id);
@@ -271,23 +298,23 @@ export class DemoRepository implements KnowledgeRepository {
     return this.documents.length < before;
   }
 
-  listChunks(): DocumentChunk[] {
+  async listChunks(): Promise<DocumentChunk[]> {
     return this.chunks;
   }
 
-  listChunksByDocumentId(docId: string): DocumentChunk[] {
+  async listChunksByDocumentId(docId: string): Promise<DocumentChunk[]> {
     return this.chunks.filter((c) => c.documentId === docId);
   }
 
-  listConversations(): Conversation[] {
+  async listConversations(): Promise<Conversation[]> {
     return this.conversations;
   }
 
-  getConversationById(id: string): Conversation | null {
+  async getConversationById(id: string): Promise<Conversation | null> {
     return this.conversations.find((c) => c.id === id) ?? null;
   }
 
-  saveConversation(conv: Conversation): Conversation {
+  async saveConversation(conv: Conversation): Promise<Conversation> {
     const idx = this.conversations.findIndex((c) => c.id === conv.id);
     if (idx === -1) {
       this.conversations.unshift(conv);
@@ -297,21 +324,21 @@ export class DemoRepository implements KnowledgeRepository {
     return conv;
   }
 
-  deleteConversation(id: string): boolean {
+  async deleteConversation(id: string): Promise<boolean> {
     const before = this.conversations.length;
     this.conversations = this.conversations.filter((c) => c.id !== id);
     return this.conversations.length < before;
   }
 
-  listAgentExecutions(): AgentExecution[] {
+  async listAgentExecutions(): Promise<AgentExecution[]> {
     return this.agentExecutions;
   }
 
-  getAgentExecutionById(id: string): AgentExecution | null {
+  async getAgentExecutionById(id: string): Promise<AgentExecution | null> {
     return this.agentExecutions.find((r) => r.id === id) ?? null;
   }
 
-  saveAgentExecution(execution: AgentExecution): AgentExecution {
+  async saveAgentExecution(execution: AgentExecution): Promise<AgentExecution> {
     const idx = this.agentExecutions.findIndex((r) => r.id === execution.id);
     if (idx === -1) {
       this.agentExecutions.unshift(execution);
@@ -321,15 +348,46 @@ export class DemoRepository implements KnowledgeRepository {
     return execution;
   }
 
-  listEvaluationDatasets(): EvaluationDataset[] {
+  async decideAgentApproval(
+    id: string,
+    decision: 'Approved' | 'Rejected',
+    decider: User,
+    note: string,
+  ): Promise<AgentExecution> {
+    const idx = this.agentExecutions.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      const err = new Error('Agent execution record not found.') as Error & { code: string; status: number };
+      err.code = 'AGENT_RUN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+    const next = applyApprovalDecision(this.agentExecutions[idx], decision, decider, note);
+    this.agentExecutions[idx] = next;
+    return next;
+  }
+
+  async cancelAgentExecution(id: string): Promise<AgentExecution> {
+    const idx = this.agentExecutions.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      const err = new Error('Agent execution not found.') as Error & { code: string; status: number };
+      err.code = 'AGENT_RUN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+    const next = applyAgentCancellation(this.agentExecutions[idx]);
+    this.agentExecutions[idx] = next;
+    return next;
+  }
+
+  async listEvaluationDatasets(): Promise<EvaluationDataset[]> {
     return this.evaluationDatasets;
   }
 
-  getEvaluationDatasetById(id: string): EvaluationDataset | null {
+  async getEvaluationDatasetById(id: string): Promise<EvaluationDataset | null> {
     return this.evaluationDatasets.find((d) => d.id === id) ?? null;
   }
 
-  saveEvaluationDataset(dataset: EvaluationDataset): EvaluationDataset {
+  async saveEvaluationDataset(dataset: EvaluationDataset): Promise<EvaluationDataset> {
     const idx = this.evaluationDatasets.findIndex((d) => d.id === dataset.id);
     if (idx === -1) {
       this.evaluationDatasets.unshift(dataset);
@@ -339,24 +397,24 @@ export class DemoRepository implements KnowledgeRepository {
     return dataset;
   }
 
-  listEvaluationRuns(): EvaluationRun[] {
+  async listEvaluationRuns(): Promise<EvaluationRun[]> {
     return this.evaluationRuns;
   }
 
-  saveEvaluationRun(run: EvaluationRun): EvaluationRun {
+  async saveEvaluationRun(run: EvaluationRun): Promise<EvaluationRun> {
     this.evaluationRuns.unshift(run);
     return run;
   }
 
-  listGovernanceFindings(): GovernanceFinding[] {
+  async listGovernanceFindings(): Promise<GovernanceFinding[]> {
     return this.governanceFindings;
   }
 
-  getGovernanceFindingById(id: string): GovernanceFinding | null {
+  async getGovernanceFindingById(id: string): Promise<GovernanceFinding | null> {
     return this.governanceFindings.find((f) => f.id === id) ?? null;
   }
 
-  saveGovernanceFinding(finding: GovernanceFinding): GovernanceFinding {
+  async saveGovernanceFinding(finding: GovernanceFinding): Promise<GovernanceFinding> {
     const idx = this.governanceFindings.findIndex((f) => f.id === finding.id);
     if (idx === -1) {
       this.governanceFindings.unshift(finding);
@@ -366,11 +424,11 @@ export class DemoRepository implements KnowledgeRepository {
     return finding;
   }
 
-  listTraces(): AIRequestTrace[] {
+  async listTraces(): Promise<AIRequestTrace[]> {
     return this.traces;
   }
 
-  recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): AIRequestTrace {
+  async recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace> {
     const created: AIRequestTrace = {
       id: `tr-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
@@ -381,11 +439,11 @@ export class DemoRepository implements KnowledgeRepository {
     return created;
   }
 
-  listAuditLogs(): AuditEvent[] {
+  async listAuditLogs(): Promise<AuditEvent[]> {
     return this.auditLogs;
   }
 
-  recordAudit(event: AuditEventInput): AuditEvent {
+  async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
     const created: AuditEvent = {
       id: `aud-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
@@ -406,218 +464,15 @@ export class DemoRepository implements KnowledgeRepository {
   }
 }
 
-/**
- * PostgreSQL + pgvector integration boundary for LIVE mode.
- * Intentionally never seeds demo data and never reports 'connected'
- * merely because DATABASE_URL is present in the environment.
- * Attach a real `pg` Pool + parameterized SQL implementation (matching
- * `database/migrations/001_init_pgvector.sql`) to enable live persistence.
- */
-export class PostgresRepository implements KnowledgeRepository {
-  readonly backendName = 'pgvector' as const;
-  readonly containsDemoSeedData = false;
-  private readonly settings: ApplicationSettings;
+export { PostgresRepository };
 
-  constructor(private readonly databaseUrl: string | undefined) {
-    this.settings = structuredClone(DEFAULT_SETTINGS);
-    this.settings.general.appMode = 'LIVE';
-  }
-
-  async checkHealth(): Promise<IntegrationCheck> {
-    if (!this.databaseUrl) {
-      return {
-        status: 'unconfigured',
-        label: 'PostgreSQL Unconfigured',
-        detail: 'DATABASE_URL is not set. Live persistence is unavailable.',
-      };
-    }
-    return {
-      status: 'configured',
-      label: 'Configured (Not Connected)',
-      detail: 'DATABASE_URL is present, but no PostgreSQL pg driver/pool is connected in this runtime.',
-    };
-  }
-
-  isConnected(): boolean {
-    return false;
-  }
-
-  private unavailable(): never {
-    const err = new Error(
-      'PostgreSQL + pgvector adapter is not connected in this runtime. Configure a live pg pool before running LIVE persistence operations.',
-    );
-    (err as Error & { code?: string; status?: number }).code = 'DATABASE_UNAVAILABLE';
-    (err as Error & { code?: string; status?: number }).status = 503;
-    throw err;
-  }
-
-  listDemoUsers(): User[] {
-    return [];
-  }
-
-  getUserById(_id?: string): User | null {
-    return null;
-  }
-
-  getSettings(): ApplicationSettings {
-    return this.settings;
-  }
-
-  updateSettings(_patch: Partial<ApplicationSettings>): ApplicationSettings {
-    return this.unavailable();
-  }
-
-  listKnowledgeBases(): KnowledgeBase[] {
-    return [];
-  }
-
-  getKnowledgeBaseById(_id: string): KnowledgeBase | null {
-    return null;
-  }
-
-  saveKnowledgeBase(_kb: KnowledgeBase): KnowledgeBase {
-    return this.unavailable();
-  }
-
-  deleteKnowledgeBase(_id: string): { deleted: boolean; removedDocumentIds: string[] } {
-    return this.unavailable();
-  }
-
-  recomputeKbCounts(): void {
-    // No-op until live PostgreSQL driver is connected
-  }
-
-  listDocuments(): DocumentRecord[] {
-    return [];
-  }
-
-  getDocumentById(_id: string): DocumentRecord | null {
-    return null;
-  }
-
-  saveDocument(_doc: DocumentRecord): DocumentRecord {
-    return this.unavailable();
-  }
-
-  saveDocumentAndChunks(_doc: DocumentRecord, _chunks: DocumentChunk[]): DocumentRecord {
-    return this.unavailable();
-  }
-
-  replaceDocumentChunks(_docId: string, _chunks: DocumentChunk[]): void {
-    this.unavailable();
-  }
-
-  deleteDocument(_id: string): boolean {
-    return this.unavailable();
-  }
-
-  listChunks(): DocumentChunk[] {
-    return [];
-  }
-
-  listChunksByDocumentId(_docId: string): DocumentChunk[] {
-    return [];
-  }
-
-  listConversations(): Conversation[] {
-    return [];
-  }
-
-  getConversationById(_id: string): Conversation | null {
-    return null;
-  }
-
-  saveConversation(_conv: Conversation): Conversation {
-    return this.unavailable();
-  }
-
-  deleteConversation(_id: string): boolean {
-    return this.unavailable();
-  }
-
-  listAgentExecutions(): AgentExecution[] {
-    return [];
-  }
-
-  getAgentExecutionById(_id: string): AgentExecution | null {
-    return null;
-  }
-
-  saveAgentExecution(_execution: AgentExecution): AgentExecution {
-    return this.unavailable();
-  }
-
-  listEvaluationDatasets(): EvaluationDataset[] {
-    return [];
-  }
-
-  getEvaluationDatasetById(_id: string): EvaluationDataset | null {
-    return null;
-  }
-
-  saveEvaluationDataset(_dataset: EvaluationDataset): EvaluationDataset {
-    return this.unavailable();
-  }
-
-  listEvaluationRuns(): EvaluationRun[] {
-    return [];
-  }
-
-  saveEvaluationRun(_run: EvaluationRun): EvaluationRun {
-    return this.unavailable();
-  }
-
-  listGovernanceFindings(): GovernanceFinding[] {
-    return [];
-  }
-
-  getGovernanceFindingById(_id: string): GovernanceFinding | null {
-    return null;
-  }
-
-  saveGovernanceFinding(_finding: GovernanceFinding): GovernanceFinding {
-    return this.unavailable();
-  }
-
-  listTraces(): AIRequestTrace[] {
-    return [];
-  }
-
-  recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): AIRequestTrace {
-    return {
-      id: `tr-unpersisted-${crypto.randomUUID().slice(0, 6)}`,
-      timestamp: new Date().toISOString(),
-      ...trace,
-    };
-  }
-
-  listAuditLogs(): AuditEvent[] {
-    return [];
-  }
-
-  recordAudit(event: AuditEventInput): AuditEvent {
-    return {
-      id: `aud-unpersisted-${crypto.randomUUID().slice(0, 6)}`,
-      timestamp: new Date().toISOString(),
-      actor: event.actor,
-      actorRole: event.actorRole,
-      action: event.action,
-      resourceType: event.resourceType,
-      resourceId: event.resourceId,
-      severity: event.severity,
-      outcome: event.outcome,
-      correlationId: event.correlationId ?? `corr-${crypto.randomUUID().slice(0, 6)}`,
-      sanitizedMetadata: sanitizeMetadataForLog(event.metadata ?? {}),
-      isDemoData: false,
-    };
-  }
-}
-
-export function createRepository(mode: AppMode, databaseUrl?: string): KnowledgeRepository {
+export function createRepository(
+  mode: AppMode,
+  databaseUrl?: string,
+  pgOptions?: Omit<PostgresRepositoryOptions, 'databaseUrl'>,
+): KnowledgeRepository {
   if (mode === 'LIVE') {
-    return new PostgresRepository(databaseUrl);
+    return new PostgresRepository({ databaseUrl, ...pgOptions });
   }
   return new DemoRepository({ seed: true, initialMode: 'DEMO' });
 }
-
-export const repo: KnowledgeRepository = createRepository('DEMO');

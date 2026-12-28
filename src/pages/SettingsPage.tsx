@@ -112,14 +112,15 @@ export function SettingsPage() {
               </label>
               <div className="grid sm:grid-cols-3 gap-4">
                 <label className="block">
-                  <span className="text-slate-300 font-medium">Application Mode</span>
+                  <span className="text-slate-300 font-medium">Application Mode (Locked)</span>
                   <select
+                    disabled
                     value={settings.general.appMode}
-                    onChange={(e) => setSettings({ ...settings, general: { ...settings.general, appMode: e.target.value as 'DEMO' | 'LIVE' } })}
-                    className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
+                    aria-label="Application Mode (locked by server environment)"
+                    className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-800 text-slate-400 cursor-not-allowed"
                   >
                     <option value="DEMO">DEMO (Fictional Data)</option>
-                    <option value="LIVE">LIVE (Fail-safe server API)</option>
+                    <option value="LIVE">LIVE (PostgreSQL + pgvector)</option>
                   </select>
                 </label>
                 <label className="block">
@@ -140,7 +141,7 @@ export function SettingsPage() {
                 </label>
               </div>
               <p className="text-[11px] text-slate-400 bg-[#0A101D] border border-slate-800 rounded-lg p-3">
-                Switching to LIVE mode is blocked unless verified authentication, a live PostgreSQL + pgvector connection, and server-side GEMINI_API_KEY are all ready. Runtime mode switching is controlled by the server environment (APP_MODE).
+                Application mode is immutable during server runtime. Changing between DEMO and LIVE requires updating <code className="text-cyan-300">APP_MODE</code> in server configuration and restarting with verified OIDC, PostgreSQL + pgvector, and <code className="text-cyan-300">GEMINI_API_KEY</code>.
               </p>
             </>
           )}

@@ -1,6 +1,6 @@
 /**
  * Bounded AI Agent orchestrator with tool allowlists, max step limits,
- * strict document authorization before retrieval/PII inspection,
+ * dual Knowledge Base + Document authorization BEFORE inspection/PII scan,
  * centralized retrieval service integration, and human approval gates.
  */
 import crypto from 'node:crypto';
@@ -15,7 +15,7 @@ import type {
   User,
 } from '../../shared/types';
 import { AGENT_DEFINITIONS } from '../data/seed';
-import { isAuthorizedForDocument, scanPii, scanPromptInjection } from '../core/security';
+import { isAuthorizedForDocument, isAuthorizedForKbAndDocument, scanPii, scanPromptInjection } from '../core/security';
 import { estimateApiCostUsd } from '../core/evaluation';
 import { generateGroundedResponse, isGeminiConfigured } from './gemini';
 import type { KnowledgeRepository } from './repository';
@@ -52,35 +52,41 @@ export async function runAgentExecution(
     throw makeAgentError(`Unknown agent: ${params.agentId}`, 'AGENT_NOT_FOUND', 404);
   }
 
-  // Enforce strict authorization on targetDocumentId BEFORE inspecting title, PII, or chunks.
+  // Enforce dual KB + Document authorization BEFORE inspecting title, PII, or chunks.
   const targetDoc = params.targetDocumentId
-    ? repository.getDocumentById(params.targetDocumentId)
+    ? await repository.getDocumentById(params.targetDocumentId)
     : null;
   if (params.targetDocumentId && !targetDoc) {
     throw makeAgentError('Target document was not found.', 'DOCUMENT_NOT_FOUND', 404);
   }
-  if (targetDoc && !isAuthorizedForDocument(params.user, targetDoc.department, targetDoc.classification)) {
-    repository.recordAudit({
-      actor: params.user.email,
-      actorRole: params.user.role,
-      action: 'agent.unauthorized_document_access',
-      resourceType: 'Document',
-      resourceId: targetDoc.id,
-      severity: 'High',
-      outcome: 'Denied',
-      metadata: { agentId: def.id },
-    });
-    throw makeAgentError(
-      'You are not authorized to run an agent against the requested document.',
-      'FORBIDDEN',
-      403,
-    );
+  if (targetDoc) {
+    const parentKb = await repository.getKnowledgeBaseById(targetDoc.knowledgeBaseId);
+    const allowed = parentKb
+      ? isAuthorizedForKbAndDocument(params.user, parentKb, targetDoc)
+      : isAuthorizedForDocument(params.user, targetDoc.department, targetDoc.classification);
+    if (!allowed) {
+      await repository.recordAudit({
+        actor: params.user.email,
+        actorRole: params.user.role,
+        action: 'agent.unauthorized_document_access',
+        resourceType: 'Document',
+        resourceId: targetDoc.id,
+        severity: 'High',
+        outcome: 'Denied',
+        metadata: { agentId: def.id },
+      });
+      throw makeAgentError(
+        'You are not authorized to run an agent against the requested document.',
+        'FORBIDDEN',
+        403,
+      );
+    }
   }
 
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
   const mode = deps.getMode();
-  const settings = repository.getSettings();
+  const settings = await repository.getSettings();
   const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
   const steps: AgentStepRecord[] = [];
   const citations: Citation[] = [];
@@ -123,8 +129,8 @@ export async function runAgentExecution(
       severityEstimate: 'Critical',
       isDemoData: mode === 'DEMO',
     };
-    repository.saveAgentExecution(blocked);
-    repository.recordAudit({
+    await repository.saveAgentExecution(blocked);
+    await repository.recordAudit({
       actor: params.user.email,
       actorRole: params.user.role,
       action: 'agent.execution_blocked',
@@ -151,8 +157,8 @@ export async function runAgentExecution(
 
   // Step 3: Centralized authorized retrieval
   const candidateChunks = targetDoc
-    ? repository.listChunksByDocumentId(targetDoc.id)
-    : repository.listChunks();
+    ? await repository.listChunksByDocumentId(targetDoc.id)
+    : undefined;
 
   const retStart = Date.now();
   const { results: retrieved, meta: retrievalMeta } = await retrievalService.retrieve({
@@ -166,6 +172,7 @@ export async function runAgentExecution(
       maxContextChars: 5000,
       rerankEnabled: settings.retrieval.rerankingEnabled,
       departments: params.departmentFilter !== 'All' ? [params.departmentFilter] : undefined,
+      knowledgeBaseIds: targetDoc ? [targetDoc.knowledgeBaseId] : undefined,
       allowLexicalFallback: false,
     },
     user: params.user,
@@ -193,7 +200,7 @@ export async function runAgentExecution(
     stepNumber: 3,
     stage: 'Knowledge retrieval',
     title: targetDoc ? `Inspect document "${targetDoc.title}"` : 'Search authorized knowledge base',
-    detail: `Executed read-only ${retrievalMeta.modeExecuted} retrieval within department scope "${params.departmentFilter}"${retrievalMeta.embeddingModelUsed ? ` (${retrievalMeta.embeddingModelUsed})` : ''}.`,
+    detail: `Executed read-only ${retrievalMeta.modeExecuted} retrieval (${retrievalMeta.retrievalBackend ?? 'default'}) within department scope "${params.departmentFilter}"${retrievalMeta.embeddingModelUsed ? ` (${retrievalMeta.embeddingModelUsed})` : ''}.`,
     toolName: targetDoc ? 'read_document_chunks' : 'search_knowledge_base',
     toolInput: { department: params.departmentFilter, topK: 4 },
     toolOutputSummary: `Retrieved ${retrieved.length} authorized chunk(s) across ${new Set(retrieved.map((r) => r.documentTitle)).size} source document(s).`,
@@ -202,7 +209,7 @@ export async function runAgentExecution(
     timestamp: new Date().toISOString(),
   });
 
-  // Step 4: Analysis (real Gemini in LIVE mode or transparent deterministic analysis in DEMO mode)
+  // Step 4: Analysis
   const piiHits = targetDoc?.rawText ? scanPii(targetDoc.rawText) : [];
   let severity: RiskLevel = 'Low';
   if (/outage|breach|lockout|multiple users|critical|ransomware|leak/i.test(params.objective)) {
@@ -342,8 +349,8 @@ ${
     isDemoData: mode === 'DEMO',
   };
 
-  repository.saveAgentExecution(execution);
-  repository.recordTrace({
+  await repository.saveAgentExecution(execution);
+  await repository.recordTrace({
     operationType: 'agent-run',
     modelName: modelUsed,
     status: 'Success',
@@ -362,7 +369,7 @@ ${
     ],
     isDemoData: mode === 'DEMO',
   });
-  repository.recordAudit({
+  await repository.recordAudit({
     actor: params.user.email,
     actorRole: params.user.role,
     action: needsApproval ? 'agent.awaiting_approval' : 'agent.completed',

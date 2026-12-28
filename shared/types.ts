@@ -175,6 +175,7 @@ export interface DocumentChunk {
   embeddingSource: EmbeddingSource;
   embeddingModel?: string;
   embeddingDimensions?: number;
+  isDemoData?: boolean;
   updatedAt: string;
 }
 
@@ -220,6 +221,7 @@ export interface RetrievalResult {
 export interface RetrievalMetadata {
   modeRequested: SearchMode;
   modeExecuted: SearchMode;
+  retrievalBackend?: 'postgres-pgvector-hybrid' | 'postgres-pgvector-cosine' | 'postgres-fts-lexical' | 'in-memory-demo' | 'in-memory-live-fallback' | 'in-memory-keyword';
   embeddingModelUsed: string | null;
   embeddingDimensions: number | null;
   isSimulatedVector: boolean;

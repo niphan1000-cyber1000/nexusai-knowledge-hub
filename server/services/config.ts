@@ -1,21 +1,25 @@
 /**
  * Server-side runtime configuration separating DEMO and LIVE execution modes.
+ * Application mode is immutable for the lifetime of the server process.
  * Never exposes secrets to the browser. Prefers fail-closed defaults for LIVE mode.
  */
 import type { AppMode } from '../../shared/types';
 import { isGeminiConfigured } from './gemini';
 
 export interface RuntimeConfig {
-  mode: AppMode;
-  nodeEnv: string;
-  port: number;
-  databaseUrl: string | undefined;
-  allowedOrigins: string[];
-  allowDemoIdentity: boolean;
-  allowRuntimeModeSwitch: boolean;
-  allowLexicalFallbackInLive: boolean;
-  failClosedOnLiveStartup: boolean;
-  geminiConfigured: boolean;
+  readonly mode: AppMode;
+  readonly nodeEnv: string;
+  readonly port: number;
+  readonly databaseUrl: string | undefined;
+  readonly embeddingDimensions: number;
+  readonly allowedOrigins: string[];
+  readonly allowDemoIdentity: boolean;
+  readonly allowLexicalFallbackInLive: boolean;
+  readonly failClosedOnLiveStartup: boolean;
+  readonly geminiConfigured: boolean;
+  readonly oidcIssuer?: string;
+  readonly oidcAudience?: string;
+  readonly oidcJwksUri?: string;
 }
 
 export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
@@ -23,6 +27,10 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const mode: AppMode = overrides?.mode ?? (rawMode === 'LIVE' ? 'LIVE' : 'DEMO');
   const nodeEnv = overrides?.nodeEnv ?? process.env.NODE_ENV ?? 'development';
   const databaseUrl = overrides?.databaseUrl ?? (process.env.DATABASE_URL?.trim() || undefined);
+
+  const rawDims = Number(overrides?.embeddingDimensions ?? process.env.EMBEDDING_DIMENSIONS ?? 768);
+  const embeddingDimensions = Number.isInteger(rawDims) && rawDims > 0 ? rawDims : 768;
+
   const allowedOrigins =
     overrides?.allowedOrigins ??
     (process.env.ALLOWED_ORIGINS ?? '')
@@ -34,10 +42,6 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const allowDemoIdentity =
     mode === 'DEMO' && (overrides?.allowDemoIdentity ?? process.env.ENABLE_DEMO_IDENTITY !== 'false');
 
-  // Runtime switching via Settings PUT is disabled in LIVE mode unless explicitly allowed.
-  const allowRuntimeModeSwitch =
-    overrides?.allowRuntimeModeSwitch ?? process.env.ALLOW_RUNTIME_MODE_SWITCH === 'true';
-
   const allowLexicalFallbackInLive =
     overrides?.allowLexicalFallbackInLive ?? process.env.ALLOW_LEXICAL_FALLBACK_IN_LIVE === 'true';
 
@@ -46,18 +50,21 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
 
   const geminiConfigured = overrides?.geminiConfigured ?? isGeminiConfigured();
 
-  return {
+  return Object.freeze({
     mode,
     nodeEnv,
     port: overrides?.port ?? Number(process.env.PORT ?? 3000),
     databaseUrl,
+    embeddingDimensions,
     allowedOrigins,
     allowDemoIdentity,
-    allowRuntimeModeSwitch,
     allowLexicalFallbackInLive,
     failClosedOnLiveStartup,
     geminiConfigured,
-  };
+    oidcIssuer: overrides?.oidcIssuer ?? (process.env.OIDC_ISSUER?.trim() || undefined),
+    oidcAudience: overrides?.oidcAudience ?? (process.env.OIDC_AUDIENCE?.trim() || undefined),
+    oidcJwksUri: overrides?.oidcJwksUri ?? (process.env.OIDC_JWKS_URI?.trim() || undefined),
+  });
 }
 
 export interface LiveRequirementCheck {
@@ -72,10 +79,10 @@ export function checkLiveModeRequirements(params: {
 }): LiveRequirementCheck {
   const missing: string[] = [];
   if (!params.authProviderConfigured) {
-    missing.push('Verified authentication provider is not configured (LIVE mode forbids simulated X-Nexus-User-Id headers).');
+    missing.push('Verified authentication provider is not configured (set OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI).');
   }
   if (!params.databaseConnected) {
-    missing.push('PostgreSQL + pgvector repository is not connected (setting DATABASE_URL alone does not establish a verified connection).');
+    missing.push('PostgreSQL + pgvector readiness verification has not passed (connectivity, vector extension, schema v002, and embedding dimension).');
   }
   if (!params.geminiConfigured) {
     missing.push('GEMINI_API_KEY is not configured on the server for LIVE generation and embeddings.');

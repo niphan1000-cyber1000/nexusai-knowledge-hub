@@ -6,11 +6,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Request } from 'express';
 import { createApp, type CreateAppOptions } from '../app';
 import type { AuthProvider } from '../services/auth';
+import { OidcJwtAuthProvider, type JwkKey } from '../services/oidcAuth';
 import { DemoRepository } from '../services/repository';
 import {
   LIVE_EMBEDDING_MODEL,
@@ -97,7 +99,10 @@ async function startTestServer(options: CreateAppOptions = {}): Promise<TestServ
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     repo: instance.repository,
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    close: async () => {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      await instance.repository.close();
+    },
   };
 }
 
@@ -368,8 +373,8 @@ test('LIVE ingestion fails closed when Gemini is not configured (no silent demo 
     isGeminiAvailable: () => false,
   });
   try {
-    const beforeDocs = repo.listDocuments().length;
-    const beforeChunks = repo.listChunks().length;
+    const beforeDocs = (await repo.listDocuments()).length;
+    const beforeChunks = (await repo.listChunks()).length;
 
     const uploadRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
       method: 'POST',
@@ -390,8 +395,8 @@ test('LIVE ingestion fails closed when Gemini is not configured (no silent demo 
     assert.equal(uploadRes.status, 503);
     const body = await uploadRes.json();
     assert.equal(body.error.code, 'GEMINI_KEY_MISSING');
-    assert.equal(repo.listDocuments().length, beforeDocs);
-    assert.equal(repo.listChunks().length, beforeChunks);
+    assert.equal((await repo.listDocuments()).length, beforeDocs);
+    assert.equal((await repo.listChunks()).length, beforeChunks);
   } finally {
     await srv.close();
   }
@@ -403,7 +408,7 @@ test('LIVE retrieval calls real query embedding function, never uses demo vector
   const repo = new DemoRepository({ seed: true });
 
   const srv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: '', allowLexicalFallbackInLive: true },
+    config: { mode: 'LIVE', databaseUrl: '', embeddingDimensions: 8, allowLexicalFallbackInLive: true },
     liveAuthProvider: authProvider,
     repository: repo,
     isGeminiAvailable: () => true,
@@ -472,7 +477,7 @@ test('LIVE retrieval calls real query embedding function, never uses demo vector
 
   // Test explicit lexical fallback when Gemini embeddings fail at query time
   const failingSrv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: '', allowLexicalFallbackInLive: true },
+    config: { mode: 'LIVE', databaseUrl: '', embeddingDimensions: 8, allowLexicalFallbackInLive: true },
     liveAuthProvider: new StubLiveAuthProvider({ 'admin-tok': liveAdmin }),
     repository: new DemoRepository({ seed: true }),
     isGeminiAvailable: () => false,
@@ -505,7 +510,7 @@ test('re-indexing respects active application mode and preserves existing chunks
   const repo = new DemoRepository({ seed: true });
   const authProvider = new StubLiveAuthProvider({ 'admin-tok': liveAdmin });
   const srv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: '' },
+    config: { mode: 'LIVE', databaseUrl: '', embeddingDimensions: 8 },
     liveAuthProvider: authProvider,
     repository: repo,
     isGeminiAvailable: () => !failEmbed,
@@ -513,9 +518,9 @@ test('re-indexing respects active application mode and preserves existing chunks
   });
 
   try {
-    const target = repo.listDocuments().find((d) => d.rawText && d.chunkCount > 0);
+    const target = (await repo.listDocuments()).find((d) => d.rawText && d.chunkCount > 0);
     assert.ok(target);
-    const originalChunks = repo.listChunksByDocumentId(target.id);
+    const originalChunks = await repo.listChunksByDocumentId(target.id);
     assert.ok(originalChunks.length > 0);
 
     // If Gemini fails during LIVE re-index, existing chunks must remain intact (atomic swap).
@@ -525,8 +530,8 @@ test('re-indexing respects active application mode and preserves existing chunks
       headers: { Authorization: 'Bearer admin-tok' },
     });
     assert.equal(failRes.status, 503);
-    assert.equal(repo.listChunksByDocumentId(target.id).length, originalChunks.length);
-    assert.equal(repo.listChunksByDocumentId(target.id)[0].embeddingModel, DEMO_EMBEDDING_MODEL);
+    assert.equal((await repo.listChunksByDocumentId(target.id)).length, originalChunks.length);
+    assert.equal((await repo.listChunksByDocumentId(target.id))[0].embeddingModel, DEMO_EMBEDDING_MODEL);
 
     // When Gemini succeeds, chunks are replaced with LIVE embeddings.
     failEmbed = false;
@@ -538,7 +543,7 @@ test('re-indexing respects active application mode and preserves existing chunks
     const updatedDoc = (await okRes.json()).document;
     assert.equal(updatedDoc.embeddingModel, LIVE_EMBEDDING_MODEL);
     assert.equal(updatedDoc.embeddingDimensions, 8);
-    assert.equal(repo.listChunksByDocumentId(target.id)[0].embeddingModel, LIVE_EMBEDDING_MODEL);
+    assert.equal((await repo.listChunksByDocumentId(target.id))[0].embeddingModel, LIVE_EMBEDDING_MODEL);
   } finally {
     await srv.close();
   }
@@ -574,26 +579,26 @@ test('unauthorized agents cannot inspect or leak restricted target documents', a
   }
 });
 
-test('health checks do not falsely report PostgreSQL as connected when only DATABASE_URL is set, and block unsafe DEMO->LIVE switch', async () => {
-  // LIVE with DATABASE_URL set (no active pg driver bound -> must be 'configured', NOT 'connected')
+test('health checks fail honestly on unreachable/missing PostgreSQL, and runtime mode switch is strictly immutable', async () => {
+  // LIVE with unreachable DATABASE_URL attempts SELECT 1 and honestly reports 'unavailable', never 'connected'.
   const liveSrv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: 'postgres://user:pass@localhost:5432/nexus' },
+    config: { mode: 'LIVE', databaseUrl: 'postgres://user:pass@127.0.0.1:59999/nexus' },
     isGeminiAvailable: () => true,
   });
   try {
     const res = await fetch(`${liveSrv.baseUrl}/api/health/ready`);
     assert.equal(res.status, 503);
     const body = await res.json();
-    assert.equal(body.integrations.database.status, 'configured');
+    assert.equal(body.integrations.database.status, 'unavailable');
     assert.notEqual(body.integrations.database.status, 'connected');
     assert.ok(Array.isArray(body.missingRequirements) && body.missingRequirements.length >= 1);
   } finally {
     await liveSrv.close();
   }
 
-  // Attempting to switch DEMO -> LIVE via PUT /api/settings fails with 409 when deps missing
+  // Attempting to switch DEMO -> LIVE via PUT /api/settings is always blocked with 403 RUNTIME_MODE_IMMUTABLE.
   const demoSrv = await startTestServer({
-    config: { mode: 'DEMO', allowDemoIdentity: true, allowRuntimeModeSwitch: true },
+    config: { mode: 'DEMO', allowDemoIdentity: true },
     isGeminiAvailable: () => false,
   });
   try {
@@ -611,33 +616,376 @@ test('health checks do not falsely report PostgreSQL as connected when only DATA
         },
       }),
     });
-    assert.equal(switchRes.status, 409);
+    assert.equal(switchRes.status, 403);
     const body = await switchRes.json();
-    assert.equal(body.error.code, 'LIVE_MODE_REQUIREMENTS_NOT_MET');
+    assert.equal(body.error.code, 'RUNTIME_MODE_IMMUTABLE');
   } finally {
     await demoSrv.close();
   }
 
-  // LIVE PostgresRepository exposes zero demo seed data
-  const emptyLiveSrv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: 'postgres://user:pass@localhost:5432/nexus' },
+  // LIVE mode without DATABASE_URL fails closed with 503 DATABASE_UNCONFIGURED (never falls back to in-memory).
+  const unconfiguredLiveSrv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '' },
     liveAuthProvider: new StubLiveAuthProvider({ 'admin-tok': liveAdmin }),
     isGeminiAvailable: () => true,
   });
   try {
-    const docsRes = await fetch(`${emptyLiveSrv.baseUrl}/api/documents`, {
+    const docsRes = await fetch(`${unconfiguredLiveSrv.baseUrl}/api/documents`, {
       headers: { Authorization: 'Bearer admin-tok' },
     });
-    assert.equal(docsRes.status, 200);
-    assert.equal((await docsRes.json()).documents.length, 0);
+    assert.equal(docsRes.status, 503);
+    assert.equal((await docsRes.json()).error.code, 'DATABASE_UNCONFIGURED');
 
-    const kbsRes = await fetch(`${emptyLiveSrv.baseUrl}/api/knowledge-bases`, {
+    const kbsRes = await fetch(`${unconfiguredLiveSrv.baseUrl}/api/knowledge-bases`, {
       headers: { Authorization: 'Bearer admin-tok' },
     });
-    assert.equal(kbsRes.status, 200);
-    assert.equal((await kbsRes.json()).knowledgeBases.length, 0);
+    assert.equal(kbsRes.status, 503);
+    assert.equal((await kbsRes.json()).error.code, 'DATABASE_UNCONFIGURED');
   } finally {
-    await emptyLiveSrv.close();
+    await unconfiguredLiveSrv.close();
+  }
+});
+
+function base64Url(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function signRs256Jwt(
+  payload: Record<string, unknown>,
+  privateKey: crypto.KeyObject,
+  headerOverrides: Record<string, unknown> = {},
+): string {
+  const header = { alg: 'RS256', typ: 'JWT', kid: 'test-key-1', ...headerOverrides };
+  const h = base64Url(JSON.stringify(header));
+  const p = base64Url(JSON.stringify(payload));
+  if (header.alg === 'none') {
+    return `${h}.${p}.`;
+  }
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(`${h}.${p}`);
+  const sig = signer.sign(privateKey);
+  return `${h}.${p}.${base64Url(sig)}`;
+}
+
+test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampered/invalid tokens, and defaults unknown roles to Department User', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicJwk = {
+    ...(publicKey.export({ format: 'jwk' }) as JwkKey),
+    kid: 'test-key-1',
+    use: 'sig',
+    alg: 'RS256',
+  };
+
+  const issuer = 'https://login.example.com/tenant/v2.0';
+  const audience = 'api://nexusai-knowledge-hub';
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: 'https://login.example.com/tenant/discovery/v2.0/keys',
+    roleClaim: 'roles',
+    roleMappings: [
+      { claimValue: 'Nexus.Admin', role: 'Platform Administrator', maxClassification: 'Restricted' },
+    ],
+    defaultDepartment: 'Human Resources',
+    fetchJwks: async () => ({ keys: [publicJwk] }),
+  });
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '' },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const validAdminToken = signRs256Jwt(
+    { iss: issuer, aud: audience, sub: 'oid-admin', exp: now + 300, nbf: now - 10, email: 'oidc-admin@apex.example', name: 'OIDC Admin', roles: ['Nexus.Admin'] },
+    privateKey,
+  );
+  const unmappedRoleToken = signRs256Jwt(
+    { iss: issuer, aud: audience, sub: 'oid-guest', exp: now + 300, email: 'guest@apex.example', roles: ['Unknown.Role', 'Platform Administrator'] },
+    privateKey,
+  );
+  const wrongIssuerToken = signRs256Jwt(
+    { iss: 'https://evil.example.com', aud: audience, sub: 'oid-1', exp: now + 300 },
+    privateKey,
+  );
+  const wrongAudienceToken = signRs256Jwt(
+    { iss: issuer, aud: 'api://other-app', sub: 'oid-1', exp: now + 300 },
+    privateKey,
+  );
+  const expiredToken = signRs256Jwt(
+    { iss: issuer, aud: audience, sub: 'oid-1', exp: now - 300 },
+    privateKey,
+  );
+  const algNoneToken = signRs256Jwt(
+    { iss: issuer, aud: audience, sub: 'oid-1', exp: now + 300, roles: ['Nexus.Admin'] },
+    privateKey,
+    { alg: 'none' },
+  );
+  const tamperedToken = `${validAdminToken.slice(0, -4)}AAAA`;
+
+  try {
+    // Valid token succeeds with mapped Platform Administrator role
+    const okRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Authorization: `Bearer ${validAdminToken}` },
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.user.role, 'Platform Administrator');
+    assert.equal(okBody.user.isSimulatedIdentity, false);
+
+    // Unmapped claim (even raw browser-like role name) defaults strictly to Department User
+    const guestRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Authorization: `Bearer ${unmappedRoleToken}` },
+    });
+    assert.equal(guestRes.status, 200);
+    const guestBody = await guestRes.json();
+    assert.equal(guestBody.user.role, 'Department User');
+    assert.equal(guestBody.user.maxClassification, 'Internal');
+
+    // Invalid/tampered/expired/wrong iss/aud/alg=none all rejected with 401
+    for (const [label, tok] of [
+      ['wrong issuer', wrongIssuerToken],
+      ['wrong audience', wrongAudienceToken],
+      ['expired', expiredToken],
+      ['alg none', algNoneToken],
+      ['tampered signature', tamperedToken],
+    ]) {
+      const badRes = await fetch(`${srv.baseUrl}/api/session/me`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(badRes.status, 401, `Expected 401 for ${label}`);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('dual KB + Document policy blocks violating uploads and conflicting KB reclassification', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    // Create an Internal IT knowledge base
+    const kbRes = await fetch(`${srv.baseUrl}/api/knowledge-bases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        name: 'IT Internal KB',
+        description: 'Internal ceiling KB',
+        department: 'Information Technology',
+        classification: 'Internal',
+        owner: 'admin@apex.example',
+      }),
+    });
+    assert.equal(kbRes.status, 201);
+    const { knowledgeBase: kb } = await kbRes.json();
+
+    // Uploading a Confidential doc into an Internal KB fails with 403 KB_POLICY_VIOLATION
+    const overClassRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: kb.id,
+        title: 'Secret Architecture',
+        department: 'Information Technology',
+        classification: 'Confidential',
+        fileName: 'secret.md',
+        fileSizeBytes: 80,
+        content: '# Secret\nThis exceeds the parent knowledge base classification ceiling.',
+      }),
+    });
+    assert.equal(overClassRes.status, 403);
+    assert.equal((await overClassRes.json()).error.code, 'KB_POLICY_VIOLATION');
+
+    // Uploading a wrong-department doc into an IT KB fails with 403 KB_POLICY_VIOLATION
+    const wrongDeptRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: kb.id,
+        title: 'HR Policy',
+        department: 'Human Resources',
+        classification: 'Internal',
+        fileName: 'hr.md',
+        fileSizeBytes: 80,
+        content: '# HR Policy\nMismatched department for IT knowledge base.',
+      }),
+    });
+    assert.equal(wrongDeptRes.status, 403);
+    assert.equal((await wrongDeptRes.json()).error.code, 'KB_POLICY_VIOLATION');
+
+    // Uploading a compliant Internal IT doc succeeds
+    const validUpload = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: kb.id,
+        title: 'IT Standard',
+        department: 'Information Technology',
+        classification: 'Internal',
+        fileName: 'it-std.md',
+        fileSizeBytes: 80,
+        content: '# IT Standard\nCompliant internal IT procedure document.',
+      }),
+    });
+    assert.equal(validUpload.status, 201);
+
+    // Reclassifying KB down to Public conflicts with existing Internal child doc -> 409 KB_POLICY_CONFLICT
+    const downgradeRes = await fetch(`${srv.baseUrl}/api/knowledge-bases/${kb.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ classification: 'Public' }),
+    });
+    assert.equal(downgradeRes.status, 409);
+    assert.equal((await downgradeRes.json()).error.code, 'KB_POLICY_CONFLICT');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('agent approval state machine prevents duplicate approvals and post-cancel/post-approval transitions', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    // Run IT Support Triage agent which creates a pending approval gate
+    const runRes1 = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ agentId: 'it-support', objective: 'Investigate VPN outage and escalate ticket' }),
+    });
+    assert.equal(runRes1.status, 201);
+    const { execution: run1 } = await runRes1.json();
+    assert.equal(run1.status, 'Waiting for approval');
+
+    // First approval succeeds
+    const app1 = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ decision: 'Approved', note: 'Approved first time' }),
+    });
+    assert.equal(app1.status, 200);
+    assert.equal((await app1.json()).execution.status, 'Completed');
+
+    // Duplicate approval rejected with 409 APPROVAL_ALREADY_DECIDED
+    const dupApp = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ decision: 'Approved', note: 'Duplicate click' }),
+    });
+    assert.equal(dupApp.status, 409);
+    assert.equal((await dupApp.json()).error.code, 'APPROVAL_ALREADY_DECIDED');
+
+    // Cancelling after approval rejected with 409 INVALID_STATE_TRANSITION
+    const cancelAfter = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/cancel`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    assert.equal(cancelAfter.status, 409);
+    assert.equal((await cancelAfter.json()).error.code, 'INVALID_STATE_TRANSITION');
+
+    // Cancel-then-approve rejected with 409
+    const runRes2 = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ agentId: 'it-support', objective: 'Second escalation to be cancelled' }),
+    });
+    assert.equal(runRes2.status, 201);
+    const { execution: run2 } = await runRes2.json();
+
+    const cancel2 = await fetch(`${srv.baseUrl}/api/agents/runs/${run2.id}/cancel`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    assert.equal(cancel2.status, 200);
+    assert.equal((await cancel2.json()).execution.status, 'Cancelled');
+
+    const approveAfterCancel = await fetch(`${srv.baseUrl}/api/agents/runs/${run2.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ decision: 'Approved', note: 'Should fail' }),
+    });
+    assert.equal(approveAfterCancel.status, 409);
+    assert.equal((await approveAfterCancel.json()).error.code, 'INVALID_STATE_TRANSITION');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('server-side upload validation enforces actual byte size, MIME type, and binary null-byte rejection', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    // Disallowed MIME contentType even with .txt filename
+    const badMime = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-it-ops',
+        title: 'Fake PDF',
+        department: 'Information Technology',
+        classification: 'Internal',
+        fileName: 'notes.txt',
+        fileSizeBytes: 50,
+        contentType: 'application/pdf',
+        content: 'Plain text disguised with pdf mime type.',
+      }),
+    });
+    assert.equal(badMime.status, 422);
+
+    // Binary null bytes rejected
+    const nullBytes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-it-ops',
+        title: 'Binary Blob',
+        department: 'Information Technology',
+        classification: 'Internal',
+        fileName: 'blob.txt',
+        fileSizeBytes: 40,
+        content: 'header\u0000binarypayloadhere',
+      }),
+    });
+    assert.equal(nullBytes.status, 422);
+
+    // Lower maxDocumentSizeMb to 1 MB via settings, then spoof tiny fileSizeBytes with >1MB UTF-8 content
+    const setRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        security: {
+          sessionTimeoutMinutes: 60,
+          maxDocumentSizeMb: 1,
+          allowedFileFormats: ['txt', 'md', 'csv', 'json'],
+          dataRetentionDays: 365,
+          logSensitivePrompts: false,
+          enforceServerSideRbac: true,
+        },
+      }),
+    });
+    assert.equal(setRes.status, 200);
+
+    const oversizedContent = 'a'.repeat(1024 * 1024 + 512);
+    const spoofSize = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-it-ops',
+        title: 'Spoofed Size',
+        department: 'Information Technology',
+        classification: 'Internal',
+        fileName: 'huge.txt',
+        fileSizeBytes: 100, // spoofed small size
+        content: oversizedContent,
+      }),
+    });
+    assert.equal(spoofSize.status, 422);
+    const spoofBody = await spoofSize.json();
+    assert.equal(spoofBody.document.processingStatus, 'Failed');
+  } finally {
+    await srv.close();
   }
 });
 
