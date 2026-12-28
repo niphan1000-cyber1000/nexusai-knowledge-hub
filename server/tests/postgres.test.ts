@@ -361,7 +361,7 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pgvector + FTS SQL with 
   );
 });
 
-test('[MOCKED PG] searchChunksHybrid uses parameterized pg_trgm for Thai queries while keeping English FTS', async () => {
+test('[MOCKED PG] searchChunksHybrid segments Thai questions before pg_trgm search while keeping English FTS', async () => {
   const pool = new MockPool((sql) => {
     if (sql.includes('COUNT(*)::text AS skipped')) {
       return { rows: [{ skipped: '0' }], rowCount: 1 };
@@ -374,9 +374,11 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pg_trgm for Thai queries
     expectedEmbeddingDimensions: 4,
   });
 
-  const thaiQuery = "นโยบายการลา_100%'; DROP TABLE document_chunks; --";
+  // Natural-language Thai question ("ลาพักร้อนได้กี่วัน") must be segmented into tokens
+  // so it matches a document containing "นโยบายการลาพักร้อนประจำปี 18 วัน".
+  const naturalThaiQuery = 'ลาพักร้อนได้กี่วัน';
   await repo.searchChunksHybrid({
-    query: thaiQuery,
+    query: naturalThaiQuery,
     queryVector: null,
     retrievalParams: {
       mode: 'keyword',
@@ -393,18 +395,42 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pg_trgm for Thai queries
 
   const thaiKwSql = pool.queries[pool.queries.length - 1];
   assert.match(thaiKwSql.text, /word_similarity\(/);
-  assert.match(thaiKwSql.text, /ILIKE/);
+  assert.match(thaiKwSql.text, /ILIKE ANY\(/);
   assert.match(thaiKwSql.text, /ESCAPE '\\'/);
   assert.match(thaiKwSql.text, /plainto_tsquery\('english'/);
-  assert.equal(thaiKwSql.text.includes('DROP TABLE'), false);
-  assert.equal(thaiKwSql.values.includes(thaiQuery), true);
-  // Wildcard characters % and _ must be escaped in the ILIKE parameter
-  assert.equal(
-    thaiKwSql.values.some((v) => typeof v === 'string' && v.includes('\\_100\\%')),
-    true,
-  );
+  assert.match(thaiKwSql.text, /unnest\(/);
 
-  // Hybrid Thai query also blends pg_trgm + English FTS + pgvector cosine
+  // Verify segmented Thai tokens & compound phrases are bound as parameterized text[] arrays
+  const arrayArgs = thaiKwSql.values.filter((v): v is string[] => Array.isArray(v));
+  const flattened = arrayArgs.flat();
+  assert.equal(flattened.includes('ลา'), true);
+  assert.equal(flattened.includes('พัก'), true);
+  assert.equal(flattened.includes('ร้อน'), true);
+  assert.equal(flattened.includes('วัน'), true);
+  assert.equal(flattened.includes('ลาพักร้อน') || flattened.includes('พักร้อน'), true);
+
+  // Injection & wildcard safety check
+  const maliciousThaiQuery = "นโยบายการลา_100%'; DROP TABLE document_chunks; --";
+  await repo.searchChunksHybrid({
+    query: maliciousThaiQuery,
+    queryVector: null,
+    retrievalParams: {
+      mode: 'keyword',
+      topK: 5,
+      similarityThreshold: 0.1,
+      hybridWeight: 0.5,
+      maxContextChars: 3000,
+      rerankEnabled: false,
+    },
+    user: hrUser,
+    expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+    expectedEmbeddingDimensions: 4,
+  });
+  const secSql = pool.queries[pool.queries.length - 1];
+  assert.equal(secSql.text.includes('DROP TABLE'), false);
+  assert.equal(secSql.values.includes(maliciousThaiQuery), true);
+
+  // Hybrid Thai query also blends segmented pg_trgm + English FTS + pgvector cosine
   await repo.searchChunksHybrid({
     query: 'เปลี่ยนรหัสผ่าน VPN',
     queryVector: makeVector(4, 2),
@@ -425,6 +451,97 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pg_trgm for Thai queries
   assert.match(thaiHybridSql.text, /word_similarity\(/);
   assert.match(thaiHybridSql.text, /plainto_tsquery\('english'/);
   assert.match(thaiHybridSql.text, /c\.embedding <=>/);
+});
+
+test('[MOCKED PG] upsertUser forbids automatic email account linking and rejects duplicate email with new subject as 409', async () => {
+  const issuer = 'https://login.example.com/tenant/v2.0';
+  const usersTable = [
+    {
+      id: 'oidc-sub-old',
+      external_subject: 'sub-old',
+      issuer,
+      name: 'Alice Original',
+      email: 'alice@apex.example',
+      role: 'Platform Administrator',
+      department: 'Information Technology',
+      allowed_departments: ['Information Technology'],
+      max_classification: 'Restricted',
+      is_simulated_identity: false,
+    },
+  ];
+
+  const pool = new MockPool((sql, values) => {
+    if (sql.includes('FROM users WHERE issuer = $1 AND external_subject = $2')) {
+      const found = usersTable.find((u) => u.issuer === values[0] && u.external_subject === values[1]);
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+    if (sql.includes('FROM users WHERE LOWER(email) = LOWER($1)')) {
+      const targetEmail = String(values[0]).toLowerCase();
+      const found = usersTable.find((u) => u.email.toLowerCase() === targetEmail);
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+    if (sql.includes('FROM users WHERE id = $1')) {
+      const found = usersTable.find((u) => u.id === values[0]);
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+    if (sql.includes('UPDATE users')) {
+      const row = usersTable.find((u) => u.id === values[0]);
+      assert.ok(row);
+      row.role = String(values[3]);
+      return { rows: [row], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+
+  // Same (issuer, sub-old) updates cleanly by id
+  const updated = await repo.upsertUser(
+    {
+      id: 'oidc-sub-old',
+      name: 'Alice Original',
+      email: 'alice@apex.example',
+      role: 'Knowledge Manager',
+      department: 'Information Technology',
+      allowedDepartments: ['Information Technology'],
+      maxClassification: 'Confidential',
+      isSimulatedIdentity: false,
+    },
+    'sub-old',
+    issuer,
+  );
+  assert.equal(updated.id, 'oidc-sub-old');
+  assert.equal(updated.role, 'Knowledge Manager');
+
+  // New external_subject with existing email MUST NOT link to oidc-sub-old and MUST reject with 409
+  const queriesBefore = pool.queries.length;
+  await assert.rejects(
+    () =>
+      repo.upsertUser(
+        {
+          id: 'oidc-sub-new',
+          name: 'Alice New Sub',
+          email: 'ALICE@apex.example',
+          role: 'Department User',
+          department: 'Human Resources',
+          allowedDepartments: ['Human Resources'],
+          maxClassification: 'Internal',
+          isSimulatedIdentity: false,
+        },
+        'sub-new',
+        issuer,
+      ),
+    (err: Error & { code?: string; status?: number }) =>
+      err.code === 'OIDC_EMAIL_CONFLICT' && err.status === 409,
+  );
+  const queriesDuringConflict = pool.queries.slice(queriesBefore);
+  assert.equal(
+    queriesDuringConflict.some((q) => q.text.includes('UPDATE users') || q.text.includes('INSERT INTO users')),
+    false,
+    'Must never update existing user row or auto-link on email conflict',
+  );
+  assert.equal(usersTable[0].external_subject, 'sub-old');
+  assert.ok(pool.events.includes('ROLLBACK'));
 });
 
 test('[MOCKED PG] saveDocumentAndChunks rolls back transaction on chunk dimension mismatch', async () => {

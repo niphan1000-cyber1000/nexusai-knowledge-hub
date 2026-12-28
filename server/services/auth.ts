@@ -98,7 +98,13 @@ export function createAuthMiddleware(options: CreateAuthMiddlewareOptions): Requ
       let verified: User | null = null;
       try {
         verified = await options.liveAuthProvider.verifyRequest(req);
-      } catch {
+      } catch (err) {
+        const status = (err as { status?: number }).status;
+        const code = (err as { code?: string }).code;
+        if ((status === 409 || status === 503) && code) {
+          sendAuthError(res, status, code, err instanceof Error ? err.message : 'Authentication failed.');
+          return;
+        }
         sendAuthError(res, 401, 'AUTHENTICATION_FAILED', 'Failed to verify authentication credentials.');
         return;
       }

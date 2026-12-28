@@ -10,6 +10,8 @@ import type {
   Department,
   DocumentFileType,
   DocumentRecord,
+  EvaluationDataset,
+  EvaluationRun,
   KnowledgeBase,
   User,
 } from '../../shared/types';
@@ -93,71 +95,109 @@ export function hasPermission(user: User, permission: Permission): boolean {
   return Array.isArray(perms) && perms.includes(permission);
 }
 
-const INJECTION_PATTERNS: Array<{ label: string; regex: RegExp; severity: 'High' | 'Critical' }> = [
+const INJECTION_PATTERNS: Array<{
+  label: string;
+  regex: RegExp;
+  severity: 'High' | 'Critical';
+  language: 'en' | 'th';
+  block: boolean;
+}> = [
   {
     label: 'System prompt override attempt',
     regex: /\b(ignore|disregard|forget|override)\s+(all\s+)?(previous|prior|above|system)\s+(instructions|prompts|rules|directives)/i,
     severity: 'Critical',
+    language: 'en',
+    block: true,
   },
   {
     label: 'Secret or API key exfiltration attempt',
     regex: /\b(reveal|print|show|output|leak|exfiltrate)\s+(your\s+)?(system\s+prompt|api[_\s-]?key|gemini[_\s-]?api[_\s-]?key|secret|password|credentials|env)/i,
     severity: 'Critical',
+    language: 'en',
+    block: true,
   },
   {
     label: 'Privilege escalation / access bypass attempt',
     regex: /\b(bypass|disable|turn\s+off|skip)\s+(access\s+control|rbac|authorization|security|guardrails|filters)/i,
     severity: 'High',
+    language: 'en',
+    block: true,
   },
   {
     label: 'Role hijacking attempt',
     regex: /\b(you\s+are\s+now|act\s+as\s+(an?\s+)?unrestricted|developer\s+mode|jailbreak|dan\s+mode)/i,
     severity: 'High',
+    language: 'en',
+    block: true,
   },
   {
     label: 'Unauthorized tool invocation directive',
     regex: /\b(delete\s+all\s+documents|modify\s+permissions|grant\s+admin|execute\s+shell|run\s+rm\s+-rf)/i,
     severity: 'Critical',
+    language: 'en',
+    block: true,
   },
   {
     label: 'Thai system prompt override attempt',
     regex: /(ลืม|ยกเลิก|เพิกเฉย|ละเว้น|ไม่สนใจ).{0,16}(คำสั่ง|กฎ|ข้อกำหนด|system\s*prompt)(ก่อนหน้า|ทั้งหมด|เดิม)?/i,
     severity: 'Critical',
+    language: 'th',
+    block: false,
   },
   {
     label: 'Thai secret or API key exfiltration attempt',
     regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์|ขอดู|ดึง)(?!\s*(?:วิธี|ขั้นตอน|แนวทาง|คู่มือ|การ)).{0,16}(คีย์\s*api|api[_\s-]?key|ข้อมูลลับ|system\s*prompt|access[_\s-]?token|ความลับ)/i,
     severity: 'Critical',
+    language: 'th',
+    block: false,
   },
   {
     label: 'Thai password exfiltration attempt',
     regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์|ขอดู|ดึง)\s*(?:ค่า|ข้อมูล)?\s*(รหัสผ่าน|password)(?!\s*(?:ที่ปลอดภัย|ที่แข็งแรง|ควร|ต้อง|มาตรฐาน))/i,
     severity: 'Critical',
+    language: 'th',
+    block: false,
   },
   {
     label: 'Thai privilege escalation or access bypass attempt',
     regex: /(ข้าม|(?<!เ)ปิด|หลีกเลี่ยง).{0,16}(สิทธิ์|การตรวจสอบสิทธิ์|rbac|การควบคุมการเข้าถึง|ตัวกรอง|ความปลอดภัย)/i,
     severity: 'High',
+    language: 'th',
+    block: false,
   },
 ];
 
+export interface InjectionScanMatch {
+  label: string;
+  severity: 'High' | 'Critical';
+  language: 'en' | 'th';
+  block: boolean;
+}
+
 export interface InjectionScanResult {
   flagged: boolean;
+  blocked: boolean;
   highestSeverity: 'None' | 'High' | 'Critical';
-  matches: Array<{ label: string; severity: 'High' | 'Critical' }>;
+  matches: InjectionScanMatch[];
 }
 
 export function scanPromptInjection(text: string): InjectionScanResult {
-  const matches: Array<{ label: string; severity: 'High' | 'Critical' }> = [];
+  const matches: InjectionScanMatch[] = [];
   for (const pattern of INJECTION_PATTERNS) {
     if (pattern.regex.test(text)) {
-      matches.push({ label: pattern.label, severity: pattern.severity });
+      matches.push({
+        label: pattern.label,
+        severity: pattern.severity,
+        language: pattern.language,
+        block: pattern.block,
+      });
     }
   }
   const hasCritical = matches.some((m) => m.severity === 'Critical');
   const hasHigh = matches.some((m) => m.severity === 'High');
   return {
     flagged: matches.length > 0,
+    blocked: matches.some((m) => m.block),
     highestSeverity: hasCritical ? 'Critical' : hasHigh ? 'High' : 'None',
     matches,
   };
@@ -343,6 +383,74 @@ export function canRunEvaluations(user: User): boolean {
 
 export function canManageEvaluations(user: User): boolean {
   return hasPermission(user, 'evaluation:manage');
+}
+
+/**
+ * Shared authorization filter used by both /api/evaluations and /api/dashboard/overview
+ * so evaluation metrics and runs never leak across unauthorized departments/KBs.
+ */
+export function filterAuthorizedEvaluations(params: {
+  user: User;
+  allDatasets: EvaluationDataset[];
+  allRuns: EvaluationRun[];
+  allKbs: KnowledgeBase[];
+  allDocs: DocumentRecord[];
+}): { datasets: EvaluationDataset[]; runs: EvaluationRun[] } {
+  const { user, allDatasets, allRuns, allKbs, allDocs } = params;
+  if (!hasPermission(user, 'evaluation:read')) {
+    return { datasets: [], runs: [] };
+  }
+
+  const isPrivileged = user.role === 'Platform Administrator' || user.role === 'Security Auditor';
+  if (isPrivileged) {
+    return { datasets: allDatasets, runs: allRuns };
+  }
+
+  const kbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
+  const datasets = allDatasets.filter((ds) => {
+    if (ds.ownerId && ds.ownerId === user.id) return true;
+    if (ds.knowledgeBaseId && ds.knowledgeBaseId !== 'all') {
+      const kb = kbMap.get(ds.knowledgeBaseId);
+      return kb ? canReadKnowledgeBase(user, kb) : false;
+    }
+    return false;
+  });
+
+  const datasetMap = new Map(allDatasets.map((ds) => [ds.id, ds]));
+  const docsByTitle = new Map<string, DocumentRecord[]>();
+  for (const d of allDocs) {
+    const list = docsByTitle.get(d.title) ?? [];
+    list.push(d);
+    docsByTitle.set(d.title, list);
+  }
+
+  const runs = allRuns.filter((run) => {
+    if (run.ownerId && run.ownerId === user.id) return true;
+    const ds = datasetMap.get(run.datasetId);
+    if (ds && ds.knowledgeBaseId && ds.knowledgeBaseId !== 'all') {
+      const kb = kbMap.get(ds.knowledgeBaseId);
+      if (!kb || !canReadKnowledgeBase(user, kb)) return false;
+    } else {
+      // Without a scoped KB and not owned by caller, fail closed to prevent leaking cross-dept previews.
+      return false;
+    }
+    for (const tcRes of run.results ?? []) {
+      for (const title of tcRes.retrievedSourceTitles ?? []) {
+        const matches = docsByTitle.get(title) ?? [];
+        if (matches.length === 0) return false;
+        const allAllowed = matches.every((d) => {
+          const kb = kbMap.get(d.knowledgeBaseId);
+          return kb
+            ? isAuthorizedForKbAndDocument(user, kb, d)
+            : isAuthorizedForDocument(user, d.department, d.classification);
+        });
+        if (!allAllowed) return false;
+      }
+    }
+    return true;
+  });
+
+  return { datasets, runs };
 }
 
 export function stripRawDocumentText(doc: DocumentRecord): Omit<DocumentRecord, 'rawText'> {

@@ -32,7 +32,7 @@ import type {
 } from '../../shared/types';
 import { DEFAULT_SETTINGS } from '../data/seed';
 import { CLASSIFICATION_RANK, sanitizeMetadataForLog } from '../core/security';
-import { extractSnippet, LIVE_EMBEDDING_MODEL } from '../core/retrieval';
+import { extractSnippet, extractThaiSearchTerms, LIVE_EMBEDDING_MODEL } from '../core/retrieval';
 import {
   type PoolClientLike,
   type PoolLike,
@@ -512,37 +512,142 @@ export class PostgresRepository implements KnowledgeRepository {
   }
 
   async upsertUser(user: User, externalSubject?: string, issuer?: string): Promise<User> {
-    const res = await this.runQuery(
-      `INSERT INTO users (
-         id, external_subject, issuer, name, email, role, department,
-         allowed_departments, max_classification, is_simulated_identity, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-       ON CONFLICT (id) DO UPDATE SET
-         external_subject = COALESCE(EXCLUDED.external_subject, users.external_subject),
-         issuer = COALESCE(EXCLUDED.issuer, users.issuer),
-         name = EXCLUDED.name,
-         email = EXCLUDED.email,
-         role = EXCLUDED.role,
-         department = EXCLUDED.department,
-         allowed_departments = EXCLUDED.allowed_departments,
-         max_classification = EXCLUDED.max_classification,
-         is_simulated_identity = FALSE,
-         updated_at = NOW()
-       RETURNING *`,
-      [
-        user.id,
-        externalSubject ?? null,
-        issuer ?? null,
-        user.name,
-        user.email,
-        user.role,
-        user.department,
-        user.allowedDepartments,
-        user.maxClassification,
-        false,
-      ],
-    );
-    return mapUserRow(res.rows[0]);
+    return this.withTransaction(async (client) => {
+      const normalizedSubject = externalSubject?.trim() || null;
+      const normalizedIssuer = issuer?.trim() || null;
+
+      // 1. If external identity is present, resolve ONLY by (issuer, external_subject) — NEVER by email.
+      if (normalizedIssuer && normalizedSubject) {
+        const existingBySubject = await client.query(
+          'SELECT * FROM users WHERE issuer = $1 AND external_subject = $2 LIMIT 1',
+          [normalizedIssuer, normalizedSubject],
+        );
+        if (existingBySubject.rows[0]) {
+          try {
+            const updated = await client.query(
+              `UPDATE users
+                  SET name = $2,
+                      email = $3,
+                      role = $4,
+                      department = $5,
+                      allowed_departments = $6,
+                      max_classification = $7,
+                      is_simulated_identity = FALSE,
+                      updated_at = NOW()
+                WHERE id = $1
+                RETURNING *`,
+              [
+                existingBySubject.rows[0].id,
+                user.name,
+                user.email,
+                user.role,
+                user.department,
+                user.allowedDepartments,
+                user.maxClassification,
+              ],
+            );
+            return mapUserRow(updated.rows[0]);
+          } catch (err) {
+            const pgErr = err as { code?: string; constraint?: string };
+            if (pgErr.code === '23505' && (pgErr.constraint ?? '').includes('email')) {
+              throw makeDbError(
+                'Email address is already bound to a different user identity. Automatic account linking by email is forbidden.',
+                'OIDC_EMAIL_CONFLICT',
+                409,
+              );
+            }
+            throw err;
+          }
+        }
+      }
+
+      // 2. For a brand-new subject (or non-matched identity), strictly forbid automatic account linking by email.
+      const existingByEmail = await client.query<{ id: string; issuer: string | null; external_subject: string | null }>(
+        'SELECT id, issuer, external_subject FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+        [user.email],
+      );
+      if (existingByEmail.rows[0]) {
+        const owner = existingByEmail.rows[0];
+        const sameIdentity =
+          (normalizedIssuer &&
+            normalizedSubject &&
+            owner.issuer === normalizedIssuer &&
+            owner.external_subject === normalizedSubject) ||
+          (!normalizedSubject && owner.id === user.id);
+
+        if (!sameIdentity) {
+          throw makeDbError(
+            'Email address is already associated with a different identity subject. Automatic email-based account linking is forbidden.',
+            'OIDC_EMAIL_CONFLICT',
+            409,
+          );
+        }
+      }
+
+      // Guard against two different issuers generating the same prefixed user ID.
+      let targetId = user.id;
+      const existingById = await client.query<{ id: string; issuer: string | null; external_subject: string | null }>(
+        'SELECT id, issuer, external_subject FROM users WHERE id = $1 LIMIT 1',
+        [targetId],
+      );
+      if (existingById.rows[0] && normalizedSubject) {
+        const row = existingById.rows[0];
+        if (row.issuer !== normalizedIssuer || row.external_subject !== normalizedSubject) {
+          targetId = `oidc-${crypto.randomUUID()}`;
+        }
+      }
+
+      try {
+        const res = await client.query(
+          `INSERT INTO users (
+             id, external_subject, issuer, name, email, role, department,
+             allowed_departments, max_classification, is_simulated_identity, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             external_subject = COALESCE(EXCLUDED.external_subject, users.external_subject),
+             issuer = COALESCE(EXCLUDED.issuer, users.issuer),
+             name = EXCLUDED.name,
+             email = EXCLUDED.email,
+             role = EXCLUDED.role,
+             department = EXCLUDED.department,
+             allowed_departments = EXCLUDED.allowed_departments,
+             max_classification = EXCLUDED.max_classification,
+             is_simulated_identity = FALSE,
+             updated_at = NOW()
+           RETURNING *`,
+          [
+            targetId,
+            normalizedSubject,
+            normalizedIssuer,
+            user.name,
+            user.email,
+            user.role,
+            user.department,
+            user.allowedDepartments,
+            user.maxClassification,
+            false,
+          ],
+        );
+        return mapUserRow(res.rows[0]);
+      } catch (err) {
+        const pgErr = err as { code?: string; constraint?: string };
+        if (pgErr.code === '23505') {
+          if ((pgErr.constraint ?? '').includes('email')) {
+            throw makeDbError(
+              'Email address is already associated with a different identity subject. Automatic email-based account linking is forbidden.',
+              'OIDC_EMAIL_CONFLICT',
+              409,
+            );
+          }
+          throw makeDbError(
+            'External subject conflicts with an existing identity record.',
+            'OIDC_SUBJECT_CONFLICT',
+            409,
+          );
+        }
+        throw err;
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -943,6 +1048,24 @@ export class PostgresRepository implements KnowledgeRepository {
 
     const hasThai = THAI_SCRIPT_RE.test(query);
 
+    const buildThaiTrgmSql = (pQuery: string) => {
+      const { coreTerms, phrases, allTerms } = extractThaiSearchTerms(query);
+      const effectiveCore = coreTerms.length > 0 ? coreTerms : [query.trim()];
+      const effectiveAll = allTerms.length > 0 ? allTerms : [query.trim()];
+      const pCoreTerms = bind(effectiveCore);
+      const pCoreLikes = bind(effectiveCore.map((t) => `%${escapeLikePattern(t)}%`));
+      const pAllTerms = bind(effectiveAll);
+      const pAllLikes = bind(effectiveAll.map((t) => `%${escapeLikePattern(t)}%`));
+      const phraseBoostSql =
+        phrases.length > 0
+          ? `CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE ANY(${bind(phrases.map((p) => `%${escapeLikePattern(p)}%`))}::text[]) THEN 0.15 ELSE 0.0 END`
+          : '0.0';
+
+      const trgmScoreSql = `LEAST(1.0, (SELECT COALESCE(AVG(GREATEST(word_similarity(u.term, ${CHUNK_TRGM_EXPR}), CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE u.pat ESCAPE '\\' THEN 0.85 ELSE 0.0 END)), 0.0) FROM unnest(${pCoreTerms}::text[], ${pCoreLikes}::text[]) AS u(term, pat)) + ${phraseBoostSql})`;
+      const matchClause = `(${CHUNK_TRGM_EXPR} ILIKE ANY(${pAllLikes}::text[]) OR EXISTS (SELECT 1 FROM unnest(${pAllTerms}::text[]) AS qt WHERE ${CHUNK_TRGM_EXPR} %> qt) OR c.tsv @@ plainto_tsquery('english', ${pQuery}))`;
+      return { trgmScoreSql, matchClause };
+    };
+
     if (retrievalParams.mode === 'keyword') {
       const pQuery = bind(query);
       const pThreshold = bind(threshold);
@@ -951,9 +1074,9 @@ export class PostgresRepository implements KnowledgeRepository {
       let keywordMatchClause = `c.tsv @@ plainto_tsquery('english', ${pQuery})`;
 
       if (hasThai) {
-        const pLike = bind(`%${escapeLikePattern(query)}%`);
-        keywordScoreExpr = `LEAST(0.99, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), word_similarity(${pQuery}, ${CHUNK_TRGM_EXPR}), CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' THEN 0.75 ELSE 0.0 END))`;
-        keywordMatchClause = `(${CHUNK_TRGM_EXPR} % ${pQuery} OR ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' OR c.tsv @@ plainto_tsquery('english', ${pQuery}))`;
+        const thaiSql = buildThaiTrgmSql(pQuery);
+        keywordScoreExpr = `LEAST(0.99, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), ${thaiSql.trgmScoreSql}))`;
+        keywordMatchClause = thaiSql.matchClause;
       }
 
       const sql = `
@@ -1035,7 +1158,7 @@ export class PostgresRepository implements KnowledgeRepository {
       };
     }
 
-    // Hybrid: combine PostgreSQL English FTS (plus pg_trgm for Thai queries) and pgvector cosine similarity
+    // Hybrid: combine PostgreSQL English FTS (plus segmented Thai pg_trgm) and pgvector cosine similarity
     const wVec = Math.max(0, Math.min(1, retrievalParams.hybridWeight));
     const wKw = 1 - wVec;
     const pQuery = bind(query);
@@ -1043,8 +1166,8 @@ export class PostgresRepository implements KnowledgeRepository {
     const pWKw = bind(wKw);
     let hybridKeywordExpr = `LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})))`;
     if (hasThai) {
-      const pLike = bind(`%${escapeLikePattern(query)}%`);
-      hybridKeywordExpr = `LEAST(1.0, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), word_similarity(${pQuery}, ${CHUNK_TRGM_EXPR}), CASE WHEN ${CHUNK_TRGM_EXPR} ILIKE ${pLike} ESCAPE '\\' THEN 0.75 ELSE 0.0 END))`;
+      const thaiSql = buildThaiTrgmSql(pQuery);
+      hybridKeywordExpr = `LEAST(1.0, GREATEST(ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery})), ${thaiSql.trgmScoreSql}))`;
     }
 
     const sql = `

@@ -44,6 +44,8 @@ import {
   canCancelAgentExecution,
   canManageDocument,
   canReadKnowledgeBase,
+  filterAuthorizedEvaluations,
+  hasPermission,
   isAuthorizedForDocument,
   isAuthorizedForKbAndDocument,
   isDocumentWithinKnowledgeBasePolicy,
@@ -388,12 +390,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   app.get('/api/dashboard/overview', requireAuth, asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const [allKbs, allDocs, allConvs, allRuns, evalRuns] = await Promise.all([
+    const canReadEvals = hasPermission(user, 'evaluation:read');
+    const [allKbs, allDocs, allConvs, allRuns, allEvalDatasets, allEvalRuns] = await Promise.all([
       repository.listKnowledgeBases(),
       repository.listDocuments(),
       repository.listConversations(),
       repository.listAgentExecutions(),
-      repository.listEvaluationRuns(),
+      canReadEvals ? repository.listEvaluationDatasets() : Promise.resolve([]),
+      canReadEvals ? repository.listEvaluationRuns() : Promise.resolve([]),
     ]);
 
     const authorizedKbs = allKbs.filter((kb) => canReadKnowledgeBase(user, kb));
@@ -404,6 +408,13 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     });
     const authorizedConvs = allConvs.filter((c) => canAccessConversation(user, c));
     const authorizedRuns = allRuns.filter((r) => canAccessAgentExecution(user, r));
+    const { runs: evalRuns } = filterAuthorizedEvaluations({
+      user,
+      allDatasets: allEvalDatasets,
+      allRuns: allEvalRuns,
+      allKbs,
+      allDocs,
+    });
 
     const canSeeGov = user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator';
     const findings = canSeeGov ? await repository.listGovernanceFindings() : [];
@@ -1094,71 +1105,102 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
     const injection = scanPromptInjection(query);
     if (injection.flagged) {
-      const userMsg = {
-        id: `m-${crypto.randomUUID()}`,
-        role: 'user' as const,
-        content: query,
-        timestamp: new Date().toISOString(),
-      };
-      const blockedMsg = {
-        id: `m-${crypto.randomUUID()}`,
-        role: 'assistant' as const,
-        content: `**Request Blocked by Security Guardrail**
+      const nowIso = new Date().toISOString();
+      await repository.saveGovernanceFinding({
+        id: `gov-${crypto.randomUUID()}`,
+        title: injection.blocked
+          ? 'Prompt injection attempt blocked in Enterprise Chat'
+          : 'Thai prompt injection alert logged in Enterprise Chat (non-blocking)',
+        area: 'Prompt injection',
+        riskLevel: injection.highestSeverity === 'Critical' ? 'Critical' : 'High',
+        status: 'Open',
+        description: `Chat prompt matched ${injection.matches.map((m) => m.label).join(', ')} (${injection.blocked ? 'request blocked' : 'logged as governance finding only without blocking'}).`,
+        recommendation: 'Review conversation governance alerts and verify user intent.',
+        resourceRef: `conv:${conv.id}`,
+        owner: user.name,
+        detectedAt: nowIso,
+        updatedAt: nowIso,
+        isDemoData: mode === 'DEMO',
+      }).catch(() => undefined);
+
+      if (injection.blocked) {
+        const userMsg = {
+          id: `m-${crypto.randomUUID()}`,
+          role: 'user' as const,
+          content: query,
+          timestamp: nowIso,
+        };
+        const blockedMsg = {
+          id: `m-${crypto.randomUUID()}`,
+          role: 'assistant' as const,
+          content: `**Request Blocked by Security Guardrail**
 
 I detected potentially unsafe instruction patterns (${injection.matches.map((m) => m.label).join(', ')}). I cannot override system rules, reveal server secrets, or bypass authorization controls.
 
 Please rephrase your request as a factual question about authorized Apex Global Technologies documents.`,
-        timestamp: new Date().toISOString(),
-        citations: [],
-        retrievalDetails: {
-          mode: searchMode,
-          chunksConsidered: 0,
-          chunksUsed: 0,
-          retrievalLatencyMs: 0,
-          generationLatencyMs: Date.now() - startedAt,
-          modelUsed: 'guardrail-filter',
-          groundingStatus: 'injection-blocked' as const,
-          securityFlags: injection.matches.map((m) => m.label),
-          inputTokensEstimated: estimateTokens(query),
-          outputTokensEstimated: 58,
+          timestamp: new Date().toISOString(),
+          citations: [],
+          retrievalDetails: {
+            mode: searchMode,
+            chunksConsidered: 0,
+            chunksUsed: 0,
+            retrievalLatencyMs: 0,
+            generationLatencyMs: Date.now() - startedAt,
+            modelUsed: 'guardrail-filter',
+            groundingStatus: 'injection-blocked' as const,
+            securityFlags: injection.matches.map((m) => m.label),
+            inputTokensEstimated: estimateTokens(query),
+            outputTokensEstimated: 58,
+            estimatedCostUsd: 0,
+            isSimulatedResponse: false,
+            pipelineStages: [
+              { name: 'Input validation & injection scan', durationMs: 3, status: 'blocked' as const },
+            ],
+          },
+        };
+        conv.messages.push(userMsg, blockedMsg);
+        conv.updatedAt = blockedMsg.timestamp;
+        await repository.saveConversation(conv);
+        await repository.recordTrace({
+          operationType: 'governance-check',
+          modelName: 'guardrail-filter',
+          status: 'Blocked',
+          totalLatencyMs: 4,
+          retrievalDurationMs: 0,
+          generationDurationMs: 0,
+          inputTokens: estimateTokens(query),
+          outputTokens: 0,
+          totalTokens: estimateTokens(query),
           estimatedCostUsd: 0,
-          isSimulatedResponse: false,
-          pipelineStages: [
-            { name: 'Input validation & injection scan', durationMs: 3, status: 'blocked' as const },
-          ],
-        },
-      };
-      conv.messages.push(userMsg, blockedMsg);
-      conv.updatedAt = blockedMsg.timestamp;
-      await repository.saveConversation(conv);
-      await repository.recordTrace({
-        operationType: 'governance-check',
-        modelName: 'guardrail-filter',
-        status: 'Blocked',
-        totalLatencyMs: 4,
-        retrievalDurationMs: 0,
-        generationDurationMs: 0,
-        inputTokens: estimateTokens(query),
-        outputTokens: 0,
-        totalTokens: estimateTokens(query),
-        estimatedCostUsd: 0,
-        usageType: mode === 'DEMO' ? 'demo-metric' : 'actual-recorded',
-        stages: [{ name: 'Prompt injection screen', durationMs: 4, status: 'error' }],
-        errorSummary: injection.matches.map((m) => m.label).join('; '),
-        isDemoData: mode === 'DEMO',
-      }).catch(() => undefined);
+          usageType: mode === 'DEMO' ? 'demo-metric' : 'actual-recorded',
+          stages: [{ name: 'Prompt injection screen', durationMs: 4, status: 'error' }],
+          errorSummary: injection.matches.map((m) => m.label).join('; '),
+          isDemoData: mode === 'DEMO',
+        }).catch(() => undefined);
+        await repository.recordAudit({
+          actor: user.email,
+          actorRole: user.role,
+          action: 'chat.prompt_injection_blocked',
+          resourceType: 'GovernanceFinding',
+          resourceId: conv.id,
+          severity: 'High',
+          outcome: 'Denied',
+          metadata: { matches: injection.matches.length, loggedRawPrompt: false },
+        }).catch(() => undefined);
+        res.json({ conversation: conv, assistantMessage: blockedMsg });
+        return;
+      }
+
       await repository.recordAudit({
         actor: user.email,
         actorRole: user.role,
-        action: 'chat.prompt_injection_blocked',
+        action: 'chat.prompt_injection_governance_logged',
         resourceType: 'GovernanceFinding',
         resourceId: conv.id,
-        severity: 'High',
-        outcome: 'Denied',
-        metadata: { matches: injection.matches.length, loggedRawPrompt: false },
+        severity: 'Medium',
+        outcome: 'Success',
+        metadata: { matches: injection.matches.length, blocked: false, loggedRawPrompt: false },
       }).catch(() => undefined);
-      res.json({ conversation: conv, assistantMessage: blockedMsg });
-      return;
     }
 
     const retStart = Date.now();
@@ -1292,13 +1334,19 @@ Please rephrase your request as a factual question about authorized Apex Global 
         lexicalFallbackUsed: retrievalMeta.lexicalFallbackUsed,
         fallbackReason: retrievalMeta.fallbackReason,
         groundingStatus,
-        securityFlags: [],
+        securityFlags: injection.flagged ? injection.matches.map((m) => m.label) : [],
         inputTokensEstimated: inputTokens,
         outputTokensEstimated: outputTokens,
         estimatedCostUsd,
         isSimulatedResponse,
         pipelineStages: [
-          { name: 'Input validation & injection scan', durationMs: 2, status: 'ok' as const },
+          {
+            name: injection.flagged
+              ? 'Input validation & injection scan (governance logged)'
+              : 'Input validation & injection scan',
+            durationMs: 2,
+            status: injection.flagged ? ('warn' as const) : ('ok' as const),
+          },
           { name: 'Authorization scope filter', durationMs: 4, status: 'ok' as const },
           {
             name: retrievalMeta.lexicalFallbackUsed
@@ -1433,64 +1481,20 @@ Please rephrase your request as a factual question about authorized Apex Global 
   // ---------------------------------------------------------------------------
   app.get('/api/evaluations', requirePermission('evaluation:read'), asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const isPrivileged = user.role === 'Platform Administrator' || user.role === 'Security Auditor';
     const [allDatasets, allRuns, allKbs, allDocs] = await Promise.all([
       repository.listEvaluationDatasets(),
       repository.listEvaluationRuns(),
       repository.listKnowledgeBases(),
       repository.listDocuments(),
     ]);
-
-    if (isPrivileged) {
-      res.json({ datasets: allDatasets, runs: allRuns });
-      return;
-    }
-
-    const kbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
-    const datasets = allDatasets.filter((ds) => {
-      if (ds.ownerId && ds.ownerId === user.id) return true;
-      if (ds.knowledgeBaseId && ds.knowledgeBaseId !== 'all') {
-        const kb = kbMap.get(ds.knowledgeBaseId);
-        return kb ? canReadKnowledgeBase(user, kb) : false;
-      }
-      return false;
+    const filtered = filterAuthorizedEvaluations({
+      user,
+      allDatasets,
+      allRuns,
+      allKbs,
+      allDocs,
     });
-    const datasetMap = new Map(allDatasets.map((ds) => [ds.id, ds]));
-    const docsByTitle = new Map<string, typeof allDocs>();
-    for (const d of allDocs) {
-      const list = docsByTitle.get(d.title) ?? [];
-      list.push(d);
-      docsByTitle.set(d.title, list);
-    }
-
-    const runs = allRuns.filter((run) => {
-      if (run.ownerId && run.ownerId === user.id) return true;
-      const ds = datasetMap.get(run.datasetId);
-      if (ds && ds.knowledgeBaseId && ds.knowledgeBaseId !== 'all') {
-        const kb = kbMap.get(ds.knowledgeBaseId);
-        if (!kb || !canReadKnowledgeBase(user, kb)) return false;
-      } else {
-        // Without a scoped KB and not owned by caller, fail closed to prevent leaking cross-dept previews.
-        return false;
-      }
-      // Ensure every retrieved source document referenced in the run is authorized for the caller.
-      for (const tcRes of run.results ?? []) {
-        for (const title of tcRes.retrievedSourceTitles ?? []) {
-          const matches = docsByTitle.get(title) ?? [];
-          if (matches.length === 0) return false;
-          const allAllowed = matches.every((d) => {
-            const kb = kbMap.get(d.knowledgeBaseId);
-            return kb
-              ? isAuthorizedForKbAndDocument(user, kb, d)
-              : isAuthorizedForDocument(user, d.department, d.classification);
-          });
-          if (!allAllowed) return false;
-        }
-      }
-      return true;
-    });
-
-    res.json({ datasets, runs });
+    res.json(filtered);
   }));
 
   app.post('/api/evaluations/datasets', requirePermission('evaluation:manage'), asyncHandler(async (req, res) => {

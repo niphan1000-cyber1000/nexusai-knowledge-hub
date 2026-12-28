@@ -121,6 +121,91 @@ export function tokenize(text: string): string[] {
   return tokens;
 }
 
+const THAI_STOP_WORDS = new Set([
+  'ได้', 'กี่', 'ไหม', 'มั้ย', 'หรือ', 'อย่างไร', 'ยังไง', 'อะไร', 'บ้าง',
+  'หน่อย', 'ครับ', 'ค่ะ', 'คะ', 'นะ', 'จ๊ะ', 'ไม่', 'คือ', 'เป็น', 'มี',
+  'ที่', 'ใน', 'ของ', 'และ', 'กับ', 'จะ', 'ให้', 'มา', 'ไป', 'เอา',
+  'ขอ', 'ช่วย', 'บอก', 'ทำ', 'ต้อง', 'ควร', 'เท่าไร', 'เท่าไหร่', 'ไหน', 'ใคร',
+]);
+
+export interface ThaiSearchTerms {
+  coreTerms: string[];
+  phrases: string[];
+  allTerms: string[];
+}
+
+/**
+ * Segments a Thai (or mixed Thai/English) query using Intl.Segmenter before querying PostgreSQL pg_trgm
+ * so natural-language questions like "ลาพักร้อนได้กี่วัน" extract meaningful tokens ("ลา", "พัก", "ร้อน", "วัน")
+ * and adjacent compound phrases ("ลาพักร้อน", "พักร้อน", "ลาพัก").
+ */
+export function extractThaiSearchTerms(query: string): ThaiSearchTerms {
+  const normalized = query.toLowerCase();
+  const rawParts = normalized
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const runs: string[][] = [];
+  const allSegmented: string[] = [];
+
+  for (const part of rawParts) {
+    if (THAI_SCRIPT_RE.test(part) && thaiWordSegmenter) {
+      let currentRun: string[] = [];
+      for (const seg of thaiWordSegmenter.segment(part)) {
+        if (!seg.isWordLike) continue;
+        const w = seg.segment.trim();
+        if (w.length < 2) continue;
+        allSegmented.push(w);
+        if (THAI_STOP_WORDS.has(w)) {
+          if (currentRun.length > 0) {
+            runs.push(currentRun);
+            currentRun = [];
+          }
+        } else {
+          currentRun.push(w);
+        }
+      }
+      if (currentRun.length > 0) runs.push(currentRun);
+    } else if (part.length > 1 && !STOP_WORDS.has(part)) {
+      allSegmented.push(part);
+    }
+  }
+
+  const phrases: string[] = [];
+  const coreTerms: string[] = [];
+  for (const run of runs) {
+    for (let i = 0; i < run.length; i += 1) {
+      coreTerms.push(run[i]);
+      if (i + 1 < run.length) {
+        phrases.push(`${run[i]}${run[i + 1]}`);
+      }
+      if (i + 2 < run.length) {
+        phrases.push(`${run[i]}${run[i + 1]}${run[i + 2]}`);
+      }
+    }
+  }
+
+  // Fallback if every token in the query was filtered out as a stop word.
+  if (coreTerms.length === 0) {
+    for (const tok of allSegmented) {
+      if (THAI_SCRIPT_RE.test(tok)) coreTerms.push(tok);
+    }
+  }
+
+  const uniqueCore = Array.from(new Set(coreTerms)).slice(0, 10);
+  const uniquePhrases = Array.from(new Set(phrases))
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 8);
+  const allTerms = Array.from(new Set([...uniquePhrases, ...uniqueCore])).slice(0, 14);
+
+  return {
+    coreTerms: uniqueCore,
+    phrases: uniquePhrases,
+    allTerms,
+  };
+}
+
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }

@@ -95,20 +95,42 @@ export async function runAgentExecution(
   const s1Start = Date.now();
   const injection = scanPromptInjection(params.objective);
   const s1DurationMs = Date.now() - s1Start;
+
+  if (injection.flagged) {
+    await repository.saveGovernanceFinding({
+      id: `gov-${crypto.randomUUID()}`,
+      title: injection.blocked
+        ? `Blocked prompt injection attempt in ${def.name}`
+        : `Thai prompt injection alert (non-blocking) in ${def.name}`,
+      area: 'Prompt injection',
+      riskLevel: injection.highestSeverity === 'Critical' ? 'Critical' : 'High',
+      status: 'Open',
+      description: `Agent objective matched ${injection.matches.map((m) => m.label).join(', ')} (${injection.blocked ? 'execution blocked' : 'logged for governance review without blocking'}).`,
+      recommendation: 'Inspect operator audit logs and verify objective intent.',
+      resourceRef: `agent:${runId}`,
+      owner: params.user.name,
+      detectedAt: startedAt,
+      updatedAt: startedAt,
+      isDemoData: mode === 'DEMO',
+    }).catch(() => undefined);
+  }
+
   steps.push({
     id: `${runId}-s1`,
     stepNumber: 1,
     stage: 'Objective',
     title: 'Validate objective and guardrail screen',
-    detail: injection.flagged
+    detail: injection.blocked
       ? `Blocked unsafe directive: ${injection.matches.map((m) => m.label).join(', ')}.`
-      : `Accepted objective within ${def.maxSteps}-step bounded envelope.`,
+      : injection.flagged
+        ? `Flagged Thai pattern (${injection.matches.map((m) => m.label).join(', ')}) as governance finding without blocking.`
+        : `Accepted objective within ${def.maxSteps}-step bounded envelope.`,
     durationMs: s1DurationMs,
-    status: injection.flagged ? 'failed' : 'completed',
+    status: injection.blocked ? 'failed' : 'completed',
     timestamp: new Date().toISOString(),
   });
 
-  if (injection.flagged) {
+  if (injection.blocked) {
     const blocked: AgentExecution = {
       id: runId,
       agentId: def.id,
