@@ -178,8 +178,8 @@ export async function ingestDocument(
   const now = new Date().toISOString();
   const safeName = sanitizeFileName(input.fileName);
   const ext = extractFileExtension(safeName) as DocumentFileType;
-  const id = `doc-${crypto.randomUUID().slice(0, 8)}`;
-  const sourceRef = `DOC-${id.slice(-4).toUpperCase()}`;
+  const id = `doc-${crypto.randomUUID()}`;
+  const sourceRef = `DOC-${id.slice(4, 12).toUpperCase()}`;
   const maxBytes = settings.security.maxDocumentSizeMb * 1024 * 1024;
   // Never trust client-declared fileSizeBytes alone; measure actual UTF-8 payload size.
   const actualContentBytes = Buffer.byteLength(input.content ?? '', 'utf8');
@@ -266,6 +266,19 @@ export async function ingestDocument(
     return saveFailed(1, 20, unsupportedMsg, ext === 'pdf' || ext === 'docx' ? ext : 'txt');
   }
 
+  if (
+    Array.isArray(settings.security.allowedFileFormats) &&
+    settings.security.allowedFileFormats.length > 0 &&
+    !settings.security.allowedFileFormats.includes(ext)
+  ) {
+    return saveFailed(
+      1,
+      20,
+      `File format ".${ext}" is disabled by workspace security policy (allowed: ${settings.security.allowedFileFormats.join(', ')}).`,
+      ext,
+    );
+  }
+
   if (!isAllowedUploadContentType(input.contentType)) {
     return saveFailed(
       1,
@@ -306,7 +319,7 @@ export async function ingestDocument(
   const injectionScan = scanPromptInjection(normalized);
   if (injectionScan.flagged) {
     await repository.saveGovernanceFinding({
-      id: `gov-${crypto.randomUUID().slice(0, 6)}`,
+      id: `gov-${crypto.randomUUID()}`,
       title: `Potential embedded prompt injection in ${input.title}`,
       area: 'Prompt injection',
       riskLevel: injectionScan.highestSeverity === 'Critical' ? 'Critical' : 'High',

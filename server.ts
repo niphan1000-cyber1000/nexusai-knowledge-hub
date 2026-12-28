@@ -19,10 +19,13 @@ async function start() {
     expectedEmbeddingDimensions: config.embeddingDimensions,
   });
 
-  // Wire configurable OIDC / Microsoft Entra ID provider with DB identity resolution in LIVE mode.
+  // Wire configurable OIDC / Microsoft Entra ID provider with DB identity resolution and automatic upsert in LIVE mode.
   const { provider: liveAuthProvider } = createOidcProviderFromEnv(
     config.mode === 'LIVE' && repository.resolveUserByExternalIdentity
       ? async (issuer, subject) => repository.resolveUserByExternalIdentity!(issuer, subject)
+      : undefined,
+    config.mode === 'LIVE' && repository.upsertUser
+      ? async (user, externalSubject, issuer) => repository.upsertUser!(user, externalSubject, issuer)
       : undefined,
   );
 

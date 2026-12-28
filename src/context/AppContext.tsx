@@ -1,6 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { AppMode, AuthMode, IntegrationStatus, User } from '../../shared/types';
-import { api, setActiveSimulatedUserId, setDemoIdentityHeaderEnabled } from '../services/api';
+import {
+  ApiError,
+  api,
+  clearAccessToken,
+  setAccessToken,
+  setActiveSimulatedUserId,
+  setDemoIdentityHeaderEnabled,
+} from '../services/api';
 
 interface AppContextValue {
   users: User[];
@@ -9,6 +16,12 @@ interface AppContextValue {
   appMode: AppMode;
   authMode: AuthMode;
   allowDemoIdentitySwitch: boolean;
+  liveAuthRequired: boolean;
+  authError: string | null;
+  authErrorCode: string | null;
+  isSessionLoading: boolean;
+  signInWithToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
+  signOut: () => void;
   workspaceName: string;
   integrations: IntegrationStatus | null;
   refreshContext: () => Promise<void>;
@@ -27,6 +40,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [appMode, setAppMode] = useState<AppMode>('DEMO');
   const [authMode, setAuthMode] = useState<AuthMode>('demo-simulated');
   const [allowDemoIdentitySwitch, setAllowDemoIdentitySwitch] = useState<boolean>(true);
+  const [liveAuthRequired, setLiveAuthRequired] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
+  const [isSessionLoading, setIsSessionLoading] = useState<boolean>(true);
   const [workspaceName, setWorkspaceName] = useState<string>('Apex Global Technologies');
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [openAlertsCount, setOpenAlertsCount] = useState<number>(0);
@@ -41,13 +58,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshContext = useCallback(async () => {
+    setIsSessionLoading(true);
     try {
+      // Check public liveness first so we never send X-Nexus-User-Id when the backend is in LIVE mode.
+      try {
+        const live = await api.getLiveHealth();
+        if (live.mode === 'LIVE') {
+          setAppMode('LIVE');
+          setAuthMode('live-verified');
+          setAllowDemoIdentitySwitch(false);
+          setDemoIdentityHeaderEnabled(false);
+        }
+      } catch {
+        // Proceed to /api/session/me so explicit API errors surface normally.
+      }
+
       const me = await api.getSessionMe();
       setVerifiedUser(me.user);
       setAppMode(me.appMode);
       setAuthMode(me.authMode);
       setAllowDemoIdentitySwitch(me.allowDemoIdentitySwitch);
       setDemoIdentityHeaderEnabled(me.allowDemoIdentitySwitch);
+      setLiveAuthRequired(false);
+      setAuthError(null);
+      setAuthErrorCode(null);
       setWorkspaceName(me.workspaceName);
       setIntegrations(me.integrations);
 
@@ -62,7 +96,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setUsers([me.user]);
       }
 
-      // Only query governance summary for roles authorized to read governance findings.
       const canReadGov =
         me.user.role === 'Platform Administrator' ||
         me.user.role === 'Security Auditor' ||
@@ -80,14 +113,65 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setOpenAlertsCount(0);
         setPendingApprovalsCount(0);
       }
-    } catch {
-      // Keep UI shell responsive if initial health call lags or LIVE auth is missing
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 503)) {
+        setVerifiedUser(null);
+        setUsers([]);
+        setAppMode('LIVE');
+        setAuthMode('live-verified');
+        setAllowDemoIdentitySwitch(false);
+        setDemoIdentityHeaderEnabled(false);
+        setLiveAuthRequired(true);
+        setAuthError(err.message);
+        setAuthErrorCode(err.code);
+      }
+    } finally {
+      setIsSessionLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refreshContext();
   }, [refreshContext]);
+
+  const signInWithToken = useCallback(
+    async (token: string): Promise<{ ok: boolean; error?: string }> => {
+      const trimmed = token.trim();
+      if (!trimmed) {
+        return { ok: false, error: 'Please paste a valid OIDC Bearer access token.' };
+      }
+      setDemoIdentityHeaderEnabled(false);
+      setAccessToken(trimmed);
+      try {
+        await api.getSessionMe();
+        await refreshContext();
+        showToast('Signed in with verified LIVE session token.', 'success');
+        return { ok: true };
+      } catch (err) {
+        clearAccessToken();
+        const message = err instanceof Error ? err.message : 'Token verification failed.';
+        setAuthError(message);
+        setAuthErrorCode(err instanceof ApiError ? err.code : 'AUTH_FAILED');
+        setLiveAuthRequired(true);
+        return { ok: false, error: message };
+      }
+    },
+    [refreshContext, showToast],
+  );
+
+  const signOut = useCallback(() => {
+    clearAccessToken();
+    setVerifiedUser(null);
+    setUsers([]);
+    setOpenAlertsCount(0);
+    setPendingApprovalsCount(0);
+    if (appMode === 'LIVE') {
+      setLiveAuthRequired(true);
+      setAuthError('You have signed out. Provide a verified OIDC token to continue.');
+      setAuthErrorCode('SIGNED_OUT');
+    }
+    showToast('Session token cleared.', 'info');
+  }, [appMode, showToast]);
 
   const setCurrentUserById = useCallback(
     (id: string) => {
@@ -119,6 +203,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         appMode,
         authMode,
         allowDemoIdentitySwitch,
+        liveAuthRequired,
+        authError,
+        authErrorCode,
+        isSessionLoading,
+        signInWithToken,
+        signOut,
         workspaceName,
         integrations,
         refreshContext,

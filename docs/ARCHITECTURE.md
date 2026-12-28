@@ -49,17 +49,19 @@ Configure these server-side environment variables in `LIVE` mode:
 - `OIDC_ROLE_CLAIM` (claim key, default `roles`)
 - `OIDC_ROLE_MAPPINGS_JSON` (JSON array mapping trusted claim values to `UserRole`, `maxClassification`, and optional `allowedDepartments`)
 
-Unmapped or unknown role claims strictly default to `Department User` with `Internal` max classification. Any signature, algorithm (`alg: none`, `HS*`), issuer, audience, expiration, or `nbf` error fails closed (`401`).
+Unmapped or unknown role claims are rejected with HTTP `401` (fail closed — no default role/department access is granted). Verified users are automatically provisioned/updated via `repository.upsertUser` so foreign keys succeed on first login. Any signature, algorithm (`alg: none`, `HS*`), issuer, audience, expiration, or `nbf` error fails closed (`401`).
 
 ## Operational Considerations (Backups, Retention, Recovery)
 - **PostgreSQL Backups:** Enable automated daily snapshots and Point-in-Time Recovery (PITR) on managed PostgreSQL (e.g., Cloud SQL / RDS / Azure Database for PostgreSQL).
 - **Retention:** Define retention schedules for `audit_events`, `ai_traces`, and `conversations` before production go-live. Export `audit_events` to an immutable SIEM / log sink if regulatory retention applies.
 - **No Silent Fallback:** In `LIVE` mode, database outages return HTTP `503 DATABASE_UNAVAILABLE` / `DATABASE_ERROR`, and missing Gemini embeddings return `503`/`502` unless explicit lexical fallback is enabled by both server config and caller request.
+- **Multilingual / Thai Support:** Uses `Intl.Segmenter('th', { granularity: 'word' })` in `tokenize()`, preserves Unicode filenames in `sanitizeFileName()`, includes Thai prompt-injection rules, and configures PostgreSQL FTS with `'simple'` instead of `'english'`.
 
-## Remaining Production Blockers
+## Remaining Production Blockers & Optional Refactors
 Before declaring production readiness in a target environment, complete the following external checks:
-1. Run `database/migrations/002_full_enterprise_schema.sql` and `TEST_DATABASE_URL=... npm test` against a real PostgreSQL + `pgvector` server to validate live SQL, HNSW indexing, FTS ranking, transaction rollback, and concurrent duplicate-approval locking.
-2. Validate `OidcJwtAuthProvider` against a real Microsoft Entra ID / OIDC tenant (token issuance, key rotation via JWKS, claim mapping, and optional DB user provisioning).
-3. Verify live `GEMINI_API_KEY` calls with `gemini-embedding-2` (`outputDimensionality=768`) and `gemini-helium` in the target deployment region.
+1. Run `database/migrations/002_full_enterprise_schema.sql` and `TEST_DATABASE_URL=... npm test` against a real PostgreSQL + `pgvector` server to validate live SQL, HNSW indexing, `'simple'` FTS ranking, transaction rollback, and concurrent duplicate-approval/self-approval locking.
+2. Validate `OidcJwtAuthProvider` + LIVE Bearer sign-in UI against a real Microsoft Entra ID / OIDC tenant (token issuance, key rotation via JWKS, claim mapping, and DB user upsert).
+3. Verify live `GEMINI_API_KEY` calls with per-item `gemini-embedding-2` (`outputDimensionality=768`) and `gemini-helium` in the target deployment region.
 4. Implement binary `.pdf`/`.docx` parsing if required for user uploads.
-5. Configure automated backups, log retention, TLS termination, CORS allowlist (`ALLOWED_ORIGINS`), and external SIEM/APM export.
+5. Configure automated backups, log retention, TLS termination, `TRUST_PROXY`, CORS allowlist (`ALLOWED_ORIGINS`), and external SIEM/APM export.
+6. Optional non-blocking improvements: multi-turn chat history context, SQL-level pagination (replacing full-table reads for large corpora), Vite route-level code-splitting, and modularizing `server/app.ts`.

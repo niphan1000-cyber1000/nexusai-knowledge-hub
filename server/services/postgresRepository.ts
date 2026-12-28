@@ -935,15 +935,15 @@ export class PostgresRepository implements KnowledgeRepository {
                c.department, c.classification, c.file_type, c.source_reference,
                c.section, c.page_number, c.content, c.updated_at,
                c.embedding_model, c.embedding_dimensions,
-               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS keyword_score,
+               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS keyword_score,
                0::float8 AS vector_score,
-               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS combined_score
+               LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS combined_score
           FROM document_chunks c
           JOIN documents d ON d.id = c.document_id
           JOIN knowledge_bases kb ON kb.id = c.knowledge_base_id
          WHERE ${whereClauses.join(' AND ')}
-           AND c.tsv @@ plainto_tsquery('english', ${pQuery})
-           AND LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) >= ${pThreshold}
+           AND c.tsv @@ plainto_tsquery('simple', ${pQuery})
+           AND LEAST(0.99, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) >= ${pThreshold}
          ORDER BY combined_score DESC
          LIMIT ${pLimit}
       `;
@@ -1022,7 +1022,7 @@ export class PostgresRepository implements KnowledgeRepository {
                c.department, c.classification, c.file_type, c.source_reference,
                c.section, c.page_number, c.content, c.updated_at,
                c.embedding_model, c.embedding_dimensions,
-               LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('english', ${pQuery}))) AS keyword_score,
+               LEAST(1.0, ts_rank_cd(c.tsv, plainto_tsquery('simple', ${pQuery}))) AS keyword_score,
                GREATEST(0.0, LEAST(1.0, 1 - (c.embedding <=> ${pVector}::vector))) AS vector_score
           FROM document_chunks c
           JOIN documents d ON d.id = c.document_id
@@ -1340,8 +1340,9 @@ export class PostgresRepository implements KnowledgeRepository {
             AND status = 'Waiting for approval'
             AND pending_approval IS NOT NULL
             AND approval_decision IS NULL
+            AND ($4 <> 'Approved' OR owner_id IS NULL OR owner_id <> $7)
           RETURNING *`,
-        [id, nextStatus, nowIso, decision, decider.email, note],
+        [id, nextStatus, nowIso, decision, decider.email, note, decider.id],
       );
 
       if (updated.rows[0]) {
@@ -1349,7 +1350,7 @@ export class PostgresRepository implements KnowledgeRepository {
       }
 
       const existing = await client.query(
-        'SELECT status, approval_decision, approval_decided_by, pending_approval FROM agent_executions WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
+        'SELECT owner_id, status, approval_decision, approval_decided_by, pending_approval FROM agent_executions WHERE id = $1 AND is_demo_data = FALSE LIMIT 1',
         [id],
       );
       if (!existing.rows[0]) {
@@ -1364,6 +1365,18 @@ export class PostgresRepository implements KnowledgeRepository {
           `Approval was already ${String(row.approval_decision).toLowerCase()} by ${String(row.approval_decided_by ?? 'an operator')}.`,
           'APPROVAL_ALREADY_DECIDED',
           409,
+        );
+      }
+      if (
+        decision === 'Approved' &&
+        row.status === 'Waiting for approval' &&
+        row.owner_id &&
+        String(row.owner_id) === decider.id
+      ) {
+        throw makeDbError(
+          'Separation of duties violation: you cannot approve an agent execution that you initiated.',
+          'SELF_APPROVAL_FORBIDDEN',
+          403,
         );
       }
       throw makeDbError(
@@ -1528,15 +1541,17 @@ export class PostgresRepository implements KnowledgeRepository {
   // ---------------------------------------------------------------------------
   // Telemetry & Audit Logs
   // ---------------------------------------------------------------------------
-  async listTraces(): Promise<AIRequestTrace[]> {
+  async listTraces(limit = 500): Promise<AIRequestTrace[]> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
     const res = await this.runQuery(
-      'SELECT * FROM ai_traces WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT 200',
+      'SELECT * FROM ai_traces WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT $1',
+      [safeLimit],
     );
     return res.rows.map(mapTraceRow);
   }
 
   async recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace> {
-    const id = `tr-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `tr-${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
     const res = await this.runQuery(
       `INSERT INTO ai_traces (
@@ -1566,17 +1581,19 @@ export class PostgresRepository implements KnowledgeRepository {
     return mapTraceRow(res.rows[0]);
   }
 
-  async listAuditLogs(): Promise<AuditEvent[]> {
+  async listAuditLogs(limit = 500): Promise<AuditEvent[]> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
     const res = await this.runQuery(
-      'SELECT * FROM audit_events WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT 250',
+      'SELECT * FROM audit_events WHERE is_demo_data = FALSE ORDER BY timestamp DESC LIMIT $1',
+      [safeLimit],
     );
     return res.rows.map(mapAuditRow);
   }
 
   async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
-    const id = `aud-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `aud-${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
-    const correlationId = event.correlationId ?? `corr-${crypto.randomUUID().slice(0, 6)}`;
+    const correlationId = event.correlationId ?? `corr-${crypto.randomUUID()}`;
     const sanitized = sanitizeMetadataForLog(event.metadata ?? {});
     const res = await this.runQuery(
       `INSERT INTO audit_events (

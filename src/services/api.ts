@@ -39,8 +39,45 @@ export class ApiError extends Error {
   }
 }
 
+const LIVE_TOKEN_STORAGE_KEY = 'nexus_live_access_token';
 let activeDemoUserId = 'user-admin';
 let demoIdentityHeaderEnabled = true;
+let liveAccessToken: string | null = null;
+
+function readStoredToken(): string | null {
+  if (liveAccessToken) return liveAccessToken;
+  try {
+    const val = typeof window !== 'undefined' ? window.sessionStorage.getItem(LIVE_TOKEN_STORAGE_KEY) : null;
+    if (val && val.trim()) {
+      liveAccessToken = val.trim();
+      return liveAccessToken;
+    }
+  } catch {
+    // Ignore storage access errors in restricted iframes.
+  }
+  return null;
+}
+
+export function setAccessToken(token: string | null) {
+  const cleaned = token?.trim() || null;
+  liveAccessToken = cleaned;
+  try {
+    if (typeof window !== 'undefined') {
+      if (cleaned) window.sessionStorage.setItem(LIVE_TOKEN_STORAGE_KEY, cleaned);
+      else window.sessionStorage.removeItem(LIVE_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function getAccessToken(): string | null {
+  return readStoredToken();
+}
+
+export function clearAccessToken() {
+  setAccessToken(null);
+}
 
 export function setActiveSimulatedUserId(id: string) {
   activeDemoUserId = id;
@@ -59,8 +96,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string> | undefined) ?? {}),
   };
-  // Simulated identity header is attached ONLY when operating in DEMO mode.
-  if (demoIdentityHeaderEnabled && activeDemoUserId) {
+  const token = readStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  } else if (demoIdentityHeaderEnabled && activeDemoUserId) {
+    // Simulated identity header is attached ONLY when operating in DEMO mode without a verified Bearer token.
     headers['X-Nexus-User-Id'] = activeDemoUserId;
   }
 
@@ -89,6 +129,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getLiveHealth: () => request<{ status: string; timestamp: string; mode: 'DEMO' | 'LIVE' }>('/api/health/live'),
   getUsers: () => request<{ users: User[]; note: string; isSimulatedCatalog?: boolean }>('/api/session/users'),
   getSessionMe: () => request<SessionContext>('/api/session/me'),
   getHealth: () => request<{ status: string; mode: string; missingRequirements?: string[]; integrations: IntegrationStatus }>('/api/health/ready'),

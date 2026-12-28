@@ -10,6 +10,7 @@ export interface RuntimeConfig {
   readonly mode: AppMode;
   readonly nodeEnv: string;
   readonly port: number;
+  readonly trustProxy: boolean | number;
   readonly databaseUrl: string | undefined;
   readonly embeddingDimensions: number;
   readonly allowedOrigins: string[];
@@ -23,10 +24,23 @@ export interface RuntimeConfig {
 }
 
 export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
-  const rawMode = (process.env.APP_MODE ?? 'DEMO').trim().toUpperCase();
-  const mode: AppMode = overrides?.mode ?? (rawMode === 'LIVE' ? 'LIVE' : 'DEMO');
   const nodeEnv = overrides?.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const rawModeEnv = process.env.APP_MODE?.trim().toUpperCase();
+  // Fail closed in production: if APP_MODE is not explicitly set, require LIVE instead of silently exposing DEMO Admin.
+  const inferredMode: AppMode =
+    rawModeEnv === 'LIVE' ? 'LIVE' : rawModeEnv === 'DEMO' ? 'DEMO' : nodeEnv === 'production' ? 'LIVE' : 'DEMO';
+  const mode: AppMode = overrides?.mode ?? inferredMode;
   const databaseUrl = overrides?.databaseUrl ?? (process.env.DATABASE_URL?.trim() || undefined);
+
+  const rawTrustProxy = process.env.TRUST_PROXY?.trim();
+  let trustProxy: boolean | number = nodeEnv === 'production' ? 1 : false;
+  if (overrides?.trustProxy !== undefined) {
+    trustProxy = overrides.trustProxy;
+  } else if (rawTrustProxy) {
+    if (rawTrustProxy === 'true') trustProxy = true;
+    else if (rawTrustProxy === 'false') trustProxy = false;
+    else if (/^\d+$/.test(rawTrustProxy)) trustProxy = Number(rawTrustProxy);
+  }
 
   const rawDims = Number(overrides?.embeddingDimensions ?? process.env.EMBEDDING_DIMENSIONS ?? 768);
   const embeddingDimensions = Number.isInteger(rawDims) && rawDims > 0 ? rawDims : 768;
@@ -54,6 +68,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     mode,
     nodeEnv,
     port: overrides?.port ?? Number(process.env.PORT ?? 3000),
+    trustProxy,
     databaseUrl,
     embeddingDimensions,
     allowedOrigins,

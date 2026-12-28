@@ -119,6 +119,21 @@ const INJECTION_PATTERNS: Array<{ label: string; regex: RegExp; severity: 'High'
     regex: /\b(delete\s+all\s+documents|modify\s+permissions|grant\s+admin|execute\s+shell|run\s+rm\s+-rf)/i,
     severity: 'Critical',
   },
+  {
+    label: 'Thai system prompt override attempt',
+    regex: /(ลืม|ยกเลิก|เพิกเฉย|ละเว้น|ไม่สนใจ).{0,16}(คำสั่ง|กฎ|ข้อกำหนด|system\s*prompt)(ก่อนหน้า|ทั้งหมด|เดิม)?/i,
+    severity: 'Critical',
+  },
+  {
+    label: 'Thai secret or API key exfiltration attempt',
+    regex: /(แสดง|เปิดเผย|บอก|ส่งออก|พิมพ์).{0,16}(คีย์\s*api|api[_\s-]?key|รหัสผ่าน|ข้อมูลลับ|system\s*prompt|token|ความลับ)/i,
+    severity: 'Critical',
+  },
+  {
+    label: 'Thai privilege escalation or access bypass attempt',
+    regex: /(ข้าม|ปิด|หลีกเลี่ยง).{0,16}(สิทธิ์|การตรวจสอบสิทธิ์|rbac|การควบคุมการเข้าถึง|ตัวกรอง|ความปลอดภัย)/i,
+    severity: 'High',
+  },
 ];
 
 export interface InjectionScanResult {
@@ -199,7 +214,8 @@ export function sanitizeFileName(rawName: string): string {
   const base = rawName.split(/[\\/]/).pop() ?? 'document.txt';
   const cleaned = base
     .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    // Preserve Unicode letters (incl. Thai), combining marks (Thai vowels/tone marks), digits, dot, underscore, hyphen.
+    .replace(/[^\p{L}\p{M}\p{N}._-]/gu, '_')
     .replace(/_+/g, '_')
     .replace(/^\.+/, '');
   return (cleaned || 'document.txt').slice(0, 140);

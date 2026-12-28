@@ -49,6 +49,13 @@ export function applyApprovalDecision(
   if (run.status === 'Cancelled') {
     throw makeStateError('Cannot approve or reject a cancelled execution.', 'INVALID_STATE_TRANSITION', 409);
   }
+  if (decision === 'Approved' && run.ownerId && run.ownerId === decider.id) {
+    throw makeStateError(
+      'Separation of duties: the user who initiated an agent run cannot approve its consequential action.',
+      'SELF_APPROVAL_FORBIDDEN',
+      403,
+    );
+  }
   const targetStatus: AgentStatus = decision === 'Approved' ? 'Completed' : 'Cancelled';
   if (!isValidAgentTransition(run.status, targetStatus)) {
     throw makeStateError(

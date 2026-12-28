@@ -50,6 +50,7 @@ export function Layout({ children }: { children: ReactNode }) {
     appMode,
     authMode,
     allowDemoIdentitySwitch,
+    signOut,
     workspaceName,
     integrations,
     openAlertsCount,
@@ -382,12 +383,24 @@ export function Layout({ children }: { children: ReactNode }) {
                       ))}
                     </div>
                   ) : (
-                    <div className="px-2.5 py-2 text-xs text-slate-300">
-                      <p className="font-medium">{currentUser?.name}</p>
-                      <p className="text-[11px] text-slate-400">{currentUser?.email}</p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        {currentUser?.role} · Max {currentUser?.maxClassification}
-                      </p>
+                    <div className="px-2.5 py-2 text-xs text-slate-300 space-y-2">
+                      <div>
+                        <p className="font-medium">{currentUser?.name}</p>
+                        <p className="text-[11px] text-slate-400">{currentUser?.email}</p>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {currentUser?.role} · Max {currentUser?.maxClassification}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUserMenuOpen(false);
+                          signOut();
+                        }}
+                        className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition-colors cursor-pointer"
+                      >
+                        Sign out
+                      </button>
                     </div>
                   )}
                 </div>

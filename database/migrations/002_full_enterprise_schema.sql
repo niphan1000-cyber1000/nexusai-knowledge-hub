@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
   embedding_dimensions INTEGER NOT NULL CHECK (embedding_dimensions = 768),
   is_demo_data BOOLEAN NOT NULL DEFAULT FALSE,
   tsv tsvector GENERATED ALWAYS AS (
-    to_tsvector('english', coalesce(document_title, '') || ' ' || coalesce(section, '') || ' ' || coalesce(content, ''))
+    to_tsvector('simple', coalesce(document_title, '') || ' ' || coalesce(section, '') || ' ' || coalesce(content, ''))
   ) STORED,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

@@ -257,7 +257,7 @@ test('[MOCKED PG] searchChunksHybrid uses parameterized pgvector + FTS SQL with 
   assert.match(mainQuery.text, /c\.classification = ANY/);
   assert.match(mainQuery.text, /kb\.classification = ANY/);
   assert.match(mainQuery.text, /c\.embedding <=>/);
-  assert.match(mainQuery.text, /plainto_tsquery/);
+  assert.match(mainQuery.text, /plainto_tsquery\('simple'/);
 
   // Keyword-only mode reports postgres-fts-lexical
   const kwOut = await repo.searchChunksHybrid({
@@ -416,11 +416,14 @@ test('[MOCKED PG] saveDocumentAndChunks rolls back transaction on chunk dimensio
   assert.equal(pool.releasedCount, 1);
 });
 
-test('[MOCKED PG] decideAgentApproval enforces conditional atomic update and prevents duplicate approval', async () => {
+test('[MOCKED PG] decideAgentApproval enforces conditional atomic update, prevents duplicate approval, and blocks self-approval', async () => {
   let decided = false;
   const pool = new MockPool((sql, values) => {
     if (sql.includes('UPDATE agent_executions') && sql.includes('approval_decision IS NULL')) {
-      if (decided) return { rows: [], rowCount: 0 };
+      const deciderId = values[6];
+      if (decided || (values[3] === 'Approved' && deciderId === 'u-hr-live')) {
+        return { rows: [], rowCount: 0 };
+      }
       decided = true;
       return {
         rows: [
@@ -453,10 +456,25 @@ test('[MOCKED PG] decideAgentApproval enforces conditional atomic update and pre
         rowCount: 1,
       };
     }
-    if (sql.includes('SELECT status, approval_decision')) {
+    if (sql.includes('SELECT owner_id, status, approval_decision')) {
+      if (!decided) {
+        return {
+          rows: [
+            {
+              owner_id: 'u-hr-live',
+              status: 'Waiting for approval',
+              approval_decision: null,
+              approval_decided_by: null,
+              pending_approval: { id: 'app-1' },
+            },
+          ],
+          rowCount: 1,
+        };
+      }
       return {
         rows: [
           {
+            owner_id: 'u-hr-live',
             status: 'Completed',
             approval_decision: 'Approved',
             approval_decided_by: adminUser.email,
@@ -470,6 +488,11 @@ test('[MOCKED PG] decideAgentApproval enforces conditional atomic update and pre
   });
 
   const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+  await assert.rejects(
+    () => repo.decideAgentApproval('run-1', 'Approved', hrUser, 'Self approve'),
+    (err: Error & { code?: string; status?: number }) => err.code === 'SELF_APPROVAL_FORBIDDEN' && err.status === 403,
+  );
+
   const first = await repo.decideAgentApproval('run-1', 'Approved', adminUser, 'Approved once');
   assert.equal(first.status, 'Completed');
   assert.equal(first.pendingApproval?.decision, 'Approved');

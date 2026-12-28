@@ -90,12 +90,35 @@ export function normalizeText(text: string): string {
     .trim();
 }
 
+const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
+const thaiWordSegmenter =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter('th', { granularity: 'word' })
+    : null;
+
 export function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s_-]/g, ' ')
+  const normalized = text.toLowerCase();
+  const rawParts = normalized
+    .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')
     .split(/\s+/)
-    .filter((tok) => tok.length > 1 && !STOP_WORDS.has(tok));
+    .filter(Boolean);
+
+  const tokens: string[] = [];
+  for (const part of rawParts) {
+    if (THAI_SCRIPT_RE.test(part) && thaiWordSegmenter) {
+      for (const seg of thaiWordSegmenter.segment(part)) {
+        if (seg.isWordLike) {
+          const w = seg.segment.trim();
+          if (w.length >= 2 && !STOP_WORDS.has(w)) {
+            tokens.push(w);
+          }
+        }
+      }
+    } else if (part.length > 1 && !STOP_WORDS.has(part)) {
+      tokens.push(part);
+    }
+  }
+  return tokens;
 }
 
 export function estimateTokens(text: string): number {
@@ -149,7 +172,6 @@ export function chunkText(
             chunkIndex,
             text: piece,
             section: currentSection,
-            pageNumber: Math.floor(chunkIndex / 2) + 1,
             tokenEstimate: estimateTokens(piece),
           });
           chunkIndex += 1;
@@ -164,7 +186,6 @@ export function chunkText(
           chunkIndex,
           text: current,
           section: currentSection,
-          pageNumber: Math.floor(chunkIndex / 2) + 1,
           tokenEstimate: estimateTokens(current),
         });
         chunkIndex += 1;
@@ -181,7 +202,6 @@ export function chunkText(
       chunkIndex,
       text: current.trim(),
       section: currentSection,
-      pageNumber: Math.floor(chunkIndex / 2) + 1,
       tokenEstimate: estimateTokens(current.trim()),
     });
   }

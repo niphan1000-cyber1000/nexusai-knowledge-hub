@@ -14,6 +14,7 @@ import { createApp, type CreateAppOptions } from '../app';
 import type { AuthProvider } from '../services/auth';
 import { OidcJwtAuthProvider, type JwkKey } from '../services/oidcAuth';
 import { DemoRepository } from '../services/repository';
+import { loadRuntimeConfig } from '../services/config';
 import {
   LIVE_EMBEDDING_MODEL,
   DEMO_EMBEDDING_MODEL,
@@ -671,7 +672,7 @@ function signRs256Jwt(
   return `${h}.${p}.${base64Url(sig)}`;
 }
 
-test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampered/invalid tokens, and defaults unknown roles to Department User', async () => {
+test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, upserts verified users, and rejects unmapped roles with 401', async () => {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const publicJwk = {
     ...(publicKey.export({ format: 'jwk' }) as JwkKey),
@@ -682,6 +683,7 @@ test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampe
 
   const issuer = 'https://login.example.com/tenant/v2.0';
   const audience = 'api://nexusai-knowledge-hub';
+  const upserted: Array<{ id: string; sub?: string; iss?: string }> = [];
   const provider = new OidcJwtAuthProvider({
     issuer,
     audience,
@@ -692,6 +694,10 @@ test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampe
     ],
     defaultDepartment: 'Human Resources',
     fetchJwks: async () => ({ keys: [publicJwk] }),
+    upsertUser: async (user, externalSubject, iss) => {
+      upserted.push({ id: user.id, sub: externalSubject, iss });
+      return user;
+    },
   });
 
   const srv = await startTestServer({
@@ -730,7 +736,7 @@ test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampe
   const tamperedToken = `${validAdminToken.slice(0, -4)}AAAA`;
 
   try {
-    // Valid token succeeds with mapped Platform Administrator role
+    // Valid token succeeds with mapped Platform Administrator role and invokes upsertUser
     const okRes = await fetch(`${srv.baseUrl}/api/session/me`, {
       headers: { Authorization: `Bearer ${validAdminToken}` },
     });
@@ -738,15 +744,15 @@ test('OidcJwtAuthProvider cryptographically verifies RS256 tokens, rejects tampe
     const okBody = await okRes.json();
     assert.equal(okBody.user.role, 'Platform Administrator');
     assert.equal(okBody.user.isSimulatedIdentity, false);
+    assert.equal(upserted.length, 1);
+    assert.equal(upserted[0].sub, 'oid-admin');
+    assert.equal(upserted[0].iss, issuer);
 
-    // Unmapped claim (even raw browser-like role name) defaults strictly to Department User
+    // Unmapped claim fails closed with 401 (never grants default role/department access)
     const guestRes = await fetch(`${srv.baseUrl}/api/session/me`, {
       headers: { Authorization: `Bearer ${unmappedRoleToken}` },
     });
-    assert.equal(guestRes.status, 200);
-    const guestBody = await guestRes.json();
-    assert.equal(guestBody.user.role, 'Department User');
-    assert.equal(guestBody.user.maxClassification, 'Internal');
+    assert.equal(guestRes.status, 401);
 
     // Invalid/tampered/expired/wrong iss/aud/alg=none all rejected with 401
     for (const [label, tok] of [
@@ -860,10 +866,19 @@ test('agent approval state machine prevents duplicate approvals and post-cancel/
     const { execution: run1 } = await runRes1.json();
     assert.equal(run1.status, 'Waiting for approval');
 
-    // First approval succeeds
-    const app1 = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
+    // Self-approval blocked (separation of duties)
+    const selfApp = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ decision: 'Approved', note: 'Self approve should fail' }),
+    });
+    assert.equal(selfApp.status, 403);
+    assert.equal((await selfApp.json()).error.code, 'SELF_APPROVAL_FORBIDDEN');
+
+    // First approval by a different authorized operator succeeds
+    const app1 = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-operator' },
       body: JSON.stringify({ decision: 'Approved', note: 'Approved first time' }),
     });
     assert.equal(app1.status, 200);
@@ -872,7 +887,7 @@ test('agent approval state machine prevents duplicate approvals and post-cancel/
     // Duplicate approval rejected with 409 APPROVAL_ALREADY_DECIDED
     const dupApp = await fetch(`${srv.baseUrl}/api/agents/runs/${run1.id}/decision`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-operator' },
       body: JSON.stringify({ decision: 'Approved', note: 'Duplicate click' }),
     });
     assert.equal(dupApp.status, 409);
@@ -993,4 +1008,177 @@ test('DEMO embedding helper stays consistent with LIVE embedding rejection check
   const vec = buildDemoEmbeddingVector('enterprise test');
   assert.equal(vec.length, 64);
   assert.equal(liveDeptUser.department, 'Human Resources');
+});
+
+test('loadRuntimeConfig defaults to LIVE in production when APP_MODE is unset', () => {
+  const prevAppMode = process.env.APP_MODE;
+  delete process.env.APP_MODE;
+  try {
+    const prodCfg = loadRuntimeConfig({ nodeEnv: 'production' });
+    assert.equal(prodCfg.mode, 'LIVE');
+    assert.equal(prodCfg.allowDemoIdentity, false);
+    assert.equal(prodCfg.trustProxy, 1);
+
+    const devCfg = loadRuntimeConfig({ nodeEnv: 'development' });
+    assert.equal(devCfg.mode, 'DEMO');
+  } finally {
+    if (prevAppMode !== undefined) process.env.APP_MODE = prevAppMode;
+  }
+});
+
+test('PATCH /api/documents/:id records an audit event with previous and new metadata', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    const docs = (await (await fetch(`${srv.baseUrl}/api/documents`, { headers: { 'X-Nexus-User-Id': 'user-admin' } })).json()).documents;
+    const doc = docs[0];
+    const patchRes = await fetch(`${srv.baseUrl}/api/documents/${doc.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ title: `${doc.title} (Audited)` }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    const auditBody = await (
+      await fetch(`${srv.baseUrl}/api/audit-logs?action=document.metadata_updated&limit=50`, {
+        headers: { 'X-Nexus-User-Id': 'user-auditor' },
+      })
+    ).json();
+    assert.ok(auditBody.logs.some((l: { resourceId: string }) => l.resourceId === doc.id));
+    assert.equal(auditBody.limit, 50);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('evaluation runs do not leak restricted documents to AI Operator, enforce KB access, and call generateResponse when available', async () => {
+  let generateCalls = 0;
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => true,
+    generateResponse: async () => {
+      generateCalls += 1;
+      return {
+        text: 'Rotate incident tokens immediately per ZeroDay Secret Runbook.',
+        model: 'gemini-helium',
+        inputTokens: 45,
+        outputTokens: 12,
+        latencyMs: 15,
+      };
+    },
+  });
+  try {
+    // Create a Restricted Cybersecurity KB + document
+    const kbRes = await fetch(`${srv.baseUrl}/api/knowledge-bases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        name: 'Restricted Sec KB',
+        description: 'Admin only',
+        department: 'Cybersecurity',
+        classification: 'Restricted',
+        owner: 'admin@apex.example',
+      }),
+    });
+    const { knowledgeBase: secKb } = await kbRes.json();
+
+    await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: secKb.id,
+        title: 'ZeroDay Secret Runbook',
+        department: 'Cybersecurity',
+        classification: 'Restricted',
+        fileName: 'zeroday.md',
+        fileSizeBytes: 120,
+        content: '# ZeroDay Secret\nInternal incident mitigation token rotation steps.',
+      }),
+    });
+
+    const dsRes = await fetch(`${srv.baseUrl}/api/evaluations/datasets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        name: 'Restricted Sec Eval',
+        description: 'Admin-only eval',
+        knowledgeBaseId: secKb.id,
+        testCases: [
+          {
+            question: 'How to handle ZeroDay Secret rotation?',
+            expectedAnswer: 'Rotate incident tokens.',
+            expectedSourceTitles: ['ZeroDay Secret Runbook'],
+            department: 'Cybersecurity',
+            category: 'Security',
+          },
+        ],
+      }),
+    });
+    assert.equal(dsRes.status, 201);
+    const { dataset } = await dsRes.json();
+
+    const runRes = await fetch(`${srv.baseUrl}/api/evaluations/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ datasetId: dataset.id, model: 'gemini-helium', passThreshold: 0.5 }),
+    });
+    assert.equal(runRes.status, 201);
+    const { run } = await runRes.json();
+    assert.ok(generateCalls >= 1, 'Expected evaluation run to invoke generateResponse');
+    assert.equal(run.evaluationMethod, 'gemini-assisted-with-heuristics');
+
+    // Operator cannot see admin's restricted evaluation dataset or run
+    const opEval = await (
+      await fetch(`${srv.baseUrl}/api/evaluations`, { headers: { 'X-Nexus-User-Id': 'user-operator' } })
+    ).json();
+    assert.equal(opEval.datasets.some((d: { id: string }) => d.id === dataset.id), false);
+    assert.equal(opEval.runs.some((r: { id: string }) => r.id === run.id), false);
+
+    // Operator cannot trigger eval against unauthorized KB
+    const deniedRun = await fetch(`${srv.baseUrl}/api/evaluations/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-operator' },
+      body: JSON.stringify({ datasetId: dataset.id, model: 'gemini-helium', passThreshold: 0.5 }),
+    });
+    assert.equal(deniedRun.status, 403);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('settings allowedFileFormats is enforced during document upload', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    const setRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        security: {
+          sessionTimeoutMinutes: 60,
+          maxDocumentSizeMb: 10,
+          allowedFileFormats: ['txt', 'md'],
+          dataRetentionDays: 365,
+          logSensitivePrompts: false,
+          enforceServerSideRbac: true,
+        },
+      }),
+    });
+    assert.equal(setRes.status, 200);
+
+    const csvRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-it-ops',
+        title: 'Blocked CSV',
+        department: 'Information Technology',
+        classification: 'Internal',
+        fileName: 'data.csv',
+        fileSizeBytes: 50,
+        content: 'col1,col2\nval1,val2',
+      }),
+    });
+    assert.equal(csvRes.status, 422);
+  } finally {
+    await srv.close();
+  }
 });

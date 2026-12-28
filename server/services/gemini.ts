@@ -50,6 +50,7 @@ export async function generateGroundedResponse(params: {
   systemInstruction: string;
   prompt: string;
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  maxOutputTokens?: number;
 }): Promise<GeminiGenerationResult> {
   const ai = getClient();
   const started = Date.now();
@@ -65,7 +66,10 @@ export async function generateGroundedResponse(params: {
     model,
     input: params.prompt,
     system_instruction: params.systemInstruction,
-    generation_config: { thinking_level: thinkingLevel },
+    generation_config: {
+      thinking_level: thinkingLevel,
+      ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+    },
     store: false,
   });
 
@@ -81,37 +85,49 @@ export async function generateGroundedResponse(params: {
   };
 }
 
+/**
+ * Embeds each text individually with bounded concurrency because
+ * gemini-embedding-2 aggregates a multi-element `contents` array into a single
+ * multimodal embedding rather than returning one vector per string.
+ */
 export async function embedTextsWithGemini(
   texts: string[],
   expectedDimensions?: number,
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
   const ai = getClient();
-  const result = await ai.models.embedContent({
-    model: GEMINI_EMBEDDING_MODEL,
-    contents: texts,
-    ...(expectedDimensions ? { config: { outputDimensionality: expectedDimensions } } : {}),
-  });
-  const embeddings = result.embeddings ?? [];
-  if (embeddings.length !== texts.length) {
-    throw makeGeminiError(
-      `Gemini embedding response count mismatch: expected ${texts.length}, received ${embeddings.length}.`,
-      'EMBEDDING_INVALID_RESPONSE',
-      502,
-    );
-  }
-  const vectors = embeddings.map((e, idx) => {
-    const vals = e.values ?? [];
-    if (vals.length === 0) {
-      throw makeGeminiError(`Gemini returned an empty embedding vector for item ${idx}.`, 'EMBEDDING_INVALID_RESPONSE', 502);
+  const vectors: number[][] = new Array(texts.length);
+  const concurrency = Math.min(4, texts.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < texts.length) {
+      const idx = cursor;
+      cursor += 1;
+      const result = await ai.models.embedContent({
+        model: GEMINI_EMBEDDING_MODEL,
+        contents: texts[idx],
+        ...(expectedDimensions ? { config: { outputDimensionality: expectedDimensions } } : {}),
+      });
+      const vals = result.embeddings?.[0]?.values ?? [];
+      if (vals.length === 0) {
+        throw makeGeminiError(
+          `Gemini returned an empty embedding vector for item ${idx}.`,
+          'EMBEDDING_INVALID_RESPONSE',
+          502,
+        );
+      }
+      vectors[idx] = vals;
     }
-    return vals;
-  });
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
   const actualDim = expectedDimensions ?? vectors[0].length;
   for (let i = 0; i < vectors.length; i += 1) {
-    if (vectors[i].length !== actualDim) {
+    if (!vectors[i] || vectors[i].length !== actualDim) {
       throw makeGeminiError(
-        `Embedding dimension mismatch returned by Gemini for item ${i} (${vectors[i].length} vs expected ${actualDim}).`,
+        `Embedding dimension mismatch returned by Gemini for item ${i} (${vectors[i]?.length ?? 0} vs expected ${actualDim}).`,
         'EMBEDDING_DIMENSION_MISMATCH',
         502,
       );
@@ -119,3 +135,4 @@ export async function embedTextsWithGemini(
   }
   return vectors;
 }
+

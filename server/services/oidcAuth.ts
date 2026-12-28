@@ -44,6 +44,8 @@ export interface OidcAuthProviderOptions {
   fetchJwks?: (uri: string) => Promise<{ keys: JwkKey[] }>;
   /** Optional server-side identity resolver (e.g., PostgreSQL users table) */
   resolveUser?: (issuer: string, subject: string, claims: Record<string, unknown>) => Promise<User | null>;
+  /** Optional server-side user upsert invoked after valid token verification so foreign keys always succeed */
+  upsertUser?: (user: User, externalSubject: string, issuer: string) => Promise<User>;
 }
 
 const ALLOWED_ALGS: Record<string, string> = {
@@ -90,6 +92,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
   private readonly clockSkewSeconds: number;
   private readonly fetchJwks: (uri: string) => Promise<{ keys: JwkKey[] }>;
   private readonly resolveUser?: OidcAuthProviderOptions['resolveUser'];
+  private readonly upsertUser?: OidcAuthProviderOptions['upsertUser'];
 
   private jwksCache: { keys: JwkKey[]; expiresAt: number } | null = null;
 
@@ -102,6 +105,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
     this.defaultDepartment = options.defaultDepartment ?? 'Operations';
     this.clockSkewSeconds = options.clockSkewSeconds ?? 30;
     this.resolveUser = options.resolveUser;
+    this.upsertUser = options.upsertUser;
     this.fetchJwks =
       options.fetchJwks ??
       (async (uri: string) => {
@@ -211,7 +215,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
     return payload;
   }
 
-  private mapClaimsToUser(claims: Record<string, unknown>): User {
+  private mapClaimsToUser(claims: Record<string, unknown>): User | null {
     const rawRoles = claims[this.roleClaim];
     const claimValues = Array.isArray(rawRoles)
       ? rawRoles.filter((v): v is string => typeof v === 'string')
@@ -219,23 +223,19 @@ export class OidcJwtAuthProvider implements AuthProvider {
         ? [rawRoles]
         : [];
 
-    // Strict least-privilege default: unknown or unmapped claims become Department User.
-    let role: UserRole = 'Department User';
-    let maxClassification: DataClassification = 'Internal';
-    let allowedDepartments: Department[] = [this.defaultDepartment];
-
-    for (const rule of this.roleMappings) {
-      if (claimValues.includes(rule.claimValue)) {
-        role = rule.role;
-        maxClassification = rule.maxClassification;
-        allowedDepartments = rule.allowedDepartments ?? (
-          rule.role === 'Platform Administrator' || rule.role === 'Security Auditor'
-            ? [...DEPARTMENTS]
-            : [this.defaultDepartment]
-        );
-        break;
-      }
+    // Fail closed: reject tokens that do not match an explicit server-side role mapping.
+    const matchedRule = this.roleMappings.find((rule) => claimValues.includes(rule.claimValue));
+    if (!matchedRule) {
+      return null;
     }
+
+    const role: UserRole = matchedRule.role;
+    const maxClassification: DataClassification = matchedRule.maxClassification;
+    const allowedDepartments: Department[] =
+      matchedRule.allowedDepartments ??
+      (role === 'Platform Administrator' || role === 'Security Auditor'
+        ? [...DEPARTMENTS]
+        : [this.defaultDepartment]);
 
     const email =
       (typeof claims.email === 'string' && claims.email) ||
@@ -274,12 +274,20 @@ export class OidcJwtAuthProvider implements AuthProvider {
       if (dbUser) return { ...dbUser, isSimulatedIdentity: false };
     }
 
-    return this.mapClaimsToUser(claims);
+    const mapped = this.mapClaimsToUser(claims);
+    if (!mapped) return null;
+
+    if (this.upsertUser) {
+      const persisted = await this.upsertUser(mapped, subject, this.issuer);
+      return { ...persisted, isSimulatedIdentity: false };
+    }
+    return mapped;
   }
 }
 
 export function createOidcProviderFromEnv(
   resolveUser?: OidcAuthProviderOptions['resolveUser'],
+  upsertUser?: OidcAuthProviderOptions['upsertUser'],
 ): OidcAuthProviderOptions & { provider: OidcJwtAuthProvider } {
   const issuer = process.env.OIDC_ISSUER?.trim() || undefined;
   const audience = process.env.OIDC_AUDIENCE?.trim() || undefined;
@@ -305,6 +313,7 @@ export function createOidcProviderFromEnv(
     roleClaim,
     roleMappings,
     resolveUser,
+    upsertUser,
   };
 
   return {

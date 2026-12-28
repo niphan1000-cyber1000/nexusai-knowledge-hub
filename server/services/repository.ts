@@ -121,9 +121,9 @@ export interface KnowledgeRepository {
   saveGovernanceFinding(finding: GovernanceFinding): Promise<GovernanceFinding>;
 
   // Telemetry & audit
-  listTraces(): Promise<AIRequestTrace[]>;
+  listTraces(limit?: number): Promise<AIRequestTrace[]>;
   recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace>;
-  listAuditLogs(): Promise<AuditEvent[]>;
+  listAuditLogs(limit?: number): Promise<AuditEvent[]>;
   recordAudit(event: AuditEventInput): Promise<AuditEvent>;
 }
 
@@ -424,28 +424,30 @@ export class DemoRepository implements KnowledgeRepository {
     return finding;
   }
 
-  async listTraces(): Promise<AIRequestTrace[]> {
-    return this.traces;
+  async listTraces(limit = 500): Promise<AIRequestTrace[]> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    return this.traces.slice(0, safeLimit);
   }
 
   async recordTrace(trace: Omit<AIRequestTrace, 'id' | 'timestamp'>): Promise<AIRequestTrace> {
     const created: AIRequestTrace = {
-      id: `tr-${crypto.randomUUID().slice(0, 8)}`,
+      id: `tr-${crypto.randomUUID()}`,
       timestamp: new Date().toISOString(),
       ...trace,
     };
     this.traces.unshift(created);
-    if (this.traces.length > 200) this.traces.length = 200;
+    if (this.traces.length > 2000) this.traces.length = 2000;
     return created;
   }
 
-  async listAuditLogs(): Promise<AuditEvent[]> {
-    return this.auditLogs;
+  async listAuditLogs(limit = 500): Promise<AuditEvent[]> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    return this.auditLogs.slice(0, safeLimit);
   }
 
   async recordAudit(event: AuditEventInput): Promise<AuditEvent> {
     const created: AuditEvent = {
-      id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+      id: `aud-${crypto.randomUUID()}`,
       timestamp: new Date().toISOString(),
       actor: event.actor,
       actorRole: event.actorRole,
@@ -454,12 +456,12 @@ export class DemoRepository implements KnowledgeRepository {
       resourceId: event.resourceId,
       severity: event.severity,
       outcome: event.outcome,
-      correlationId: event.correlationId ?? `corr-${crypto.randomUUID().slice(0, 6)}`,
+      correlationId: event.correlationId ?? `corr-${crypto.randomUUID()}`,
       sanitizedMetadata: sanitizeMetadataForLog(event.metadata ?? {}),
       isDemoData: this.settings.general.appMode === 'DEMO',
     };
     this.auditLogs.unshift(created);
-    if (this.auditLogs.length > 250) this.auditLogs.length = 250;
+    if (this.auditLogs.length > 2000) this.auditLogs.length = 2000;
     return created;
   }
 }
