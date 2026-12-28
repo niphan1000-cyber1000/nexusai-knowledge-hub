@@ -17,7 +17,12 @@ import type {
   KnowledgeBase,
   User,
 } from '../../shared/types';
-import { buildDemoEmbeddingVector, chunkText } from '../core/retrieval';
+import {
+  DEMO_EMBEDDING_DIMENSIONS,
+  DEMO_EMBEDDING_MODEL,
+  buildDemoEmbeddingVector,
+  chunkText,
+} from '../core/retrieval';
 
 export const SEED_USERS: User[] = [
   {
@@ -574,8 +579,10 @@ export function buildSeedDocumentsAndChunks(): {
         chunkIndex: d.chunkIndex,
         text: d.text,
         tokenEstimate: d.tokenEstimate,
-        embedding: buildDemoEmbeddingVector(`${spec.title} ${d.section ?? ''} ${d.text}`),
+        embedding: buildDemoEmbeddingVector(`${spec.title} ${d.section ?? ''} ${d.text}`, DEMO_EMBEDDING_DIMENSIONS),
         embeddingSource: 'deterministic-demo-hash',
+        embeddingModel: DEMO_EMBEDDING_MODEL,
+        embeddingDimensions: DEMO_EMBEDDING_DIMENSIONS,
         updatedAt: spec.updatedAt,
       });
     }
@@ -599,6 +606,8 @@ export function buildSeedDocumentsAndChunks(): {
       processingStatus: 'Indexed',
       processingProgress: 100,
       chunkCount: drafts.length,
+      embeddingModel: DEMO_EMBEDDING_MODEL,
+      embeddingDimensions: DEMO_EMBEDDING_DIMENSIONS,
       sourceReference: spec.sourceReference,
       contentPreview: spec.rawText.slice(0, 420),
       rawText: spec.rawText,
@@ -633,6 +642,7 @@ export const SEED_CONVERSATIONS: Conversation[] = [
   {
     id: 'conv-vpn-01',
     title: 'VPN MFA Timeout Troubleshooting',
+    ownerId: 'user-admin',
     knowledgeBaseId: 'kb-it-ops',
     departmentFilter: 'Information Technology',
     model: 'gemini-helium',
@@ -704,6 +714,8 @@ export const SEED_AGENT_EXECUTIONS: AgentExecution[] = [
     id: 'run-it-001',
     agentId: 'it-support',
     agentName: 'IT Support Agent',
+    ownerId: 'user-operator',
+    department: 'Information Technology',
     objective: 'Diagnose recurring VPN error GW-408 and MFA push timeouts for remote Frankfurt engineering staff.',
     status: 'Waiting for approval',
     mode: 'DEMO',

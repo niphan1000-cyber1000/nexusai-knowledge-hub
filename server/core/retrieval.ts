@@ -1,25 +1,59 @@
 /**
- * Pure document normalization, chunking, embedding fallback, and hybrid retrieval engine.
- * Implements typed KeywordRetriever, VectorRetriever, HybridRetriever, and Reranker interfaces.
+ * Pure document normalization, chunking, embedding fallback (DEMO only),
+ * compatibility-checked vector scoring, and hybrid retrieval engine.
  */
 import type {
+  AppMode,
   DocumentChunk,
+  RetrievalMetadata,
   RetrievalParams,
   RetrievalResult,
   User,
 } from '../../shared/types';
 import { isAuthorizedForDocument } from './security';
 
+export const DEMO_EMBEDDING_MODEL = 'deterministic-demo-hash';
+export const DEMO_EMBEDDING_DIMENSIONS = 64;
+export const LIVE_EMBEDDING_MODEL = 'gemini-embedding-2';
+
 export interface KeywordRetriever {
   retrieve(query: string, chunks: DocumentChunk[], topK: number): RetrievalResult[];
 }
 
+export interface VectorRetrievalOptions {
+  expectedEmbeddingModel?: string;
+  expectedDimensions?: number;
+  method?: RetrievalResult['scoreMethod'];
+}
+
+export interface VectorRetrievalOutput {
+  results: RetrievalResult[];
+  incompatibleChunksSkipped: number;
+}
+
 export interface VectorRetriever {
-  retrieve(queryVector: number[], chunks: DocumentChunk[], topK: number, method: 'gemini-embedding-cosine' | 'bm25-lexical' | 'hybrid-demo-tfidf-hash' | 'hybrid-gemini-bm25'): RetrievalResult[];
+  retrieve(
+    queryVector: number[],
+    chunks: DocumentChunk[],
+    topK: number,
+    options?: VectorRetrievalOptions,
+  ): VectorRetrievalOutput;
 }
 
 export interface Reranker {
   rerank(query: string, results: RetrievalResult[], topK: number): RetrievalResult[];
+}
+
+export interface HybridRetrieveOptions {
+  mode?: AppMode;
+  allowDemoEmbeddings?: boolean;
+  expectedEmbeddingModel?: string;
+  expectedDimensions?: number;
+}
+
+export interface HybridRetrieveOutput {
+  results: RetrievalResult[];
+  meta: RetrievalMetadata;
 }
 
 export interface HybridRetriever {
@@ -29,7 +63,16 @@ export interface HybridRetriever {
     chunks: DocumentChunk[],
     params: RetrievalParams,
     user: User,
+    options?: HybridRetrieveOptions,
   ): RetrievalResult[];
+  retrieveWithMeta(
+    query: string,
+    queryVector: number[] | null,
+    chunks: DocumentChunk[],
+    params: RetrievalParams,
+    user: User,
+    options?: HybridRetrieveOptions,
+  ): HybridRetrieveOutput;
 }
 
 const STOP_WORDS = new Set([
@@ -96,7 +139,6 @@ export function chunkText(
     if ((current + '\n\n' + trimmed).length <= safeSize) {
       current = current ? `${current}\n\n${trimmed}` : trimmed;
     } else if (trimmed.length > safeSize) {
-      // Flush small current heading/prefix alongside start of long paragraph
       const prefix = current ? `${current}\n\n` : '';
       const combined = `${prefix}${trimmed}`;
       let offset = 0;
@@ -148,10 +190,10 @@ export function chunkText(
 }
 
 /**
- * Deterministic hashed bag-of-n-grams embedding strictly for DEMO mode
- * when Gemini Embedding API is unavailable. Always labeled as simulated.
+ * Deterministic hashed bag-of-n-grams embedding strictly for DEMO mode.
+ * Never invoked in LIVE mode.
  */
-export function buildDemoEmbeddingVector(text: string, dims = 64): number[] {
+export function buildDemoEmbeddingVector(text: string, dims = DEMO_EMBEDDING_DIMENSIONS): number[] {
   const vec = new Array<number>(dims).fill(0);
   const tokens = tokenize(text);
   for (const tok of tokens) {
@@ -164,7 +206,6 @@ export function buildDemoEmbeddingVector(text: string, dims = 64): number[] {
     const sign = (h & 1) === 0 ? 1 : -1;
     vec[idx] += sign * (1 + Math.min(tok.length, 10) / 10);
 
-    // Bigram char feature for partial typo/stem tolerance
     if (tok.length >= 4) {
       const stem = tok.slice(0, 4);
       let hs = 5381;
@@ -193,6 +234,22 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   if (denom === 0) return 0;
   return Math.max(0, Math.min(1, (dot / denom + 1) / 2));
+}
+
+export function getChunkEmbeddingModel(chunk: Pick<DocumentChunk, 'embeddingModel' | 'embeddingSource'>): string {
+  return chunk.embeddingModel || chunk.embeddingSource;
+}
+
+export function isChunkEmbeddingCompatible(
+  chunk: Pick<DocumentChunk, 'embedding' | 'embeddingModel' | 'embeddingSource' | 'embeddingDimensions'>,
+  expectedModel: string,
+  expectedDimensions: number,
+): boolean {
+  if (!chunk.embedding || chunk.embedding.length === 0) return false;
+  const dims = chunk.embeddingDimensions ?? chunk.embedding.length;
+  if (dims !== expectedDimensions || chunk.embedding.length !== expectedDimensions) return false;
+  const chunkModel = getChunkEmbeddingModel(chunk);
+  return chunkModel === expectedModel;
 }
 
 export function extractSnippet(text: string, query: string, maxLen = 260): string {
@@ -249,7 +306,6 @@ export class Bm25KeywordRetriever implements KeywordRetriever {
         score += idf * ((tf * (k1 + 1)) / denom);
       }
 
-      // Bonus for exact title match
       if (chunk.documentTitle.toLowerCase().includes(query.toLowerCase().trim())) {
         score += 1.4;
       }
@@ -291,14 +347,34 @@ export class CosineVectorRetriever implements VectorRetriever {
     queryVector: number[],
     chunks: DocumentChunk[],
     topK: number,
-    method: RetrievalResult['scoreMethod'] = 'hybrid-demo-tfidf-hash',
-  ): RetrievalResult[] {
-    if (queryVector.length === 0 || chunks.length === 0) return [];
+    options?: VectorRetrievalOptions,
+  ): VectorRetrievalOutput {
+    if (queryVector.length === 0 || chunks.length === 0) {
+      return { results: [], incompatibleChunksSkipped: 0 };
+    }
+    const expectedDims = options?.expectedDimensions ?? queryVector.length;
+    const expectedModel = options?.expectedEmbeddingModel;
     const results: RetrievalResult[] = [];
+    let incompatibleChunksSkipped = 0;
+
     for (const chunk of chunks) {
-      if (!chunk.embedding || chunk.embedding.length !== queryVector.length) continue;
+      if (!chunk.embedding || chunk.embedding.length === 0) {
+        incompatibleChunksSkipped += 1;
+        continue;
+      }
+      const chunkModel = getChunkEmbeddingModel(chunk);
+      const chunkDims = chunk.embeddingDimensions ?? chunk.embedding.length;
+      if (
+        chunkDims !== expectedDims ||
+        chunk.embedding.length !== queryVector.length ||
+        (expectedModel && chunkModel !== expectedModel)
+      ) {
+        incompatibleChunksSkipped += 1;
+        continue;
+      }
+
       const sim = cosineSimilarity(queryVector, chunk.embedding);
-      const isSimulated = chunk.embeddingSource !== 'gemini-embedding-2';
+      const isSimulated = chunk.embeddingSource !== LIVE_EMBEDDING_MODEL;
       results.push({
         chunkId: chunk.id,
         documentId: chunk.documentId,
@@ -315,11 +391,17 @@ export class CosineVectorRetriever implements VectorRetriever {
         updatedAt: chunk.updatedAt,
         score: Number(sim.toFixed(3)),
         vectorScore: Number(sim.toFixed(3)),
-        scoreMethod: isSimulated ? 'hybrid-demo-tfidf-hash' : method,
+        scoreMethod: isSimulated ? 'hybrid-demo-tfidf-hash' : (options?.method ?? 'gemini-embedding-cosine'),
+        embeddingModel: chunkModel,
+        embeddingDimensions: chunkDims,
         isSimulatedVector: isSimulated,
       });
     }
-    return results.sort((a, b) => b.score - a.score).slice(0, topK);
+
+    return {
+      results: results.sort((a, b) => b.score - a.score).slice(0, topK),
+      incompatibleChunksSkipped,
+    };
   }
 }
 
@@ -355,8 +437,23 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
     chunks: DocumentChunk[],
     params: RetrievalParams,
     user: User,
+    options?: HybridRetrieveOptions,
   ): RetrievalResult[] {
-    // Enforce server-side authorization & metadata filters before scoring
+    return this.retrieveWithMeta(query, queryVector, chunks, params, user, options).results;
+  }
+
+  retrieveWithMeta(
+    query: string,
+    queryVector: number[] | null,
+    chunks: DocumentChunk[],
+    params: RetrievalParams,
+    user: User,
+    options?: HybridRetrieveOptions,
+  ): HybridRetrieveOutput {
+    const mode = options?.mode ?? 'DEMO';
+    const allowDemoEmbeddings = options?.allowDemoEmbeddings ?? mode === 'DEMO';
+
+    // Enforce server-side authorization & metadata filters strictly before scoring.
     const authorized = chunks.filter((c) => {
       if (!isAuthorizedForDocument(user, c.department, c.classification)) return false;
       if (params.knowledgeBaseIds && params.knowledgeBaseIds.length > 0 && !params.knowledgeBaseIds.includes('all')) {
@@ -377,40 +474,107 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
       return true;
     });
 
-    if (authorized.length === 0) return [];
+    if (authorized.length === 0) {
+      return {
+        results: [],
+        meta: {
+          modeRequested: params.mode,
+          modeExecuted: params.mode,
+          embeddingModelUsed: null,
+          embeddingDimensions: null,
+          isSimulatedVector: false,
+          lexicalFallbackUsed: false,
+          chunksConsidered: chunks.length,
+          authorizedChunks: 0,
+          incompatibleChunksSkipped: 0,
+        },
+      };
+    }
 
     const candidateK = Math.max(params.topK * 3, 15);
     if (params.mode === 'keyword') {
       const kw = this.keyword.retrieve(query, authorized, candidateK);
       const filtered = kw.filter((r) => r.score >= params.similarityThreshold);
-      return params.rerankEnabled
+      const finalResults = params.rerankEnabled
         ? this.reranker.rerank(query, filtered, params.topK)
         : filtered.slice(0, params.topK);
+      return {
+        results: finalResults,
+        meta: {
+          modeRequested: 'keyword',
+          modeExecuted: 'keyword',
+          embeddingModelUsed: null,
+          embeddingDimensions: null,
+          isSimulatedVector: false,
+          lexicalFallbackUsed: false,
+          chunksConsidered: chunks.length,
+          authorizedChunks: authorized.length,
+          incompatibleChunksSkipped: 0,
+        },
+      };
     }
 
-    const qVec = queryVector ?? buildDemoEmbeddingVector(query);
-    const usesGeminiVectors = authorized.some((c) => c.embeddingSource === 'gemini-embedding-2');
-    const vecResults = this.vector.retrieve(
-      qVec,
-      authorized,
-      candidateK,
-      usesGeminiVectors ? 'gemini-embedding-cosine' : 'hybrid-demo-tfidf-hash',
-    );
+    // Never silently generate demo embeddings in LIVE mode or when disabled.
+    let qVec: number[] | null = queryVector;
+    let isSimulatedVector = false;
+    let expectedModel = options?.expectedEmbeddingModel;
+
+    if (!qVec) {
+      if (!allowDemoEmbeddings) {
+        const err = new Error('Query vector embedding is required in LIVE mode; demo embedding fallback is disabled.');
+        (err as Error & { code?: string; status?: number }).code = 'EMBEDDING_UNAVAILABLE';
+        (err as Error & { code?: string; status?: number }).status = 503;
+        throw err;
+      }
+      qVec = buildDemoEmbeddingVector(query);
+      isSimulatedVector = true;
+      expectedModel = DEMO_EMBEDDING_MODEL;
+    } else if (!expectedModel) {
+      expectedModel = mode === 'LIVE' ? LIVE_EMBEDDING_MODEL : DEMO_EMBEDDING_MODEL;
+      isSimulatedVector = expectedModel !== LIVE_EMBEDDING_MODEL;
+    } else {
+      isSimulatedVector = expectedModel !== LIVE_EMBEDDING_MODEL;
+    }
+
+    const expectedDims = options?.expectedDimensions ?? qVec.length;
+    const vectorOutput = this.vector.retrieve(qVec, authorized, candidateK, {
+      expectedEmbeddingModel: expectedModel,
+      expectedDimensions: expectedDims,
+      method: isSimulatedVector ? 'hybrid-demo-tfidf-hash' : 'gemini-embedding-cosine',
+    });
 
     if (params.mode === 'vector') {
-      const enriched = vecResults
+      const enriched = vectorOutput.results
         .map((r) => ({ ...r, snippet: extractSnippet(r.fullText, query) }))
         .filter((r) => r.score >= params.similarityThreshold);
-      return params.rerankEnabled
+      const finalResults = params.rerankEnabled
         ? this.reranker.rerank(query, enriched, params.topK)
         : enriched.slice(0, params.topK);
+
+      return {
+        results: finalResults,
+        meta: {
+          modeRequested: 'vector',
+          modeExecuted: 'vector',
+          embeddingModelUsed: expectedModel,
+          embeddingDimensions: expectedDims,
+          isSimulatedVector,
+          lexicalFallbackUsed: false,
+          chunksConsidered: chunks.length,
+          authorizedChunks: authorized.length,
+          incompatibleChunksSkipped: vectorOutput.incompatibleChunksSkipped,
+        },
+      };
     }
 
-    // Hybrid fusion combining BM25 lexical and vector similarity
+    // Hybrid fusion combining BM25 lexical and compatible vector similarity
     const kwResults = this.keyword.retrieve(query, authorized, candidateK);
     const byId = new Map<string, RetrievalResult>();
     const wVec = Math.max(0, Math.min(1, params.hybridWeight));
     const wKw = 1 - wVec;
+    const hybridMethod: RetrievalResult['scoreMethod'] = isSimulatedVector
+      ? 'hybrid-demo-tfidf-hash'
+      : 'hybrid-gemini-bm25';
 
     for (const kw of kwResults) {
       byId.set(kw.chunkId, {
@@ -418,12 +582,14 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
         keywordScore: kw.score,
         vectorScore: 0,
         score: Number((kw.score * wKw).toFixed(3)),
-        scoreMethod: usesGeminiVectors ? 'hybrid-gemini-bm25' : 'hybrid-demo-tfidf-hash',
-        isSimulatedVector: !usesGeminiVectors,
+        scoreMethod: hybridMethod,
+        embeddingModel: expectedModel,
+        embeddingDimensions: expectedDims,
+        isSimulatedVector,
       });
     }
 
-    for (const vr of vecResults) {
+    for (const vr of vectorOutput.results) {
       const existing = byId.get(vr.chunkId);
       if (existing) {
         existing.vectorScore = vr.score;
@@ -436,7 +602,9 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
           keywordScore: 0,
           vectorScore: vr.score,
           score: Number((vr.score * wVec).toFixed(3)),
-          scoreMethod: usesGeminiVectors ? 'hybrid-gemini-bm25' : 'hybrid-demo-tfidf-hash',
+          scoreMethod: hybridMethod,
+          embeddingModel: expectedModel,
+          embeddingDimensions: expectedDims,
           isSimulatedVector: vr.isSimulatedVector,
         });
       }
@@ -446,7 +614,6 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
       .filter((r) => r.score >= params.similarityThreshold)
       .sort((a, b) => b.score - a.score);
 
-    // Enforce maxContextChars budget cleanly
     const reranked = params.rerankEnabled
       ? this.reranker.rerank(query, merged, params.topK)
       : merged.slice(0, params.topK);
@@ -458,6 +625,20 @@ export class EnterpriseHybridRetriever implements HybridRetriever {
       budget -= item.fullText.length;
       bounded.push(item);
     }
-    return bounded;
+
+    return {
+      results: bounded,
+      meta: {
+        modeRequested: 'hybrid',
+        modeExecuted: 'hybrid',
+        embeddingModelUsed: expectedModel,
+        embeddingDimensions: expectedDims,
+        isSimulatedVector,
+        lexicalFallbackUsed: false,
+        chunksConsidered: chunks.length,
+        authorizedChunks: authorized.length,
+        incompatibleChunksSkipped: vectorOutput.incompatibleChunksSkipped,
+      },
+    };
   }
 }

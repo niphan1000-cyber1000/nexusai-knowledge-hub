@@ -12,14 +12,22 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<ApplicationSettings | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [saving, setSaving] = useState(false);
-  const { showToast, refreshContext } = useAppContext();
+  const [accessDenied, setAccessDenied] = useState<string | null>(null);
+  const { showToast, refreshContext, currentUser } = useAppContext();
+  const isAdmin = currentUser?.role === 'Platform Administrator';
 
   useEffect(() => {
-    void api.getSettings().then((res) => {
-      setSettings(res.settings);
-      setIntegrations(res.integrations);
-    });
-  }, []);
+    setAccessDenied(null);
+    void api
+      .getSettings()
+      .then((res) => {
+        setSettings(res.settings);
+        setIntegrations(res.integrations);
+      })
+      .catch((err) => {
+        setAccessDenied(err instanceof Error ? err.message : 'You are not authorized to view settings.');
+      });
+  }, [currentUser?.id]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -37,6 +45,17 @@ export function SettingsPage() {
       setSaving(false);
     }
   };
+
+  if (accessDenied) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Settings" subtitle="Workspace settings require authorized administrative access." />
+        <Panel className="p-6 text-sm text-amber-200 border-amber-700/50 bg-amber-950/20">
+          {accessDenied}
+        </Panel>
+      </div>
+    );
+  }
 
   if (!settings) {
     return <div className="h-64 rounded-xl bg-slate-800/30 animate-pulse" />;
@@ -121,7 +140,7 @@ export function SettingsPage() {
                 </label>
               </div>
               <p className="text-[11px] text-slate-400 bg-[#0A101D] border border-slate-800 rounded-lg p-3">
-                Switching to LIVE mode disables simulated LLM fallback and requires GEMINI_API_KEY configured on the server.
+                Switching to LIVE mode is blocked unless verified authentication, a live PostgreSQL + pgvector connection, and server-side GEMINI_API_KEY are all ready. Runtime mode switching is controlled by the server environment (APP_MODE).
               </p>
             </>
           )}
@@ -233,19 +252,30 @@ export function SettingsPage() {
           {tab === 'integrations' && integrations && (
             <div className="space-y-3">
               {([
-                ['Backend API', integrations.backend.label, integrations.backend.detail, integrations.backend.status === 'connected' ? 'success' : 'warning'],
-                ['Database & Vector Store', integrations.database.label, integrations.database.detail, integrations.database.status === 'connected' ? 'success' : 'warning'],
-                ['Embedding Service', integrations.embeddings.label, integrations.embeddings.detail, integrations.embeddings.status === 'gemini-ready' ? 'success' : 'warning'],
-                ['Gemini API (Server-Side)', integrations.gemini.label, integrations.gemini.detail, integrations.gemini.status === 'configured' ? 'success' : 'warning'],
-              ] as const).map(([name, label, detail, tone]) => (
-                <div key={name} className="rounded-lg bg-[#0A101D] border border-slate-800 p-3.5 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-100">{name}</span>
-                    <StateLabel label={label} tone={tone} />
+                ['Backend API', integrations.backend],
+                ['Authentication Provider', integrations.auth],
+                ['Database & Vector Store', integrations.database],
+                ['Embedding Service', integrations.embeddings],
+                ['Gemini API (Server-Side)', integrations.gemini],
+              ] as const).map(([name, check]) => {
+                const tone =
+                  check.status === 'connected'
+                    ? 'success'
+                    : check.status === 'configured'
+                      ? 'info'
+                      : check.status === 'unavailable' || check.status === 'degraded'
+                        ? 'danger'
+                        : 'warning';
+                return (
+                  <div key={name} className="rounded-lg bg-[#0A101D] border border-slate-800 p-3.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-100">{name}</span>
+                      <StateLabel label={check.label} tone={tone} />
+                    </div>
+                    <p className="text-slate-400">{check.detail}</p>
                   </div>
-                  <p className="text-slate-400">{detail}</p>
-                </div>
-              ))}
+                );
+              })}
               <p className="text-[11px] text-slate-500 pt-1">
                 Production API keys are never entered or stored in the browser. Configure secrets in the server runtime environment.
               </p>
@@ -253,10 +283,15 @@ export function SettingsPage() {
           )}
 
           {tab !== 'integrations' && (
-            <div className="pt-2 border-t border-slate-800 flex justify-end">
+            <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-3">
+              {!isAdmin ? (
+                <span className="text-[11px] text-amber-300">
+                  Read-only: only Platform Administrators can modify global settings.
+                </span>
+              ) : <span />}
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || !isAdmin}
                 className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />

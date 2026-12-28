@@ -9,6 +9,14 @@ import {
   scanPii,
   sanitizeFileName,
   isAuthorizedForDocument,
+  hasPermission,
+  canAccessConversation,
+  canManageDocument,
+  canModifySettings,
+  canViewAuditLogs,
+  canViewObservability,
+  canViewGovernance,
+  stripRawDocumentText,
   SlidingWindowRateLimiter,
   sanitizeMetadataForLog,
 } from './security';
@@ -17,13 +25,17 @@ import {
   buildDemoEmbeddingVector,
   cosineSimilarity,
   EnterpriseHybridRetriever,
+  CosineVectorRetriever,
+  DEMO_EMBEDDING_MODEL,
+  DEMO_EMBEDDING_DIMENSIONS,
+  LIVE_EMBEDDING_MODEL,
 } from './retrieval';
 import {
   computeHeuristicEvaluationMetrics,
   estimateApiCostUsd,
 } from './evaluation';
 import { UploadDocumentSchema, isSafeHttpUrl } from '../../shared/validation';
-import type { DocumentChunk, User } from '../../shared/types';
+import type { DocumentChunk, DocumentRecord, User } from '../../shared/types';
 
 const adminUser: User = {
   id: 'u-admin',
@@ -195,4 +207,160 @@ test('validation rejects oversized uploads and unsafe URLs', () => {
   assert.equal(bad.success, false);
   assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
   assert.equal(isSafeHttpUrl('https://cloud.google.com'), true);
+});
+
+test('RBAC permission helpers and ownership rules enforce least privilege', () => {
+  assert.equal(hasPermission(adminUser, 'settings:write'), true);
+  assert.equal(canModifySettings(adminUser), true);
+  assert.equal(canViewAuditLogs(adminUser), true);
+  assert.equal(canViewObservability(adminUser), true);
+  assert.equal(canViewGovernance(adminUser), true);
+
+  assert.equal(canModifySettings(deptUser), false);
+  assert.equal(canViewAuditLogs(deptUser), false);
+  assert.equal(canViewObservability(deptUser), false);
+  assert.equal(canViewGovernance(deptUser), false);
+  assert.equal(canManageDocument(deptUser, 'Human Resources', 'Internal'), false);
+
+  assert.equal(canAccessConversation(deptUser, { ownerId: deptUser.id }), true);
+  assert.equal(canAccessConversation(deptUser, { ownerId: 'someone-else' }), false);
+  assert.equal(canAccessConversation(adminUser, { ownerId: 'someone-else' }), true);
+});
+
+test('stripRawDocumentText omits rawText without dropping metadata fields', () => {
+  const doc = {
+    id: 'd-1',
+    knowledgeBaseId: 'kb-1',
+    title: 'Doc',
+    description: 'Desc',
+    fileName: 'doc.md',
+    fileType: 'md',
+    fileSizeBytes: 120,
+    department: 'Human Resources',
+    classification: 'Internal',
+    category: 'Policy',
+    owner: 'owner@apex.example',
+    tags: ['hr'],
+    version: '1.0',
+    sourceReference: 'HR-01',
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    contentPreview: 'Sensitive raw...',
+    uploadTimestamp: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    pipeline: [],
+    isDemoData: true,
+    rawText: 'Sensitive raw body content',
+  } satisfies DocumentRecord;
+
+  const stripped = stripRawDocumentText(doc);
+  assert.equal('rawText' in stripped, false);
+  assert.equal(stripped.title, 'Doc');
+});
+
+test('EnterpriseHybridRetriever refuses missing query vector in LIVE mode without silent demo fallback', () => {
+  const chunks: DocumentChunk[] = [
+    {
+      id: 'c-live',
+      documentId: 'd-live',
+      knowledgeBaseId: 'kb-it',
+      documentTitle: 'Live Guide',
+      department: 'Information Technology',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: 'IT-01',
+      chunkIndex: 0,
+      text: 'Configure SSO with OIDC token verification.',
+      tokenEstimate: 10,
+      embedding: [1, 0, 0, 0],
+      embeddingSource: LIVE_EMBEDDING_MODEL,
+      embeddingModel: LIVE_EMBEDDING_MODEL,
+      embeddingDimensions: 4,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  const retriever = new EnterpriseHybridRetriever();
+  assert.throws(
+    () =>
+      retriever.retrieveWithMeta(
+        'SSO OIDC',
+        null,
+        chunks,
+        { mode: 'hybrid', topK: 5, similarityThreshold: 0.05, hybridWeight: 0.5, maxContextChars: 4000, rerankEnabled: true },
+        adminUser,
+        { mode: 'LIVE', allowDemoEmbeddings: false },
+      ),
+    (err: Error & { code?: string; status?: number }) => err.code === 'EMBEDDING_UNAVAILABLE' && err.status === 503,
+  );
+});
+
+test('CosineVectorRetriever skips chunks with incompatible embedding models or dimensions', () => {
+  const vectorRetriever = new CosineVectorRetriever();
+  const demoVec = buildDemoEmbeddingVector('zero trust security');
+  const mixedChunks: DocumentChunk[] = [
+    {
+      id: 'c-demo',
+      documentId: 'd1',
+      knowledgeBaseId: 'kb-1',
+      documentTitle: 'Demo Chunk',
+      department: 'Information Technology',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: 'IT-1',
+      chunkIndex: 0,
+      text: 'demo text',
+      tokenEstimate: 5,
+      embedding: demoVec,
+      embeddingSource: DEMO_EMBEDDING_MODEL,
+      embeddingModel: DEMO_EMBEDDING_MODEL,
+      embeddingDimensions: DEMO_EMBEDDING_DIMENSIONS,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'c-live-good',
+      documentId: 'd2',
+      knowledgeBaseId: 'kb-1',
+      documentTitle: 'Live Match Chunk',
+      department: 'Information Technology',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: 'IT-2',
+      chunkIndex: 0,
+      text: 'live text',
+      tokenEstimate: 5,
+      embedding: [0, 1, 0, 0],
+      embeddingSource: LIVE_EMBEDDING_MODEL,
+      embeddingModel: LIVE_EMBEDDING_MODEL,
+      embeddingDimensions: 4,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'c-live-wrong-dim',
+      documentId: 'd3',
+      knowledgeBaseId: 'kb-1',
+      documentTitle: 'Wrong Dim Chunk',
+      department: 'Information Technology',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: 'IT-3',
+      chunkIndex: 0,
+      text: 'wrong dim text',
+      tokenEstimate: 5,
+      embedding: [0, 1],
+      embeddingSource: LIVE_EMBEDDING_MODEL,
+      embeddingModel: LIVE_EMBEDDING_MODEL,
+      embeddingDimensions: 2,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  const out = vectorRetriever.retrieve([0, 1, 0, 0], mixedChunks, 10, {
+    expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+    expectedDimensions: 4,
+  });
+  assert.equal(out.incompatibleChunksSkipped, 2);
+  assert.equal(out.results.length, 1);
+  assert.equal(out.results[0].documentTitle, 'Live Match Chunk');
 });

@@ -71,6 +71,7 @@ export const SearchRequestSchema = z.object({
   fileTypes: z.array(FileTypeSchema).optional(),
   classifications: z.array(ClassificationSchema).optional(),
   updatedAfter: z.string().optional(),
+  allowLexicalFallback: z.boolean().default(false),
 });
 
 export const ChatQuerySchema = z.object({
@@ -81,6 +82,7 @@ export const ChatQuerySchema = z.object({
   model: z.string().trim().min(2).max(60).default('gemini-helium'),
   searchMode: z.enum(['hybrid', 'keyword', 'vector']).default('hybrid'),
   topK: z.number().int().min(1).max(12).default(5),
+  allowLexicalFallback: z.boolean().default(false),
 });
 
 export const AgentRunSchema = z.object({

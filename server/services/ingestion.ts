@@ -1,10 +1,13 @@
 /**
- * Document ingestion pipeline service.
- * Truly parses TXT, MD, CSV, and JSON. Honestly marks binary PDF/DOCX as unsupported
- * instead of simulating successful ingestion.
+ * Document ingestion & re-indexing pipeline service.
+ * Truly parses TXT, MD, CSV, and JSON. Honestly marks binary PDF/DOCX as unsupported.
+ * Strictly respects DEMO vs LIVE mode:
+ * - LIVE mode requires real Gemini Embedding 2 vectors and NEVER falls back to demo embeddings.
+ * - Re-indexing is atomic: new embeddings are generated before replacing existing chunks.
  */
 import crypto from 'node:crypto';
 import type {
+  AppMode,
   DataClassification,
   Department,
   DocumentChunk,
@@ -20,12 +23,22 @@ import {
   scanPromptInjection,
 } from '../core/security';
 import {
+  DEMO_EMBEDDING_DIMENSIONS,
+  DEMO_EMBEDDING_MODEL,
+  LIVE_EMBEDDING_MODEL,
   buildDemoEmbeddingVector,
   chunkText,
   normalizeText,
 } from '../core/retrieval';
 import { embedTextsWithGemini, isGeminiConfigured } from './gemini';
-import { repo } from './repository';
+import type { KnowledgeRepository } from './repository';
+
+export interface IngestionServiceDeps {
+  repository: KnowledgeRepository;
+  getMode: () => AppMode;
+  isGeminiAvailable?: () => boolean;
+  embedTexts?: (texts: string[]) => Promise<number[][]>;
+}
 
 export interface IngestInput {
   knowledgeBaseId: string;
@@ -40,6 +53,13 @@ export interface IngestInput {
   fileSizeBytes: number;
   content: string;
   user: User;
+}
+
+function makeServiceError(message: string, code: string, status: number): Error & { code: string; status: number } {
+  const err = new Error(message) as Error & { code: string; status: number };
+  err.code = code;
+  err.status = status;
+  return err;
 }
 
 function parseContentToText(ext: DocumentFileType, content: string): string {
@@ -65,13 +85,80 @@ function parseContentToText(ext: DocumentFileType, content: string): string {
   return normalizeText(content);
 }
 
-export async function ingestDocument(input: IngestInput): Promise<DocumentRecord> {
+async function generateChunkEmbeddings(
+  texts: string[],
+  deps: IngestionServiceDeps,
+): Promise<{
+  vectors: number[][];
+  embeddingSource: DocumentChunk['embeddingSource'];
+  embeddingModel: string;
+  embeddingDimensions: number;
+}> {
+  const mode = deps.getMode();
+  if (mode === 'DEMO') {
+    const vectors = texts.map((t) => buildDemoEmbeddingVector(t, DEMO_EMBEDDING_DIMENSIONS));
+    return {
+      vectors,
+      embeddingSource: 'deterministic-demo-hash',
+      embeddingModel: DEMO_EMBEDDING_MODEL,
+      embeddingDimensions: DEMO_EMBEDDING_DIMENSIONS,
+    };
+  }
+
+  // LIVE mode: strictly fail closed when Gemini is missing or fails.
+  const geminiReady = (deps.isGeminiAvailable ?? isGeminiConfigured)();
+  if (!geminiReady) {
+    throw makeServiceError(
+      'LIVE mode document ingestion requires GEMINI_API_KEY configured on the server for gemini-embedding-2.',
+      'GEMINI_KEY_MISSING',
+      503,
+    );
+  }
+
+  const embedFn = deps.embedTexts ?? embedTextsWithGemini;
+  const vectors = await embedFn(texts);
+  if (vectors.length !== texts.length) {
+    throw makeServiceError(
+      `Embedding count mismatch: expected ${texts.length}, received ${vectors.length}.`,
+      'EMBEDDING_INVALID_RESPONSE',
+      502,
+    );
+  }
+  const dims = vectors[0]?.length ?? 0;
+  if (dims === 0) {
+    throw makeServiceError('Empty embedding vector returned in LIVE mode.', 'EMBEDDING_INVALID_RESPONSE', 502);
+  }
+  for (let i = 0; i < vectors.length; i += 1) {
+    if (!vectors[i] || vectors[i].length !== dims) {
+      throw makeServiceError(
+        `Inconsistent embedding dimensions in chunk ${i}.`,
+        'EMBEDDING_DIMENSION_MISMATCH',
+        502,
+      );
+    }
+  }
+
+  return {
+    vectors,
+    embeddingSource: 'gemini-embedding-2',
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: dims,
+  };
+}
+
+export async function ingestDocument(
+  input: IngestInput,
+  deps: IngestionServiceDeps,
+): Promise<DocumentRecord> {
+  const { repository } = deps;
+  const settings = repository.getSettings();
+  const mode = deps.getMode();
   const now = new Date().toISOString();
   const safeName = sanitizeFileName(input.fileName);
   const ext = extractFileExtension(safeName) as DocumentFileType;
   const id = `doc-${crypto.randomUUID().slice(0, 8)}`;
   const sourceRef = `DOC-${id.slice(-4).toUpperCase()}`;
-  const maxBytes = repo.settings.security.maxDocumentSizeMb * 1024 * 1024;
+  const maxBytes = settings.security.maxDocumentSizeMb * 1024 * 1024;
 
   const pipeline: IngestionStageRecord[] = [
     { stage: 'Upload', status: 'completed', detail: `Received ${safeName} (${input.fileSizeBytes} bytes).`, timestamp: now },
@@ -85,14 +172,13 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     { stage: 'Retrieval readiness', status: 'pending', detail: 'Finalizing search index.' },
   ];
 
-  // Validate size & extension
-  if (input.fileSizeBytes > maxBytes) {
-    pipeline[1] = {
-      ...pipeline[1],
-      status: 'failed',
-      detail: `File exceeds configured ${repo.settings.security.maxDocumentSizeMb} MB limit.`,
-      timestamp: now,
-    };
+  const saveFailed = (
+    stageIdx: number,
+    progress: number,
+    errorMessage: string,
+    fileType: DocumentFileType,
+  ): DocumentRecord => {
+    pipeline[stageIdx] = { ...pipeline[stageIdx], status: 'failed', detail: errorMessage, timestamp: now };
     const failedDoc: DocumentRecord = {
       id,
       knowledgeBaseId: input.knowledgeBaseId,
@@ -102,61 +188,25 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
       category: input.category,
       tags: input.tags,
       owner: input.owner,
+      ownerId: input.user.id,
       classification: input.classification,
-      fileType: (SUPPORTED_TEXT_FORMATS.includes(ext) ? ext : 'txt'),
+      fileType,
       fileName: safeName,
       fileSizeBytes: input.fileSizeBytes,
       version: 'v1.0',
       uploadTimestamp: now,
       updatedAt: now,
       processingStatus: 'Failed',
-      processingProgress: 18,
-      errorMessage: `File exceeds configured ${repo.settings.security.maxDocumentSizeMb} MB limit.`,
+      processingProgress: progress,
+      errorMessage,
       chunkCount: 0,
       sourceReference: sourceRef,
       contentPreview: '',
       pipeline,
-      isDemoData: repo.settings.general.appMode === 'DEMO',
+      isDemoData: mode === 'DEMO',
     };
-    repo.documents.unshift(failedDoc);
-    repo.recomputeKbCounts();
-    return failedDoc;
-  }
-
-  if (!SUPPORTED_TEXT_FORMATS.includes(ext)) {
-    const unsupportedMsg =
-      ext === 'pdf' || ext === 'docx'
-        ? `Binary ${ext.toUpperCase()} extraction is not implemented in this preview runtime. Upload TXT, MD, CSV, or JSON files instead.`
-        : `Unsupported file format ".${ext || 'unknown'}". Allowed formats: TXT, MD, CSV, JSON.`;
-    pipeline[1] = { ...pipeline[1], status: 'failed', detail: unsupportedMsg, timestamp: now };
-    const failedDoc: DocumentRecord = {
-      id,
-      knowledgeBaseId: input.knowledgeBaseId,
-      title: input.title,
-      description: input.description,
-      department: input.department,
-      category: input.category,
-      tags: input.tags,
-      owner: input.owner,
-      classification: input.classification,
-      fileType: ext === 'pdf' || ext === 'docx' ? ext : 'txt',
-      fileName: safeName,
-      fileSizeBytes: input.fileSizeBytes,
-      version: 'v1.0',
-      uploadTimestamp: now,
-      updatedAt: now,
-      processingStatus: 'Failed',
-      processingProgress: 20,
-      errorMessage: unsupportedMsg,
-      chunkCount: 0,
-      sourceReference: sourceRef,
-      contentPreview: '',
-      pipeline,
-      isDemoData: repo.settings.general.appMode === 'DEMO',
-    };
-    repo.documents.unshift(failedDoc);
-    repo.recomputeKbCounts();
-    repo.recordAudit({
+    repository.saveDocument(failedDoc);
+    repository.recordAudit({
       actor: input.user.email,
       actorRole: input.user.role,
       action: 'document.ingestion_rejected',
@@ -164,44 +214,32 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
       resourceId: id,
       severity: 'Low',
       outcome: 'Failed',
-      metadata: { fileName: safeName, reason: unsupportedMsg },
+      metadata: { fileName: safeName, mode },
     });
     return failedDoc;
+  };
+
+  if (input.fileSizeBytes > maxBytes) {
+    return saveFailed(
+      1,
+      18,
+      `File exceeds configured ${settings.security.maxDocumentSizeMb} MB limit.`,
+      SUPPORTED_TEXT_FORMATS.includes(ext) ? ext : 'txt',
+    );
+  }
+
+  if (!SUPPORTED_TEXT_FORMATS.includes(ext)) {
+    const unsupportedMsg =
+      ext === 'pdf' || ext === 'docx'
+        ? `Binary ${ext.toUpperCase()} extraction is not implemented in this preview runtime. Upload TXT, MD, CSV, or JSON files instead.`
+        : `Unsupported file format ".${ext || 'unknown'}". Allowed formats: TXT, MD, CSV, JSON.`;
+    return saveFailed(1, 20, unsupportedMsg, ext === 'pdf' || ext === 'docx' ? ext : 'txt');
   }
 
   pipeline[1] = { ...pipeline[1], status: 'completed', detail: `Accepted .${ext} within size limit.`, timestamp: now };
 
   if (!input.content || input.content.trim().length < 8) {
-    const errMsg = 'Document text content is empty or too short to index (minimum 8 characters).';
-    pipeline[2] = { ...pipeline[2], status: 'failed', detail: errMsg, timestamp: now };
-    const failedDoc: DocumentRecord = {
-      id,
-      knowledgeBaseId: input.knowledgeBaseId,
-      title: input.title,
-      description: input.description,
-      department: input.department,
-      category: input.category,
-      tags: input.tags,
-      owner: input.owner,
-      classification: input.classification,
-      fileType: ext,
-      fileName: safeName,
-      fileSizeBytes: input.fileSizeBytes,
-      version: 'v1.0',
-      uploadTimestamp: now,
-      updatedAt: now,
-      processingStatus: 'Failed',
-      processingProgress: 28,
-      errorMessage: errMsg,
-      chunkCount: 0,
-      sourceReference: sourceRef,
-      contentPreview: '',
-      pipeline,
-      isDemoData: repo.settings.general.appMode === 'DEMO',
-    };
-    repo.documents.unshift(failedDoc);
-    repo.recomputeKbCounts();
-    return failedDoc;
+    return saveFailed(2, 28, 'Document text content is empty or too short to index (minimum 8 characters).', ext);
   }
 
   let normalized = '';
@@ -209,41 +247,12 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     normalized = parseContentToText(ext, input.content);
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Text extraction failed.';
-    pipeline[2] = { ...pipeline[2], status: 'failed', detail: errMsg, timestamp: now };
-    const failedDoc: DocumentRecord = {
-      id,
-      knowledgeBaseId: input.knowledgeBaseId,
-      title: input.title,
-      description: input.description,
-      department: input.department,
-      category: input.category,
-      tags: input.tags,
-      owner: input.owner,
-      classification: input.classification,
-      fileType: ext,
-      fileName: safeName,
-      fileSizeBytes: input.fileSizeBytes,
-      version: 'v1.0',
-      uploadTimestamp: now,
-      updatedAt: now,
-      processingStatus: 'Failed',
-      processingProgress: 30,
-      errorMessage: errMsg,
-      chunkCount: 0,
-      sourceReference: sourceRef,
-      contentPreview: '',
-      pipeline,
-      isDemoData: repo.settings.general.appMode === 'DEMO',
-    };
-    repo.documents.unshift(failedDoc);
-    repo.recomputeKbCounts();
-    return failedDoc;
+    return saveFailed(2, 30, errMsg, ext);
   }
 
-  // Flag potential indirect prompt injection embedded inside document text
   const injectionScan = scanPromptInjection(normalized);
   if (injectionScan.flagged) {
-    repo.governanceFindings.unshift({
+    repository.saveGovernanceFinding({
       id: `gov-${crypto.randomUUID().slice(0, 6)}`,
       title: `Potential embedded prompt injection in ${input.title}`,
       area: 'Prompt injection',
@@ -255,61 +264,53 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
       owner: input.user.name,
       detectedAt: now,
       updatedAt: now,
-      isDemoData: repo.settings.general.appMode === 'DEMO',
+      isDemoData: mode === 'DEMO',
     });
   }
 
   pipeline[2] = { ...pipeline[2], status: 'completed', detail: `Extracted ${normalized.length} characters from .${ext}.`, timestamp: now };
   pipeline[3] = { ...pipeline[3], status: 'completed', detail: 'Whitespace and heading boundaries normalized.', timestamp: now };
 
-  const drafts = chunkText(normalized, repo.settings.retrieval.chunkSize, repo.settings.retrieval.chunkOverlap);
-  pipeline[4] = { ...pipeline[4], status: 'completed', detail: `Created ${drafts.length} chunks (size ${repo.settings.retrieval.chunkSize}, overlap ${repo.settings.retrieval.chunkOverlap}).`, timestamp: now };
+  const drafts = chunkText(normalized, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
+  pipeline[4] = {
+    ...pipeline[4],
+    status: 'completed',
+    detail: `Created ${drafts.length} chunks (size ${settings.retrieval.chunkSize}, overlap ${settings.retrieval.chunkOverlap}).`,
+    timestamp: now,
+  };
 
-  let embeddingSource: DocumentChunk['embeddingSource'] = 'deterministic-demo-hash';
-  let vectors: number[][] = [];
-  const shouldUseLiveEmbeddings = repo.settings.general.appMode === 'LIVE' && isGeminiConfigured();
-
-  if (shouldUseLiveEmbeddings) {
-    try {
-      vectors = await embedTextsWithGemini(drafts.map((d) => `${input.title} ${d.section ?? ''} ${d.text}`));
-      embeddingSource = 'gemini-embedding-2';
-      pipeline[5] = { ...pipeline[5], status: 'completed', detail: `Generated ${vectors.length} Gemini Embedding 2 vectors.`, timestamp: now };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini embedding call failed';
-      pipeline[5] = { ...pipeline[5], status: 'failed', detail: `LIVE mode embedding failed: ${msg}`, timestamp: now };
-      const failedDoc: DocumentRecord = {
-        id,
-        knowledgeBaseId: input.knowledgeBaseId,
-        title: input.title,
-        description: input.description,
-        department: input.department,
-        category: input.category,
-        tags: input.tags,
-        owner: input.owner,
-        classification: input.classification,
-        fileType: ext,
-        fileName: safeName,
-        fileSizeBytes: input.fileSizeBytes,
-        version: 'v1.0',
-        uploadTimestamp: now,
-        updatedAt: now,
-        processingStatus: 'Failed',
-        processingProgress: 65,
-        errorMessage: `LIVE mode embedding failed: ${msg}`,
-        chunkCount: 0,
-        sourceReference: sourceRef,
-        contentPreview: normalized.slice(0, 420),
-        rawText: normalized,
-        pipeline,
-        isDemoData: false,
-      };
-      repo.documents.unshift(failedDoc);
-      return failedDoc;
-    }
-  } else {
-    vectors = drafts.map((d) => buildDemoEmbeddingVector(`${input.title} ${d.section ?? ''} ${d.text}`));
-    pipeline[5] = { ...pipeline[5], status: 'completed', detail: 'Generated deterministic demo vectors (non-Gemini fallback).', timestamp: now };
+  // In LIVE mode, let missing-key / upstream embedding errors propagate cleanly (503 / 502)
+  // rather than silently creating demo vectors.
+  const embeddingTexts = drafts.map((d) => `${input.title} ${d.section ?? ''} ${d.text}`);
+  let embedded: Awaited<ReturnType<typeof generateChunkEmbeddings>>;
+  try {
+    embedded = await generateChunkEmbeddings(embeddingTexts, deps);
+  } catch (err) {
+    const status = (err as { status?: number }).status ?? 502;
+    const code = (err as { code?: string }).code ?? 'EMBEDDING_ERROR';
+    const message = err instanceof Error ? err.message : 'Embedding generation failed.';
+    repository.recordAudit({
+      actor: input.user.email,
+      actorRole: input.user.role,
+      action: 'document.embedding_failed',
+      resourceType: 'Document',
+      resourceId: id,
+      severity: 'High',
+      outcome: 'Failed',
+      metadata: { fileName: safeName, mode, errorCode: code },
+    });
+    throw makeServiceError(message, code, status);
   }
+
+  pipeline[5] = {
+    ...pipeline[5],
+    status: 'completed',
+    detail:
+      embedded.embeddingSource === LIVE_EMBEDDING_MODEL
+        ? `Generated ${embedded.vectors.length} ${LIVE_EMBEDDING_MODEL} vectors (${embedded.embeddingDimensions} dims).`
+        : `Generated ${embedded.vectors.length} deterministic demo vectors (${embedded.embeddingDimensions} dims, DEMO mode only).`,
+    timestamp: now,
+  };
 
   const newChunks: DocumentChunk[] = drafts.map((d, idx) => ({
     id: `${id}-chunk-${d.chunkIndex}`,
@@ -325,12 +326,13 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     chunkIndex: d.chunkIndex,
     text: d.text,
     tokenEstimate: d.tokenEstimate,
-    embedding: vectors[idx] ?? buildDemoEmbeddingVector(d.text),
-    embeddingSource,
+    embedding: embedded.vectors[idx],
+    embeddingSource: embedded.embeddingSource,
+    embeddingModel: embedded.embeddingModel,
+    embeddingDimensions: embedded.embeddingDimensions,
     updatedAt: now,
   }));
 
-  repo.chunks.push(...newChunks);
   pipeline[6] = { ...pipeline[6], status: 'completed', detail: `Indexed ${newChunks.length} chunks in repository.`, timestamp: now };
   pipeline[7] = { ...pipeline[7], status: 'completed', detail: `Stored ${input.department} · ${input.classification} metadata.`, timestamp: now };
   pipeline[8] = { ...pipeline[8], status: 'completed', detail: 'Document ready for authorized retrieval.', timestamp: now };
@@ -344,6 +346,7 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     category: input.category,
     tags: input.tags,
     owner: input.owner,
+    ownerId: input.user.id,
     classification: input.classification,
     fileType: ext,
     fileName: safeName,
@@ -354,17 +357,18 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     processingStatus: 'Indexed',
     processingProgress: 100,
     chunkCount: newChunks.length,
+    embeddingModel: embedded.embeddingModel,
+    embeddingDimensions: embedded.embeddingDimensions,
     sourceReference: sourceRef,
     contentPreview: normalized.slice(0, 420),
     rawText: normalized,
     pipeline,
-    isDemoData: repo.settings.general.appMode === 'DEMO',
+    isDemoData: mode === 'DEMO',
   };
 
-  repo.documents.unshift(doc);
-  repo.recomputeKbCounts();
+  repository.saveDocumentAndChunks(doc, newChunks);
 
-  repo.recordAudit({
+  repository.recordAudit({
     actor: input.user.email,
     actorRole: input.user.role,
     action: 'document.indexed',
@@ -375,22 +379,35 @@ export async function ingestDocument(input: IngestInput): Promise<DocumentRecord
     metadata: {
       fileName: safeName,
       chunks: newChunks.length,
-      embeddingSource,
+      embeddingModel: embedded.embeddingModel,
+      embeddingDimensions: embedded.embeddingDimensions,
       injectionFlagged: injectionScan.flagged,
+      mode,
     },
   });
 
   return doc;
 }
 
-export async function reindexDocument(docId: string, user: User): Promise<DocumentRecord | null> {
-  const existing = repo.documents.find((d) => d.id === docId);
+export async function reindexDocument(
+  docId: string,
+  user: User,
+  deps: IngestionServiceDeps,
+): Promise<DocumentRecord | null> {
+  const { repository } = deps;
+  const existing = repository.getDocumentById(docId);
   if (!existing || !existing.rawText) return null;
 
+  const settings = repository.getSettings();
+  const mode = deps.getMode();
   const now = new Date().toISOString();
-  repo.chunks = repo.chunks.filter((c) => c.documentId !== docId);
-  const drafts = chunkText(existing.rawText, repo.settings.retrieval.chunkSize, repo.settings.retrieval.chunkOverlap);
-  const newChunks: DocumentChunk[] = drafts.map((d) => ({
+  const drafts = chunkText(existing.rawText, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
+  const embeddingTexts = drafts.map((d) => `${existing.title} ${d.section ?? ''} ${d.text}`);
+
+  // Generate new embeddings BEFORE touching existing chunks (atomic swap).
+  const embedded = await generateChunkEmbeddings(embeddingTexts, deps);
+
+  const newChunks: DocumentChunk[] = drafts.map((d, idx) => ({
     id: `${existing.id}-chunk-${d.chunkIndex}`,
     documentId: existing.id,
     knowledgeBaseId: existing.knowledgeBaseId,
@@ -404,28 +421,42 @@ export async function reindexDocument(docId: string, user: User): Promise<Docume
     chunkIndex: d.chunkIndex,
     text: d.text,
     tokenEstimate: d.tokenEstimate,
-    embedding: buildDemoEmbeddingVector(`${existing.title} ${d.section ?? ''} ${d.text}`),
-    embeddingSource: 'deterministic-demo-hash',
+    embedding: embedded.vectors[idx],
+    embeddingSource: embedded.embeddingSource,
+    embeddingModel: embedded.embeddingModel,
+    embeddingDimensions: embedded.embeddingDimensions,
     updatedAt: now,
   }));
 
-  repo.chunks.push(...newChunks);
-  existing.chunkCount = newChunks.length;
-  existing.updatedAt = now;
-  existing.processingStatus = 'Indexed';
-  existing.processingProgress = 100;
-  repo.recomputeKbCounts();
+  repository.replaceDocumentChunks(existing.id, newChunks);
 
-  repo.recordAudit({
+  const updated: DocumentRecord = {
+    ...existing,
+    chunkCount: newChunks.length,
+    embeddingModel: embedded.embeddingModel,
+    embeddingDimensions: embedded.embeddingDimensions,
+    updatedAt: now,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    errorMessage: undefined,
+  };
+  repository.saveDocument(updated);
+
+  repository.recordAudit({
     actor: user.email,
     actorRole: user.role,
     action: 'document.reindexed',
     resourceType: 'Document',
-    resourceId: existing.id,
+    resourceId: updated.id,
     severity: 'Informational',
     outcome: 'Success',
-    metadata: { chunks: newChunks.length },
+    metadata: {
+      chunks: newChunks.length,
+      embeddingModel: embedded.embeddingModel,
+      embeddingDimensions: embedded.embeddingDimensions,
+      mode,
+    },
   });
 
-  return existing;
+  return updated;
 }

@@ -5,6 +5,8 @@
 
 export type AppMode = 'DEMO' | 'LIVE';
 
+export type AuthMode = 'demo-simulated' | 'live-verified';
+
 export type UserRole =
   | 'Platform Administrator'
   | 'Knowledge Manager'
@@ -70,6 +72,16 @@ export type AgentStatus =
 
 export type AuditOutcome = 'Success' | 'Denied' | 'Failed' | 'Pending';
 
+export type EmbeddingSource = 'gemini-embedding-2' | 'deterministic-demo-hash';
+
+export type IntegrationState =
+  | 'connected'
+  | 'configured'
+  | 'degraded'
+  | 'unavailable'
+  | 'demo-local'
+  | 'unconfigured';
+
 export interface User {
   id: string;
   name: string;
@@ -88,9 +100,11 @@ export interface KnowledgeBase {
   department: Department;
   classification: DataClassification;
   owner: string;
+  ownerId?: string;
   documentCount: number;
   chunkCount: number;
   embeddingModel: string;
+  embeddingDimensions?: number;
   vectorBackend: 'demo-local' | 'pgvector';
   createdAt: string;
   updatedAt: string;
@@ -122,6 +136,7 @@ export interface DocumentRecord {
   category: string;
   tags: string[];
   owner: string;
+  ownerId?: string;
   classification: DataClassification;
   fileType: DocumentFileType;
   fileName: string;
@@ -133,6 +148,8 @@ export interface DocumentRecord {
   processingProgress: number;
   errorMessage?: string;
   chunkCount: number;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
   sourceReference: string;
   contentPreview: string;
   rawText?: string;
@@ -155,7 +172,9 @@ export interface DocumentChunk {
   text: string;
   tokenEstimate: number;
   embedding?: number[];
-  embeddingSource: 'gemini-embedding-2' | 'deterministic-demo-hash';
+  embeddingSource: EmbeddingSource;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
   updatedAt: string;
 }
 
@@ -171,6 +190,7 @@ export interface RetrievalParams {
   fileTypes?: DocumentFileType[];
   classifications?: DataClassification[];
   updatedAfter?: string;
+  allowLexicalFallback?: boolean;
 }
 
 export interface RetrievalResult {
@@ -192,7 +212,22 @@ export interface RetrievalResult {
   vectorScore?: number;
   rerankScore?: number;
   scoreMethod: 'gemini-embedding-cosine' | 'bm25-lexical' | 'hybrid-demo-tfidf-hash' | 'hybrid-gemini-bm25';
+  embeddingModel?: string;
+  embeddingDimensions?: number;
   isSimulatedVector: boolean;
+}
+
+export interface RetrievalMetadata {
+  modeRequested: SearchMode;
+  modeExecuted: SearchMode;
+  embeddingModelUsed: string | null;
+  embeddingDimensions: number | null;
+  isSimulatedVector: boolean;
+  lexicalFallbackUsed: boolean;
+  fallbackReason?: string;
+  chunksConsidered: number;
+  authorizedChunks: number;
+  incompatibleChunksSkipped: number;
 }
 
 export interface Citation {
@@ -217,11 +252,16 @@ export interface ChatMessage {
   citations?: Citation[];
   retrievalDetails?: {
     mode: SearchMode;
+    modeExecuted?: SearchMode;
     chunksConsidered: number;
     chunksUsed: number;
+    incompatibleChunksSkipped?: number;
     retrievalLatencyMs: number;
     generationLatencyMs: number;
     modelUsed: string;
+    embeddingModelUsed?: string | null;
+    lexicalFallbackUsed?: boolean;
+    fallbackReason?: string;
     groundingStatus: 'grounded-live' | 'grounded-demo' | 'insufficient-evidence' | 'injection-blocked';
     securityFlags: string[];
     inputTokensEstimated: number;
@@ -236,6 +276,7 @@ export interface ChatMessage {
 export interface Conversation {
   id: string;
   title: string;
+  ownerId: string;
   knowledgeBaseId: string;
   departmentFilter: Department | 'All';
   model: string;
@@ -293,6 +334,8 @@ export interface AgentExecution {
   id: string;
   agentId: AgentId;
   agentName: string;
+  ownerId: string;
+  department?: Department;
   objective: string;
   targetDocumentId?: string;
   status: AgentStatus;
@@ -324,6 +367,7 @@ export interface EvaluationDataset {
   id: string;
   name: string;
   description: string;
+  ownerId?: string;
   knowledgeBaseId: string;
   testCases: EvaluationTestCase[];
   createdAt: string;
@@ -357,6 +401,7 @@ export interface EvaluationRun {
   id: string;
   datasetId: string;
   datasetName: string;
+  ownerId?: string;
   model: string;
   evaluationMethod: 'heuristic-lexical-overlap' | 'gemini-assisted-with-heuristics';
   passThreshold: number;
@@ -493,11 +538,27 @@ export interface ApplicationSettings {
   };
 }
 
+export interface IntegrationCheck {
+  status: IntegrationState;
+  label: string;
+  detail: string;
+}
+
 export interface IntegrationStatus {
-  backend: { status: 'connected' | 'degraded'; label: string; detail: string };
-  database: { status: 'demo-local' | 'connected' | 'unconfigured'; label: string; detail: string };
-  embeddings: { status: 'gemini-ready' | 'demo-hash' | 'unconfigured'; label: string; detail: string };
-  gemini: { status: 'configured' | 'missing-key'; label: string; detail: string };
+  backend: IntegrationCheck;
+  auth: IntegrationCheck;
+  database: IntegrationCheck;
+  embeddings: IntegrationCheck;
+  gemini: IntegrationCheck;
+}
+
+export interface SessionContext {
+  user: User;
+  appMode: AppMode;
+  authMode: AuthMode;
+  workspaceName: string;
+  allowDemoIdentitySwitch: boolean;
+  integrations: IntegrationStatus;
 }
 
 export interface OverviewDashboardData {

@@ -19,10 +19,17 @@ export function AuditLogsPage() {
   const [severity, setSeverity] = useState('All');
   const [outcome, setOutcome] = useState('All');
   const [selected, setSelected] = useState<AuditEvent | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const load = async () => {
-    const res = await api.getAuditLogs({ q, resourceType, severity, outcome });
-    setLogs(res.logs);
+    setErrorMsg(null);
+    try {
+      const res = await api.getAuditLogs({ q, resourceType, severity, outcome });
+      setLogs(res.logs);
+    } catch (err) {
+      setLogs([]);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load audit logs.');
+    }
   };
 
   useEffect(() => {
@@ -44,6 +51,15 @@ export function AuditLogsPage() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  if (errorMsg) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Audit Logs" subtitle="Audit logs are restricted to Platform Administrators and Security Auditors." />
+        <Panel className="p-6 text-sm text-amber-200 border-amber-700/50 bg-amber-950/20">{errorMsg}</Panel>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

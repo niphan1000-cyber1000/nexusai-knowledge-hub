@@ -24,27 +24,49 @@ import type {
   OverviewDashboardData,
   RetrievalResult,
   SearchMode,
+  SessionContext,
   User,
 } from '../../shared/types';
 
-let activeUserId = 'user-admin';
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code: string,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+let activeDemoUserId = 'user-admin';
+let demoIdentityHeaderEnabled = true;
 
 export function setActiveSimulatedUserId(id: string) {
-  activeUserId = id;
+  activeDemoUserId = id;
 }
 
 export function getActiveSimulatedUserId(): string {
-  return activeUserId;
+  return activeDemoUserId;
+}
+
+export function setDemoIdentityHeaderEnabled(enabled: boolean) {
+  demoIdentityHeaderEnabled = enabled;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  // Simulated identity header is attached ONLY when operating in DEMO mode.
+  if (demoIdentityHeaderEnabled && activeDemoUserId) {
+    headers['X-Nexus-User-Id'] = activeDemoUserId;
+  }
+
   const res = await fetch(path, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Nexus-User-Id': activeUserId,
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
   const text = await res.text();
   let json: Record<string, unknown> = {};
@@ -52,19 +74,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       json = JSON.parse(text);
     } catch {
-      throw new Error(`Invalid JSON response (${res.status}).`);
+      throw new ApiError(`Invalid JSON response (${res.status}).`, res.status, 'INVALID_JSON');
     }
   }
   if (!res.ok) {
     const errObj = json.error as { message?: string; code?: string } | undefined;
-    throw new Error(errObj?.message || `Request failed (${res.status}).`);
+    throw new ApiError(
+      errObj?.message || `Request failed (${res.status}).`,
+      res.status,
+      errObj?.code || `HTTP_${res.status}`,
+    );
   }
   return json as T;
 }
 
 export const api = {
-  getUsers: () => request<{ users: User[]; note: string }>('/api/session/users'),
-  getHealth: () => request<{ status: string; integrations: IntegrationStatus }>('/api/health/ready'),
+  getUsers: () => request<{ users: User[]; note: string; isSimulatedCatalog?: boolean }>('/api/session/users'),
+  getSessionMe: () => request<SessionContext>('/api/session/me'),
+  getHealth: () => request<{ status: string; mode: string; missingRequirements?: string[]; integrations: IntegrationStatus }>('/api/health/ready'),
   getOverview: () => request<OverviewDashboardData>('/api/dashboard/overview'),
 
   getKnowledgeBases: () => request<{ knowledgeBases: KnowledgeBase[] }>('/api/knowledge-bases'),
@@ -122,13 +149,20 @@ export const api = {
     departments?: Department[];
     fileTypes?: DocumentFileType[];
     classifications?: DataClassification[];
+    allowLexicalFallback?: boolean;
   }) =>
     request<{
       query: string;
       mode: SearchMode;
+      modeRequested?: SearchMode;
       latencyMs: number;
       totalMatches: number;
       isSimulatedVector: boolean;
+      embeddingModelUsed?: string | null;
+      embeddingDimensions?: number | null;
+      lexicalFallbackUsed?: boolean;
+      fallbackReason?: string;
+      incompatibleChunksSkipped?: number;
       results: RetrievalResult[];
     }>('/api/search', { method: 'POST', body: JSON.stringify(body) }),
 

@@ -1,12 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import type { AppMode, IntegrationStatus, User } from '../../shared/types';
-import { api, setActiveSimulatedUserId } from '../services/api';
+import type { AppMode, AuthMode, IntegrationStatus, User } from '../../shared/types';
+import { api, setActiveSimulatedUserId, setDemoIdentityHeaderEnabled } from '../services/api';
 
 interface AppContextValue {
   users: User[];
   currentUser: User | null;
   setCurrentUserById: (id: string) => void;
   appMode: AppMode;
+  authMode: AuthMode;
+  allowDemoIdentitySwitch: boolean;
   workspaceName: string;
   integrations: IntegrationStatus | null;
   refreshContext: () => Promise<void>;
@@ -21,7 +23,10 @@ const AppContext = createContext<AppContextValue | null>(null);
 export function AppProvider({ children }: { children: ReactNode }) {
   const [users, setUsers] = useState<User[]>([]);
   const [currentUserId, setCurrentUserId] = useState<string>('user-admin');
+  const [verifiedUser, setVerifiedUser] = useState<User | null>(null);
   const [appMode, setAppMode] = useState<AppMode>('DEMO');
+  const [authMode, setAuthMode] = useState<AuthMode>('demo-simulated');
+  const [allowDemoIdentitySwitch, setAllowDemoIdentitySwitch] = useState<boolean>(true);
   const [workspaceName, setWorkspaceName] = useState<string>('Apex Global Technologies');
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [openAlertsCount, setOpenAlertsCount] = useState<number>(0);
@@ -37,19 +42,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshContext = useCallback(async () => {
     try {
-      const [uRes, sRes, gRes] = await Promise.all([
-        api.getUsers(),
-        api.getSettings(),
-        api.getGovernance(),
-      ]);
-      setUsers(uRes.users);
-      setAppMode(sRes.settings.general.appMode);
-      setWorkspaceName(sRes.settings.general.workspaceName);
-      setIntegrations(sRes.integrations);
-      setOpenAlertsCount(gRes.findings.filter((f) => f.status === 'Open' || f.status === 'In Remediation').length);
-      setPendingApprovalsCount(gRes.approvals.filter((a) => !a.decision).length);
+      const me = await api.getSessionMe();
+      setVerifiedUser(me.user);
+      setAppMode(me.appMode);
+      setAuthMode(me.authMode);
+      setAllowDemoIdentitySwitch(me.allowDemoIdentitySwitch);
+      setDemoIdentityHeaderEnabled(me.allowDemoIdentitySwitch);
+      setWorkspaceName(me.workspaceName);
+      setIntegrations(me.integrations);
+
+      if (me.allowDemoIdentitySwitch) {
+        try {
+          const uRes = await api.getUsers();
+          setUsers(uRes.users);
+        } catch {
+          setUsers([]);
+        }
+      } else {
+        setUsers([me.user]);
+      }
+
+      // Only query governance summary for roles authorized to read governance findings.
+      const canReadGov =
+        me.user.role === 'Platform Administrator' ||
+        me.user.role === 'Security Auditor' ||
+        me.user.role === 'AI Operator';
+      if (canReadGov) {
+        try {
+          const gRes = await api.getGovernance();
+          setOpenAlertsCount(gRes.findings.filter((f) => f.status === 'Open' || f.status === 'In Remediation').length);
+          setPendingApprovalsCount(gRes.approvals.filter((a) => !a.decision).length);
+        } catch {
+          setOpenAlertsCount(0);
+          setPendingApprovalsCount(0);
+        }
+      } else {
+        setOpenAlertsCount(0);
+        setPendingApprovalsCount(0);
+      }
     } catch {
-      // Keep UI responsive if initial health call lags
+      // Keep UI shell responsive if initial health call lags or LIVE auth is missing
     }
   }, []);
 
@@ -59,17 +91,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setCurrentUserById = useCallback(
     (id: string) => {
+      if (!allowDemoIdentitySwitch) {
+        showToast('Identity switching is disabled outside DEMO mode.', 'error');
+        return;
+      }
       setCurrentUserId(id);
       setActiveSimulatedUserId(id);
       const selected = users.find((u) => u.id === id);
       if (selected) {
-        showToast(`Switched simulated identity to ${selected.name} (${selected.role})`, 'info');
+        showToast(`Switched DEMO-only identity to ${selected.name} (${selected.role})`, 'info');
       }
+      void refreshContext();
     },
-    [users, showToast],
+    [allowDemoIdentitySwitch, users, showToast, refreshContext],
   );
 
-  const currentUser = users.find((u) => u.id === currentUserId) ?? users[0] ?? null;
+  const currentUser = allowDemoIdentitySwitch
+    ? (users.find((u) => u.id === currentUserId) ?? verifiedUser ?? null)
+    : verifiedUser;
 
   return (
     <AppContext.Provider
@@ -78,6 +117,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         currentUser,
         setCurrentUserById,
         appMode,
+        authMode,
+        allowDemoIdentitySwitch,
         workspaceName,
         integrations,
         refreshContext,

@@ -48,11 +48,20 @@ export function Layout({ children }: { children: ReactNode }) {
     currentUser,
     setCurrentUserById,
     appMode,
+    authMode,
+    allowDemoIdentitySwitch,
     workspaceName,
     integrations,
     openAlertsCount,
     pendingApprovalsCount,
   } = useAppContext();
+
+  const stateColor = (status?: string) => {
+    if (status === 'connected') return 'text-emerald-300 font-medium';
+    if (status === 'configured') return 'text-cyan-300 font-medium';
+    if (status === 'unavailable' || status === 'degraded') return 'text-rose-300 font-medium';
+    return 'text-amber-300 font-medium';
+  };
 
   const totalNotif = openAlertsCount + pendingApprovalsCount;
 
@@ -279,19 +288,23 @@ export function Layout({ children }: { children: ReactNode }) {
                   <dl className="mt-2.5 space-y-2">
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">Backend API</dt>
-                      <dd className="text-emerald-300 font-medium">{integrations?.backend.label ?? 'Checking...'}</dd>
+                      <dd className={stateColor(integrations?.backend.status)}>{integrations?.backend.label ?? 'Checking...'}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-400">Authentication</dt>
+                      <dd className={stateColor(integrations?.auth.status)}>{integrations?.auth.label ?? 'Checking...'}</dd>
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">Vector Store</dt>
-                      <dd className="text-amber-300 font-medium">{integrations?.database.label ?? 'Demo Local'}</dd>
+                      <dd className={stateColor(integrations?.database.status)}>{integrations?.database.label ?? 'Demo Local'}</dd>
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">Embeddings</dt>
-                      <dd className="text-cyan-300 font-medium">{integrations?.embeddings.label ?? 'Demo Hash'}</dd>
+                      <dd className={stateColor(integrations?.embeddings.status)}>{integrations?.embeddings.label ?? 'Demo Local'}</dd>
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-400">Gemini Service</dt>
-                      <dd className={integrations?.gemini.status === 'configured' ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+                      <dd className={stateColor(integrations?.gemini.status)}>
                         {integrations?.gemini.label ?? 'Checking...'}
                       </dd>
                     </div>
@@ -335,34 +348,48 @@ export function Layout({ children }: { children: ReactNode }) {
                   <div className="px-2.5 py-2 border-b border-slate-800">
                     <p className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
                       <UserCheck className="w-3.5 h-3.5 text-cyan-300" />
-                      Simulated Identity (Demo RBAC)
+                      {authMode === 'demo-simulated'
+                        ? 'DEMO-Only Simulated Identity'
+                        : 'Verified Session Identity'}
                     </p>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      Switch roles to verify backend authorization boundaries.
+                      {authMode === 'demo-simulated'
+                        ? 'Used strictly in DEMO mode to explore backend RBAC. Rejected in LIVE mode.'
+                        : 'Authenticated by the server verification provider.'}
                     </p>
                   </div>
-                  <div className="py-1 space-y-0.5">
-                    {users.map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => {
-                          setCurrentUserById(u.id);
-                          setUserMenuOpen(false);
-                        }}
-                        className={`w-full text-left px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
-                          u.id === currentUser?.id
-                            ? 'bg-cyan-500/15 text-cyan-100'
-                            : 'text-slate-300 hover:bg-slate-800/70'
-                        }`}
-                      >
-                        <div className="font-medium">{u.name}</div>
-                        <div className="text-[11px] text-slate-400">
-                          {u.role} · Max {u.maxClassification}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+                  {allowDemoIdentitySwitch ? (
+                    <div className="py-1 space-y-0.5">
+                      {users.map((u) => (
+                        <button
+                          key={u.id}
+                          type="button"
+                          onClick={() => {
+                            setCurrentUserById(u.id);
+                            setUserMenuOpen(false);
+                          }}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
+                            u.id === currentUser?.id
+                              ? 'bg-cyan-500/15 text-cyan-100'
+                              : 'text-slate-300 hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <div className="font-medium">{u.name}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {u.role} · Max {u.maxClassification}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="px-2.5 py-2 text-xs text-slate-300">
+                      <p className="font-medium">{currentUser?.name}</p>
+                      <p className="text-[11px] text-slate-400">{currentUser?.email}</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {currentUser?.role} · Max {currentUser?.maxClassification}
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

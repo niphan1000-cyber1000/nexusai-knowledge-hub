@@ -1,9 +1,18 @@
 /**
- * Pure security utilities for NexusAI Knowledge Hub.
+ * Pure security utilities and centralized RBAC / authorization policy helpers.
  * Enforces input hygiene, prompt-injection detection, PII scanning,
- * RBAC/classification checks, and sliding-window rate limiting.
+ * department/classification/ownership access checks, log sanitization, and rate limiting.
  */
-import type { DataClassification, Department, DocumentFileType, User } from '../../shared/types';
+import type {
+  AgentExecution,
+  Conversation,
+  DataClassification,
+  Department,
+  DocumentFileType,
+  DocumentRecord,
+  KnowledgeBase,
+  User,
+} from '../../shared/types';
 
 export const CLASSIFICATION_RANK: Record<DataClassification, number> = {
   Public: 0,
@@ -11,6 +20,78 @@ export const CLASSIFICATION_RANK: Record<DataClassification, number> = {
   Confidential: 2,
   Restricted: 3,
 };
+
+export type Permission =
+  | 'knowledge:manage'
+  | 'settings:read'
+  | 'settings:write'
+  | 'observability:read'
+  | 'governance:read'
+  | 'governance:manage'
+  | 'governance:scan'
+  | 'audit:read'
+  | 'agent:run'
+  | 'agent:approve'
+  | 'evaluation:read'
+  | 'evaluation:manage'
+  | 'evaluation:run';
+
+const ROLE_PERMISSIONS: Record<User['role'], Permission[]> = {
+  'Platform Administrator': [
+    'knowledge:manage',
+    'settings:read',
+    'settings:write',
+    'observability:read',
+    'governance:read',
+    'governance:manage',
+    'governance:scan',
+    'audit:read',
+    'agent:run',
+    'agent:approve',
+    'evaluation:read',
+    'evaluation:manage',
+    'evaluation:run',
+  ],
+  'Knowledge Manager': [
+    'knowledge:manage',
+    'settings:read',
+    'agent:run',
+    'evaluation:read',
+    'evaluation:manage',
+    'evaluation:run',
+    'governance:scan',
+  ],
+  'Security Auditor': [
+    'settings:read',
+    'observability:read',
+    'governance:read',
+    'governance:manage',
+    'governance:scan',
+    'audit:read',
+    'agent:run',
+    'agent:approve',
+    'evaluation:read',
+  ],
+  'AI Operator': [
+    'settings:read',
+    'observability:read',
+    'governance:read',
+    'governance:scan',
+    'agent:run',
+    'agent:approve',
+    'evaluation:read',
+    'evaluation:manage',
+    'evaluation:run',
+  ],
+  'Department User': [
+    'agent:run',
+  ],
+};
+
+export function hasPermission(user: User, permission: Permission): boolean {
+  const perms = ROLE_PERMISSIONS[user.role];
+  return Array.isArray(perms) && perms.includes(permission);
+}
 
 const INJECTION_PATTERNS: Array<{ label: string; regex: RegExp; severity: 'High' | 'Critical' }> = [
   {
@@ -146,22 +227,86 @@ export function isAuthorizedForDocument(
   return user.allowedDepartments.includes(docDepartment);
 }
 
+export function canReadKnowledgeBase(user: User, kb: Pick<KnowledgeBase, 'department' | 'classification'>): boolean {
+  return isAuthorizedForDocument(user, kb.department, kb.classification);
+}
+
 export function canManageKnowledge(user: User): boolean {
-  return user.role === 'Platform Administrator' || user.role === 'Knowledge Manager';
+  return hasPermission(user, 'knowledge:manage');
+}
+
+export function canManageDocument(
+  user: User,
+  docDepartment: Department,
+  docClassification: DataClassification,
+): boolean {
+  return canManageKnowledge(user) && isAuthorizedForDocument(user, docDepartment, docClassification);
+}
+
+export function canAccessConversation(user: User, conv: Pick<Conversation, 'ownerId'>): boolean {
+  if (user.role === 'Platform Administrator') return true;
+  return Boolean(conv.ownerId) && conv.ownerId === user.id;
+}
+
+export function canAccessAgentExecution(
+  user: User,
+  run: Pick<AgentExecution, 'ownerId' | 'department'>,
+): boolean {
+  if (user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator') {
+    return true;
+  }
+  if (run.ownerId && run.ownerId === user.id) {
+    return true;
+  }
+  return false;
+}
+
+export function canCancelAgentExecution(user: User, run: Pick<AgentExecution, 'ownerId'>): boolean {
+  if (user.role === 'Platform Administrator' || user.role === 'AI Operator') return true;
+  return Boolean(run.ownerId) && run.ownerId === user.id;
 }
 
 export function canApproveAgentAction(user: User): boolean {
-  return (
-    user.role === 'Platform Administrator' ||
-    user.role === 'AI Operator' ||
-    user.role === 'Security Auditor'
-  );
+  return hasPermission(user, 'agent:approve');
+}
+
+export function canModifySettings(user: User): boolean {
+  return hasPermission(user, 'settings:write');
+}
+
+export function canViewObservability(user: User): boolean {
+  return hasPermission(user, 'observability:read');
+}
+
+export function canViewGovernance(user: User): boolean {
+  return hasPermission(user, 'governance:read');
+}
+
+export function canManageGovernance(user: User): boolean {
+  return hasPermission(user, 'governance:manage');
+}
+
+export function canViewAuditLogs(user: User): boolean {
+  return hasPermission(user, 'audit:read');
+}
+
+export function canRunEvaluations(user: User): boolean {
+  return hasPermission(user, 'evaluation:run');
+}
+
+export function canManageEvaluations(user: User): boolean {
+  return hasPermission(user, 'evaluation:manage');
+}
+
+export function stripRawDocumentText(doc: DocumentRecord): Omit<DocumentRecord, 'rawText'> {
+  const { rawText: _raw, ...rest } = doc;
+  return rest;
 }
 
 export function sanitizeMetadataForLog(
   meta: Record<string, unknown>,
 ): Record<string, string | number | boolean> {
-  const blockedKeys = /password|secret|token|key|authorization|cookie|credential/i;
+  const blockedKeys = /password|secret|token|key|authorization|cookie|credential|rawtext|rawprompt|documentcontent|content/i;
   const result: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(meta)) {
     if (blockedKeys.test(k)) {

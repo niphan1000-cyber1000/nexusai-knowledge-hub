@@ -16,13 +16,30 @@ export function ObservabilityPage() {
   const [metrics, setMetrics] = useState<Awaited<ReturnType<typeof api.getObservabilityMetrics>> | null>(null);
   const [traces, setTraces] = useState<AIRequestTrace[]>([]);
   const [selectedTrace, setSelectedTrace] = useState<AIRequestTrace | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    void Promise.all([api.getObservabilityMetrics(), api.getTraces()]).then(([m, t]) => {
-      setMetrics(m);
-      setTraces(t.traces);
-    });
+    setErrorMsg(null);
+    void Promise.all([api.getObservabilityMetrics(), api.getTraces()])
+      .then(([m, t]) => {
+        setMetrics(m);
+        setTraces(t.traces);
+      })
+      .catch((err) => {
+        setMetrics(null);
+        setTraces([]);
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to load observability data.');
+      });
   }, []);
+
+  if (errorMsg) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="AI Observability" subtitle="Observability metrics and traces are restricted to authorized operations roles." />
+        <Panel className="p-6 text-sm text-amber-200 border-amber-700/50 bg-amber-950/20">{errorMsg}</Panel>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

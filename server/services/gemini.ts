@@ -5,6 +5,8 @@
  */
 import { GoogleGenAI } from '@google/genai';
 
+export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
+
 let cachedClient: GoogleGenAI | null = null;
 let cachedKey: string | undefined;
 
@@ -13,13 +15,17 @@ export function isGeminiConfigured(): boolean {
   return Boolean(key && key.length > 10 && key !== 'MY_GEMINI_API_KEY');
 }
 
+function makeGeminiError(message: string, code: string, status: number): Error & { code: string; status: number } {
+  const err = new Error(message) as Error & { code: string; status: number };
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
 function getClient(): GoogleGenAI {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key || key === 'MY_GEMINI_API_KEY') {
-    const err = new Error('GEMINI_API_KEY is not configured on the server.');
-    (err as Error & { code?: string; status?: number }).code = 'GEMINI_KEY_MISSING';
-    (err as Error & { code?: string; status?: number }).status = 503;
-    throw err;
+    throw makeGeminiError('GEMINI_API_KEY is not configured on the server.', 'GEMINI_KEY_MISSING', 503);
   }
   if (!cachedClient || cachedKey !== key) {
     cachedClient = new GoogleGenAI({
@@ -50,7 +56,6 @@ export async function generateGroundedResponse(params: {
   const allowedModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon']);
   const model = allowedModels.has(params.model) ? params.model : 'gemini-helium';
 
-  // Ensure thinking_level compatibility per model guidelines
   let thinkingLevel = params.thinkingLevel ?? 'low';
   if (model === 'gemini-4-neon' && thinkingLevel === 'minimal') {
     thinkingLevel = 'low';
@@ -77,11 +82,36 @@ export async function generateGroundedResponse(params: {
 }
 
 export async function embedTextsWithGemini(texts: string[]): Promise<number[][]> {
+  if (texts.length === 0) return [];
   const ai = getClient();
   const result = await ai.models.embedContent({
-    model: 'gemini-embedding-2',
+    model: GEMINI_EMBEDDING_MODEL,
     contents: texts,
   });
   const embeddings = result.embeddings ?? [];
-  return embeddings.map((e) => e.values ?? []);
+  if (embeddings.length !== texts.length) {
+    throw makeGeminiError(
+      `Gemini embedding response count mismatch: expected ${texts.length}, received ${embeddings.length}.`,
+      'EMBEDDING_INVALID_RESPONSE',
+      502,
+    );
+  }
+  const vectors = embeddings.map((e, idx) => {
+    const vals = e.values ?? [];
+    if (vals.length === 0) {
+      throw makeGeminiError(`Gemini returned an empty embedding vector for item ${idx}.`, 'EMBEDDING_INVALID_RESPONSE', 502);
+    }
+    return vals;
+  });
+  const expectedDim = vectors[0].length;
+  for (let i = 1; i < vectors.length; i += 1) {
+    if (vectors[i].length !== expectedDim) {
+      throw makeGeminiError(
+        `Inconsistent embedding dimensions returned by Gemini (${vectors[i].length} vs ${expectedDim}).`,
+        'EMBEDDING_DIMENSION_MISMATCH',
+        502,
+      );
+    }
+  }
+  return vectors;
 }

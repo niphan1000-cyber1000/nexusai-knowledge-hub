@@ -4,28 +4,32 @@
 
 NexusAI Knowledge Hub is an enterprise AI knowledge intelligence platform built with React, TypeScript, Tailwind CSS, Express.js, Zod, Recharts, and the server-side `@google/genai` SDK.
 
+## Operating Modes & Security Posture
+- **DEMO Mode (default):** Uses in-memory `DemoRepository` with fictional Apex Global Technologies seed data, deterministic 64-dim hash vectors (`deterministic-demo-hash`), and a **DEMO-only** simulated identity switcher (`X-Nexus-User-Id`). Missing or unknown identities return `401` and never default to Platform Administrator.
+- **LIVE Mode (fail-closed):** Strictly rejects `X-Nexus-User-Id`, refuses startup (or returns HTTP `503`) unless a verified `AuthProvider`, connected PostgreSQL repository, and `GEMINI_API_KEY` are configured, never seeds demo data, and requires real Gemini query/document embeddings (`gemini-embedding-2`) with model/dimension compatibility checks.
+
 ## Features
-- **Overview Dashboard**: 12 executive KPIs, 6 Recharts analytics views, and recent operational panels.
-- **Knowledge Base**: Create/delete knowledge bases, drag-and-drop upload (`.txt`, `.md`, `.csv`, `.json`), honest rejection of unsupported binary formats (`.pdf`, `.docx`), 9-stage ingestion pipeline inspector, re-indexing, and metadata views.
-- **AI Assistant (RAG)**: 3-pane workspace with conversation history, grounded Markdown answers, verifiable citations, retrieval pipeline trace, feedback, and prompt-injection protection.
-- **Semantic Search**: Hybrid, Keyword (BM25), and Vector search modes with tunable Top-K, threshold, hybrid weight, reranking, and snippet highlighting.
-- **AI Agents**: Bounded Knowledge Research, Document Analysis, IT Support, and Policy Compliance agents with tool allowlists, execution timelines, and human approval gates.
-- **Model Evaluation**: Dataset management, benchmark runner, exportable JSON datasets, and transparent heuristic metric breakdowns.
-- **AI Observability**: Request traces, stage waterfalls, token/cost estimates, and configurable pricing.
-- **AI Governance**: Interactive PII & prompt-injection scanner, risk findings register, and human approval log (explicitly disclaims regulatory certification).
-- **Audit Logs & Settings**: Filterable sanitized audit trail with CSV export and mode/model/retrieval/security configuration (no browser API key storage).
+- **Overview Dashboard**: Authorization-filtered KPIs, Recharts analytics (demo baselines only in DEMO mode), and recent activity.
+- **Knowledge Base**: Create/delete knowledge bases (RBAC + department/classification scoped), upload (`.txt`, `.md`, `.csv`, `.json`), honest rejection of binary `.pdf`/`.docx`, 9-stage ingestion pipeline inspector, atomic mode-aware re-indexing, and metadata views (list endpoints omit `rawText`).
+- **AI Assistant (RAG)**: 3-pane workspace with owner-scoped conversations, grounded Markdown answers, citations restricted strictly to retrieved authorized chunks, retrieval trace metadata, and prompt-injection screening.
+- **Semantic Search**: Centralized hybrid, keyword (BM25), and vector search with model/dimension compatibility enforcement, transparent optional lexical fallback flag, and snippet highlighting.
+- **AI Agents**: Bounded agent orchestrator with pre-read authorization checks on target documents, centralized retrieval, tool allowlists, ownership checks, and human approval gates.
+- **Model Evaluation**: Dataset management and benchmark runner executed strictly in the authenticated caller's authorization scope.
+- **AI Observability**: Role-restricted (`Platform Administrator`, `Security Auditor`, `AI Operator`) traces, latencies, and cost estimates excluding raw prompts/documents.
+- **AI Governance**: Role-restricted risk findings register, approval log, and interactive PII/prompt-injection scanner (advisory only; does not certify regulatory compliance).
+- **Audit Logs & Settings**: Role-restricted audit trail (`Platform Administrator`, `Security Auditor`) with CSV export; global settings writes restricted strictly to `Platform Administrator` with safe mode-transition checks (no browser API key storage).
 
 ## Quick Start
 ```bash
 npm install
-npm test          # Run unit tests for security, retrieval, auth, and evaluation
+npm test          # Run unit + real HTTP API integration tests
 npm run lint      # TypeScript type-check
 npm run build     # Build Vite frontend + bundled Express server
 npm run dev       # Start dev server on http://localhost:3000
 ```
 
 ## Architecture & Deployment
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the Mermaid architecture diagram, honest Implemented vs Simulated matrix, and production readiness checklist.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the architecture diagram, Implemented vs Simulated vs Planned matrix, LIVE deployment requirements, RAG embedding behavior, and known limitations.
 
 - **Database Blueprint**: `database/migrations/001_init_pgvector.sql`
 - **Backend Host**: Google Cloud Run (`npm run build && npm start`)
@@ -35,5 +39,9 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the Mermaid architecture 
 Copy `.env.example` to `.env` for local runs. Never commit secrets.
 - `GEMINI_API_KEY`: Server-side key for live Gemini calls (never exposed to browser).
 - `APP_MODE`: `DEMO` (default) or `LIVE`.
-- `DATABASE_URL`: Optional PostgreSQL + pgvector connection string.
-- `ALLOWED_ORIGINS`: Optional comma-separated CORS allowlist.
+- `ENABLE_DEMO_IDENTITY`: Enables DEMO-only `X-Nexus-User-Id` switcher in `DEMO` mode (ignored in `LIVE` mode).
+- `ALLOW_RUNTIME_MODE_SWITCH`: Controls whether `PUT /api/settings` may switch modes when requirements are met (default `false`).
+- `ALLOW_LEXICAL_FALLBACK_IN_LIVE`: Permits explicit opt-in BM25 fallback when LIVE embeddings are unavailable (default `false`).
+- `LIVE_FAIL_CLOSED_STARTUP`: Refuses server boot in `LIVE` mode if requirements are missing (default `true`).
+- `DATABASE_URL`: Optional PostgreSQL + `pgvector` connection string (reported honestly as `configured`, not `connected`, until a live `pg` driver adapter is bound).
+- `ALLOWED_ORIGINS`: Optional comma-separated CORS origin allowlist.
