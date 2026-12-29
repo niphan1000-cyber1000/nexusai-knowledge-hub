@@ -272,6 +272,7 @@ export function extractFileExtension(fileName: string): string {
 }
 
 export const SUPPORTED_TEXT_FORMATS: DocumentFileType[] = ['txt', 'md', 'csv', 'json'];
+export const SUPPORTED_UPLOAD_FORMATS: DocumentFileType[] = ['txt', 'md', 'csv', 'json', 'pdf', 'docx'];
 export const RECOGNIZED_FORMATS: DocumentFileType[] = ['txt', 'md', 'csv', 'json', 'pdf', 'docx'];
 
 export function isAuthorizedForDocument(

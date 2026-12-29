@@ -6,7 +6,38 @@ import type { ChatMessage, RetrievalResult } from '../../shared/types';
 import { tokenize } from './retrieval';
 
 const ANAPHORA_OR_FOLLOWUP_RE =
-  /(?:\b(it|its|they|them|their|those|that|this|these|same|above|previous|former|latter|what about|how about|and what|tell me more|more details?|more info|follow[- ]?up|continue|elaborate|clarify|exception|exceptions|instead)\b|(?:แล้วถ้า|แล้วของ|แล้วกรณี|เพิ่มเติม|ขยายความ|อธิบายเพิ่ม|ข้อ\s*\d+|เรื่องนี้|เรื่องนั้น|อันนี้|อันนั้น|กรณีนี้|กรณีนั้น|แบบเดียวกัน|ตามข้างต้น))/i;
+  /(?:\b(it|its|they|them|their|those|that|this|these|same|above|previous|former|latter|what about|how about|and what|tell me more|more details?|more info|follow[- ]?up|continue|elaborate|clarify|exception|exceptions|instead)\b|แล้ว[\s\S]{0,60}?(?:ล่ะ|หล่ะ|ละ)(?:[\s?!.,]|$)|^[\s\S]{1,45}?(?:ล่ะ|หล่ะ)(?:\s*(?:ครับ|ค่ะ|คะ))?[\s?!.]*$|แล้ว(?:ถ้า|ของ|กรณี|ส่วน|เรื่อง|อัน|หาก)|เพิ่มเติม|ขยายความ|อธิบายเพิ่ม|ยกตัวอย่าง|ข้อ\s*\d+|เรื่องนี้|เรื่องนั้น|เรื่องดังกล่าว|อันนี้|อันนั้น|กรณีนี้|กรณีนั้น|แบบนี้|แบบนั้น|แบบเดียวกัน|ตามข้างต้น)/i;
+
+const THAI_SCRIPT_ONLY_CHECK_RE = /[\u0E00-\u0E7F]/;
+const THAI_EXPLICIT_TOPIC_INTRO_RE =
+  /(?:วิธี|นโยบาย|ระเบียบ|คู่มือ|มาตรฐาน|หลักเกณฑ์|แนวทาง|ขั้นตอนการ|การขอ|การลา|การเบิก|การซื้อ|การตั้งค่า|การเปลี่ยน|การกู้คืน)/;
+const THAI_SUBJECTLESS_START_RE =
+  /^(?:ต้อง|ควร|จะ|ยัง|ไม่|ได้|มี|ใช้|ทำ|ยื่น|ส่ง|แจ้ง|ติดต่อ|ขอ|เบิก|ต่อ|ต่าง|แตกต่าง|ครอบคลุม|นับ|คิด|คำนวณ|หัก|จ่าย|คืน|รับ|อนุมัติ|พิจารณา|ตรวจสอบ|เปิด|ปิด|เริ่ม|หมด|เป็น|อยู่|ให้|ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|เงื่อนไข|ขั้นตอน|รายละเอียด|ข้อยกเว้น|ข้อจำกัด|กำหนด|ระยะเวลา|เอกสาร|หลักฐาน|แบบฟอร์ม|ช่องทาง|วงเงิน|บทลงโทษ|ผลกระทบ|ถ้า|หาก)/;
+const THAI_QUESTION_CUE_RE =
+  /(?:ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|ไหม|มั้ย|หรือเปล่า|รึเปล่า|ได้ไหม|ได้มั้ย|บ้าง|หน่อย|ล่ะ|หล่ะ|\?)/;
+
+/**
+ * Detects concise Thai follow-up questions that omit the subject/topic noun
+ * (e.g., "ต้องขออนุมัติใคร", "ใช้เวลากี่วัน", "มีข้อยกเว้นไหม", "ยื่นที่ไหน")
+ * while leaving standalone Thai topic-switch queries untouched.
+ */
+export function isThaiSubjectDroppedFollowUp(query: string): boolean {
+  const clean = query
+    .trim()
+    .replace(/(?:นะครับ|นะคะ|นะ|ครับ|ค่ะ|คะ)+[\s?!.]*$/g, '')
+    .trim();
+  if (!clean || !THAI_SCRIPT_ONLY_CHECK_RE.test(clean) || clean.length > 75) {
+    return false;
+  }
+  // Introducing an explicit multi-char non-Thai acronym/topic (e.g., VPN, MFA, SSO) without anaphora is a standalone topic.
+  if (/[a-zA-Z]{2,}/.test(clean)) {
+    return false;
+  }
+  if (THAI_EXPLICIT_TOPIC_INTRO_RE.test(clean)) {
+    return false;
+  }
+  return THAI_SUBJECTLESS_START_RE.test(clean) && THAI_QUESTION_CUE_RE.test(clean);
+}
 
 const GENERIC_FRAMING_TOKENS = new Set([
   'tell', 'me', 'about', 'explain', 'summarize', 'summary', 'compare', 'clarify', 'elaborate',
@@ -25,9 +56,9 @@ function isEligibleHistoryMessage(msg: ChatMessage): boolean {
 
 /**
  * Formulates a retrieval query that preserves follow-up context from prior turns
- * ONLY when the current message has anaphora/continuation cues, is underspecified,
- * or briefly continues the same overlapping topic — never pulling prior keywords on
- * short standalone topic switches (e.g., VPN -> "procurement approval limit").
+ * ONLY when the current message has anaphora/continuation cues (incl. "แล้ว...ล่ะ"),
+ * is a Thai subject-dropped follow-up, is underspecified, or briefly continues the same
+ * overlapping topic — never pulling prior keywords on standalone topic switches.
  */
 export function buildConversationalRetrievalQuery(
   currentQuery: string,
@@ -64,10 +95,14 @@ export function buildConversationalRetrievalQuery(
   }
 
   const hasAnaphoraCue = ANAPHORA_OR_FOLLOWUP_RE.test(clean);
+  const isThaiSubjectDropped = isThaiSubjectDroppedFollowUp(clean);
   const isUnderspecified = contentTokens.length <= 1;
   const hasPriorOverlap = contentTokens.some((t) => priorTopicTokens.has(t));
   const looksLikeFollowUp =
-    hasAnaphoraCue || isUnderspecified || (queryTokens.length <= 3 && hasPriorOverlap);
+    hasAnaphoraCue ||
+    isThaiSubjectDropped ||
+    isUnderspecified ||
+    (queryTokens.length <= 3 && hasPriorOverlap);
 
   const lastUserQuestion = recentUsers[recentUsers.length - 1]?.content.trim() ?? '';
 

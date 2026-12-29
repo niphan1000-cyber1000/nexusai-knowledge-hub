@@ -9,12 +9,19 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app';
-import { checkLiveModeRequirements, loadRuntimeConfig } from './server/services/config';
+import {
+  assertLiveSsoSessionSecret,
+  checkLiveModeRequirements,
+  isOidcSessionSecretValid,
+  loadRuntimeConfig,
+} from './server/services/config';
 import { createOidcProviderFromEnv } from './server/services/oidcAuth';
 import { createRepository } from './server/services/repository';
 
 async function start() {
   const config = loadRuntimeConfig();
+  assertLiveSsoSessionSecret(config);
+
   const repository = createRepository(config.mode, config.databaseUrl, {
     expectedEmbeddingDimensions: config.embeddingDimensions,
   });
@@ -35,6 +42,8 @@ async function start() {
     if (config.failClosedOnLiveStartup) {
       const check = checkLiveModeRequirements({
         authProviderConfigured: liveAuthProvider.isConfigured(),
+        ssoConfigured: Boolean(config.oidcClientId),
+        oidcSessionSecretConfigured: isOidcSessionSecretValid(config.oidcSessionSecret),
         databaseConnected: repository.isConnected(),
         geminiConfigured: config.geminiConfigured,
       });

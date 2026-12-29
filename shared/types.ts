@@ -579,6 +579,7 @@ export interface WorkspaceDefaults {
   maxContextChars: number;
   rerankingEnabled: boolean;
   sessionTimeoutMinutes: number;
+  maxDocumentSizeMb?: number;
 }
 
 export interface AuditLogQueryResult {

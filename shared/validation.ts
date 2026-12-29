@@ -44,9 +44,10 @@ export const UploadDocumentSchema = z.object({
   owner: z.string().trim().min(2).max(80).default('Apex Knowledge Team'),
   classification: ClassificationSchema.default('Internal'),
   fileName: z.string().trim().min(1).max(180),
-  fileSizeBytes: z.number().int().min(1).max(10 * 1024 * 1024),
-  contentType: z.string().trim().max(120).optional(),
-  content: z.string().max(1_500_000).default(''),
+  fileSizeBytes: z.coerce.number().int().min(1).max(25 * 1024 * 1024),
+  contentType: z.string().trim().max(160).optional(),
+  content: z.string().max(2_000_000).default(''),
+  contentBase64: z.string().max(36_000_000).optional(),
 });
 
 export const UpdateDocumentMetadataSchema = z.object({

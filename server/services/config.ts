@@ -23,9 +23,16 @@ export interface RuntimeConfig {
   readonly oidcJwksUri?: string;
   readonly oidcClientId?: string;
   readonly oidcClientSecret?: string;
+  readonly oidcSessionSecret?: string;
   readonly oidcAuthorizeUrl?: string;
   readonly oidcTokenUrl?: string;
   readonly oidcScope: string;
+}
+
+export const MIN_OIDC_SESSION_SECRET_LENGTH = 32;
+
+export function isOidcSessionSecretValid(secret?: string): boolean {
+  return (secret?.trim().length ?? 0) >= MIN_OIDC_SESSION_SECRET_LENGTH;
 }
 
 export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
@@ -87,10 +94,21 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     oidcJwksUri: overrides?.oidcJwksUri ?? (process.env.OIDC_JWKS_URI?.trim() || undefined),
     oidcClientId: overrides?.oidcClientId ?? (process.env.OIDC_CLIENT_ID?.trim() || undefined),
     oidcClientSecret: overrides?.oidcClientSecret ?? (process.env.OIDC_CLIENT_SECRET?.trim() || undefined),
+    oidcSessionSecret: overrides?.oidcSessionSecret ?? (process.env.OIDC_SESSION_SECRET?.trim() || undefined),
     oidcAuthorizeUrl: overrides?.oidcAuthorizeUrl ?? (process.env.OIDC_AUTHORIZE_URL?.trim() || undefined),
     oidcTokenUrl: overrides?.oidcTokenUrl ?? (process.env.OIDC_TOKEN_URL?.trim() || undefined),
     oidcScope: overrides?.oidcScope ?? (process.env.OIDC_SCOPE?.trim() || 'openid profile email'),
   });
+}
+
+export function assertLiveSsoSessionSecret(
+  config: Pick<RuntimeConfig, 'mode' | 'oidcClientId' | 'oidcSessionSecret'>,
+): void {
+  if (config.mode === 'LIVE' && Boolean(config.oidcClientId) && !isOidcSessionSecretValid(config.oidcSessionSecret)) {
+    throw new Error(
+      `Refusing to start in LIVE mode with SSO enabled: OIDC_SESSION_SECRET must be configured with at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters.`,
+    );
+  }
 }
 
 export interface LiveRequirementCheck {
@@ -100,12 +118,19 @@ export interface LiveRequirementCheck {
 
 export function checkLiveModeRequirements(params: {
   authProviderConfigured: boolean;
+  ssoConfigured?: boolean;
+  oidcSessionSecretConfigured?: boolean;
   databaseConnected: boolean;
   geminiConfigured: boolean;
 }): LiveRequirementCheck {
   const missing: string[] = [];
   if (!params.authProviderConfigured) {
     missing.push('Verified authentication provider is not configured (set OIDC_ISSUER, OIDC_AUDIENCE, and OIDC_JWKS_URI).');
+  }
+  if (params.ssoConfigured && !params.oidcSessionSecretConfigured) {
+    missing.push(
+      `OIDC_SESSION_SECRET must be configured with at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters when SSO (OIDC_CLIENT_ID) is enabled in LIVE mode.`,
+    );
   }
   if (!params.databaseConnected) {
     missing.push('PostgreSQL + pgvector readiness verification has not passed (connectivity, vector/pg_trgm extensions, schema v004, and embedding dimension).');

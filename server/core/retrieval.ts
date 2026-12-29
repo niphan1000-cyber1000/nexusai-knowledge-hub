@@ -218,13 +218,18 @@ export interface TextChunkDraft {
   tokenEstimate: number;
 }
 
-export function chunkText(
-  rawText: string,
-  chunkSize = 700,
-  chunkOverlap = 120,
-): TextChunkDraft[] {
-  const normalized = normalizeText(rawText);
-  if (!normalized) return [];
+function chunkSingleSegment(
+  rawSegment: string,
+  chunkSize: number,
+  chunkOverlap: number,
+  startChunkIndex: number,
+  initialSection: string,
+  pageNumber?: number,
+): { chunks: TextChunkDraft[]; nextChunkIndex: number; lastSection: string } {
+  const normalized = normalizeText(rawSegment);
+  if (!normalized) {
+    return { chunks: [], nextChunkIndex: startChunkIndex, lastSection: initialSection };
+  }
 
   const safeSize = Math.max(180, Math.min(chunkSize, 3000));
   const safeOverlap = Math.max(0, Math.min(chunkOverlap, Math.floor(safeSize * 0.45)));
@@ -232,8 +237,8 @@ export function chunkText(
   const chunks: TextChunkDraft[] = [];
 
   let current = '';
-  let currentSection = 'Overview';
-  let chunkIndex = 0;
+  let currentSection = initialSection;
+  let chunkIndex = startChunkIndex;
 
   for (const para of paragraphs) {
     const trimmed = para.trim();
@@ -257,6 +262,7 @@ export function chunkText(
             chunkIndex,
             text: piece,
             section: currentSection,
+            ...(pageNumber !== undefined ? { pageNumber } : {}),
             tokenEstimate: estimateTokens(piece),
           });
           chunkIndex += 1;
@@ -271,6 +277,7 @@ export function chunkText(
           chunkIndex,
           text: current,
           section: currentSection,
+          ...(pageNumber !== undefined ? { pageNumber } : {}),
           tokenEstimate: estimateTokens(current),
         });
         chunkIndex += 1;
@@ -287,11 +294,44 @@ export function chunkText(
       chunkIndex,
       text: current.trim(),
       section: currentSection,
+      ...(pageNumber !== undefined ? { pageNumber } : {}),
       tokenEstimate: estimateTokens(current.trim()),
     });
+    chunkIndex += 1;
   }
 
-  return chunks;
+  return { chunks, nextChunkIndex: chunkIndex, lastSection: currentSection };
+}
+
+export function chunkPagedDocument(
+  pages: Array<{ pageNumber: number; text: string }>,
+  chunkSize = 700,
+  chunkOverlap = 120,
+): TextChunkDraft[] {
+  const all: TextChunkDraft[] = [];
+  let nextIdx = 0;
+  let section = 'Overview';
+
+  for (const page of pages) {
+    const res = chunkSingleSegment(page.text, chunkSize, chunkOverlap, nextIdx, section, page.pageNumber);
+    all.push(...res.chunks);
+    nextIdx = res.nextChunkIndex;
+    section = res.lastSection;
+  }
+  return all;
+}
+
+export function chunkText(
+  rawText: string,
+  chunkSize = 700,
+  chunkOverlap = 120,
+): TextChunkDraft[] {
+  if (rawText.includes('\f')) {
+    const rawPages = rawText.split('\f');
+    const pages = rawPages.map((text, idx) => ({ pageNumber: idx + 1, text }));
+    return chunkPagedDocument(pages, chunkSize, chunkOverlap);
+  }
+  return chunkSingleSegment(rawText, chunkSize, chunkOverlap, 0, 'Overview').chunks;
 }
 
 /**

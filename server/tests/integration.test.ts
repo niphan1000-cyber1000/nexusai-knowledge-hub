@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Request } from 'express';
@@ -22,6 +23,7 @@ import {
 } from '../core/retrieval';
 import type { IntegrationCheck, User } from '../../shared/types';
 import { clearAllOidcTestStores } from '../services/oidcSession';
+import { buildMinimalDocxBuffer, buildMinimalPdfBuffer } from './fixtures';
 
 const liveAdmin: User = {
   id: 'live-admin',
@@ -1632,6 +1634,7 @@ test('OIDC interactive PKCE popup SSO issues HttpOnly session cookie, enforces C
       oidcIssuer: issuer,
       oidcAudience: audience,
       oidcClientId: clientId,
+      oidcSessionSecret: 'integration-test-oidc-session-secret-32chars',
     },
     liveAuthProvider: provider,
     repository: new DemoRepository({ seed: true }),
@@ -2256,7 +2259,14 @@ test('LIVE OIDC session persists encrypted token in repository store across call
   });
 
   const srv = await startTestServer({
-    config: { mode: 'LIVE', databaseUrl: '', oidcIssuer: issuer, oidcAudience: audience, oidcClientId: clientId },
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+      oidcSessionSecret: 'integration-test-oidc-session-secret-32chars',
+    },
     liveAuthProvider: provider,
     repository: repo,
     isGeminiAvailable: () => true,
@@ -2320,6 +2330,367 @@ test('LIVE OIDC session persists encrypted token in repository store across call
 
     const meAfterLogout = await fetch(`${srv.baseUrl}/api/session/me`, { headers: { Cookie: sessCookie } });
     assert.equal(meAfterLogout.status, 401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Multi-turn chat always sends recent history to the model while isolating topic-switch retrieval and supporting Thai follow-ups', async () => {
+  const capturedPrompts: string[] = [];
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => true,
+    generateResponse: async (params) => {
+      capturedPrompts.push(params.prompt);
+      return {
+        text: `Grounded test response (${capturedPrompts.length})`,
+        model: 'gemini-test-mock',
+        inputTokens: 120,
+        outputTokens: 32,
+        latencyMs: 12,
+        isSimulated: false,
+      };
+    },
+  });
+
+  try {
+    // Upload an authorized Thai/English Procurement document so Thai queries match cleanly in DEMO mode
+    const procDocRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Nexus-User-Id': 'user-admin',
+      },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-finance-proc',
+        title: 'Procurement Approval Procedure',
+        description: 'Corporate purchasing tiers and exception approvals',
+        department: 'Procurement',
+        category: 'Procedure',
+        tags: ['procurement', 'approval', 'budget'],
+        owner: 'Procurement Office',
+        classification: 'Internal',
+        fileName: 'proc-approval.md',
+        fileSizeBytes: 512,
+        content:
+          'Procurement approval limit: Purchases up to $5,000 are approved by Department Manager. Purchases over $25,000 require CFO approval. เกินงบหรือข้อยกเว้นต้องขออนุมัติ CFO ก่อนสั่งซื้อ',
+      }),
+    });
+    assert.equal(procDocRes.status, 201);
+
+    // Turn 1: Ask about VPN
+    const t1Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'How do I fix VPN GW-408 MFA timeout errors?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t1Res.status, 200);
+    const t1 = await t1Res.json();
+    const convId = t1.conversation.id as string;
+
+    // Turn 2: Switch to a completely unrelated topic ("procurement approval limit")
+    // -> Model MUST receive prior VPN turn in <conversation_history>, while retrieval fetches Procurement (NOT VPN)
+    const t2Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: convId,
+        query: 'procurement approval limit',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t2Res.status, 200);
+    const t2 = await t2Res.json();
+    assert.ok(capturedPrompts[1].includes('<conversation_history>'));
+    assert.ok(capturedPrompts[1].includes('VPN GW-408'));
+    assert.equal(
+      t2.assistantMessage.citations.some((c: { documentTitle: string }) =>
+        c.documentTitle.toLowerCase().includes('procurement'),
+      ),
+      true,
+    );
+    assert.equal(
+      t2.assistantMessage.citations[0].documentTitle.toLowerCase().includes('vpn'),
+      false,
+    );
+
+    // Turn 3: Thai subject-dropped follow-up ("ต้องขออนุมัติใคร")
+    const t3Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: convId,
+        query: 'ต้องขออนุมัติใคร',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t3Res.status, 200);
+    const t3 = await t3Res.json();
+    assert.ok(capturedPrompts[2].includes('<conversation_history>'));
+    assert.equal(
+      t3.assistantMessage.citations.some((c: { documentTitle: string }) =>
+        c.documentTitle.toLowerCase().includes('procurement'),
+      ),
+      true,
+    );
+
+    // Turn 4: Thai "แล้ว...ล่ะ" follow-up ("แล้วถ้าเกินงบล่ะ")
+    const t4Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        conversationId: convId,
+        query: 'แล้วถ้าเกินงบล่ะ',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t4Res.status, 200);
+    const t4 = await t4Res.json();
+    assert.ok(capturedPrompts[3].includes('<conversation_history>'));
+    assert.equal(
+      t4.assistantMessage.citations.some((c: { documentTitle: string }) =>
+        c.documentTitle.toLowerCase().includes('procurement'),
+      ),
+      true,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('LIVE mode with SSO refuses startup and fails closed HTTP endpoints when OIDC_SESSION_SECRET is missing or < 32 chars', async () => {
+  const issuer = 'https://login.example.com/secret-check/v2.0';
+  const audience = 'api://nexusai-secret-check';
+  const clientId = 'secret-check-client';
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: 'https://login.example.com/secret-check/keys',
+    fetchJwks: async () => ({ keys: [] }),
+  });
+
+  // 1. Subprocess startup guard stops server immediately with clear message
+  for (const badSecret of [undefined, 'short-secret-under-32-chars']) {
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      APP_MODE: 'LIVE',
+      OIDC_CLIENT_ID: clientId,
+      OIDC_ISSUER: issuer,
+      OIDC_AUDIENCE: audience,
+      OIDC_JWKS_URI: 'https://login.example.com/secret-check/keys',
+      DATABASE_URL: 'postgresql://unused:5432/unused',
+      GEMINI_API_KEY: 'unused-key',
+    };
+    if (badSecret === undefined) {
+      delete childEnv.OIDC_SESSION_SECRET;
+    } else {
+      childEnv.OIDC_SESSION_SECRET = badSecret;
+    }
+    const run = spawnSync('npx', ['tsx', 'server.ts'], {
+      cwd: process.cwd(),
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.notEqual(run.status, 0);
+    assert.match(`${run.stderr}\n${run.stdout}`, /OIDC_SESSION_SECRET.*32/);
+  }
+
+  // 2. Express app endpoints fail closed when oidcSessionSecret is < 32 chars
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+      oidcSessionSecret: 'too-short-secret',
+    },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+
+  try {
+    const readyRes = await fetch(`${srv.baseUrl}/api/health/ready`);
+    assert.equal(readyRes.status, 503);
+    const readyBody = await readyRes.json();
+    assert.ok(
+      readyBody.missingRequirements.some((m: string) => m.includes('OIDC_SESSION_SECRET') && m.includes('32')),
+    );
+
+    const cfgRes = await fetch(`${srv.baseUrl}/api/auth/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = await cfgRes.json();
+    assert.equal(cfgBody.ssoConfigured, false);
+
+    const urlRes = await fetch(`${srv.baseUrl}/api/auth/url`);
+    assert.equal(urlRes.status, 503);
+    const urlBody = await urlRes.json();
+    assert.equal(urlBody.error.code, 'OIDC_SESSION_SECRET_INVALID');
+
+    const cbRes = await fetch(`${srv.baseUrl}/auth/callback?code=c&state=s`);
+    assert.equal(cbRes.status, 503);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Server-side PDF and DOCX uploads extract text, preserve real PDF page numbers across reindex & chat citations, and enforce size limits', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+
+  try {
+    // 1. Multipart FormData upload of a real 2-page PDF
+    const pdfBuf = buildMinimalPdfBuffer([
+      'First PDF page onboarding checklist and workstation encryption policy.',
+      'Second PDF page emergency breakglass token quorum procedure requires two directors.',
+    ]);
+    const pdfForm = new FormData();
+    pdfForm.set('knowledgeBaseId', 'kb-cybersec');
+    pdfForm.set('title', 'Breakglass Security Handbook');
+    pdfForm.set('department', 'Cybersecurity');
+    pdfForm.set('category', 'Standard');
+    pdfForm.set('tags', 'pdf,breakglass,quorum');
+    pdfForm.set('classification', 'Internal');
+    pdfForm.set('fileName', 'breakglass-handbook.pdf');
+    pdfForm.set('file', new Blob([new Uint8Array(pdfBuf)], { type: 'application/pdf' }), 'breakglass-handbook.pdf');
+
+    const pdfUploadRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: pdfForm,
+    });
+    assert.equal(pdfUploadRes.status, 201);
+    const pdfUploaded = await pdfUploadRes.json();
+    const pdfDocId = pdfUploaded.document.id as string;
+    assert.equal(pdfUploaded.document.fileType, 'pdf');
+    assert.equal(pdfUploaded.document.chunkCount >= 2, true);
+
+    // Inspect document detail chunks -> real 1-based pageNumber values
+    const detailRes = await fetch(`${srv.baseUrl}/api/documents/${pdfDocId}`, {
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    const pageNums = detail.chunks.map((c: { pageNumber?: number }) => c.pageNumber);
+    assert.equal(pageNums.includes(1), true);
+    assert.equal(pageNums.includes(2), true);
+
+    // Re-index preserves page numbers
+    const reindexRes = await fetch(`${srv.baseUrl}/api/documents/${pdfDocId}/reindex`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    assert.equal(reindexRes.status, 200);
+    const detailAfterReindexRes = await fetch(`${srv.baseUrl}/api/documents/${pdfDocId}`, {
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    const detailAfterReindex = await detailAfterReindexRes.json();
+    assert.equal(detailAfterReindex.chunks[0].pageNumber, 1);
+    assert.equal(detailAfterReindex.chunks[detailAfterReindex.chunks.length - 1].pageNumber, 2);
+
+    // Chat query targeting page 2 text returns citation carrying real pageNumber: 2
+    const chatRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'What is the emergency breakglass token quorum procedure?',
+        knowledgeBaseId: 'kb-cybersec',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    const chatBody = await chatRes.json();
+    const pdfCit = chatBody.assistantMessage.citations.find(
+      (c: { documentId: string }) => c.documentId === pdfDocId,
+    );
+    assert.ok(pdfCit, 'Expected citation from uploaded PDF document');
+    assert.equal(pdfCit.pageNumber, 2);
+
+    // 2. Multipart FormData upload of a real .docx file
+    const docxBuf = buildMinimalDocxBuffer([
+      'Cloud Vendor Onboarding Guideline',
+      'Vendors processing restricted telemetry must rotate hardware attestation keys quarterly.',
+    ]);
+    const docxForm = new FormData();
+    docxForm.set('knowledgeBaseId', 'kb-cybersec');
+    docxForm.set('title', 'Vendor Onboarding DOCX');
+    docxForm.set('department', 'Cybersecurity');
+    docxForm.set('classification', 'Internal');
+    docxForm.set('fileName', 'vendor-onboarding.docx');
+    docxForm.set(
+      'file',
+      new Blob([new Uint8Array(docxBuf)], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      }),
+      'vendor-onboarding.docx',
+    );
+    const docxUploadRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: docxForm,
+    });
+    assert.equal(docxUploadRes.status, 201);
+    const docxBody = await docxUploadRes.json();
+    assert.equal(docxBody.document.fileType, 'docx');
+
+    const docxSearchRes = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        query: 'hardware attestation keys quarterly',
+        mode: 'keyword',
+      }),
+    });
+    assert.equal(docxSearchRes.status, 200);
+    const docxSearch = await docxSearchRes.json();
+    assert.equal(
+      docxSearch.results.some((r: { documentId: string }) => r.documentId === docxBody.document.id),
+      true,
+    );
+
+    // 3. Enforce workspace maxDocumentSizeMb limit (set to 1 MB and upload ~1.2 MB PDF -> rejected 422)
+    const currentSettingsRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
+    const currentSettings = (await currentSettingsRes.json()).settings;
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        ...currentSettings,
+        security: { ...currentSettings.security, maxDocumentSizeMb: 1 },
+      }),
+    });
+
+    const oversizedBuf = Buffer.concat([pdfBuf, Buffer.alloc(1_250_000, 0x20)]);
+    const overForm = new FormData();
+    overForm.set('knowledgeBaseId', 'kb-cybersec');
+    overForm.set('title', 'Oversized PDF');
+    overForm.set('department', 'Cybersecurity');
+    overForm.set('classification', 'Internal');
+    overForm.set('fileName', 'oversized.pdf');
+    overForm.set('file', new Blob([new Uint8Array(oversizedBuf)], { type: 'application/pdf' }), 'oversized.pdf');
+    const overRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: overForm,
+    });
+    assert.equal(overRes.status, 422);
+    const overBody = await overRes.json();
+    assert.match(overBody.document.errorMessage, /limit/i);
   } finally {
     await srv.close();
   }

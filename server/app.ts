@@ -12,6 +12,7 @@
  */
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
 import {
   AgentApprovalSchema,
   AgentRunSchema,
@@ -97,7 +98,13 @@ import {
   savePersistedOidcSession,
   setCookieAttributeHeader,
 } from './services/oidcSession';
-import { checkLiveModeRequirements, loadRuntimeConfig, type RuntimeConfig } from './services/config';
+import {
+  MIN_OIDC_SESSION_SECRET_LENGTH,
+  checkLiveModeRequirements,
+  isOidcSessionSecretValid,
+  loadRuntimeConfig,
+  type RuntimeConfig,
+} from './services/config';
 import { createRepository, type KnowledgeRepository } from './services/repository';
 import { CentralizedRetrievalService } from './services/retrievalService';
 
@@ -206,7 +213,29 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   const rateLimiter = new SlidingWindowRateLimiter(options.rateLimitMax ?? 180, 60_000);
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '4mb' }));
+  const defaultJsonParser = express.json({ limit: '4mb' });
+  const uploadJsonParser = express.json({ limit: '36mb' });
+  const multipartUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+  });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/documents/upload') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, (err?: unknown) => {
+      if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+        sendError(res, 413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds maximum allowed size limit.');
+        return;
+      }
+      if (err) {
+        sendError(res, 400, 'INVALID_JSON', 'Malformed JSON request body.');
+        return;
+      }
+      next();
+    });
+  });
 
   // Request ID, baseline security headers (iframe-safe), and optional CORS allowlist
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -299,8 +328,13 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           detail: 'Set GEMINI_API_KEY in server secrets to enable LIVE generation and embeddings.',
         };
 
+    const ssoEnabled = config.mode === 'LIVE' && Boolean(config.oidcClientId);
+    const ssoSecretOk = isOidcSessionSecretValid(config.oidcSessionSecret);
+
     const liveReqs = checkLiveModeRequirements({
       authProviderConfigured: liveAuthProvider.isConfigured(),
+      ssoConfigured: ssoEnabled,
+      oidcSessionSecretConfigured: ssoSecretOk,
       databaseConnected: repository.isConnected(),
       geminiConfigured: geminiOk,
     });
@@ -339,6 +373,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     if (config.mode === 'LIVE') {
       const check = checkLiveModeRequirements({
         authProviderConfigured: liveAuthProvider.isConfigured(),
+        ssoConfigured: Boolean(config.oidcClientId),
+        oidcSessionSecretConfigured: isOidcSessionSecretValid(config.oidcSessionSecret),
         databaseConnected: repository.isConnected(),
         geminiConfigured: isGeminiAvailable(),
       });
@@ -419,9 +455,11 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   };
 
   app.get('/api/auth/config', (req, res) => {
+    const ssoEnabled = config.mode === 'LIVE' && liveAuthProvider.isConfigured() && Boolean(config.oidcClientId);
+    const ssoSecretOk = isOidcSessionSecretValid(config.oidcSessionSecret);
     res.json({
       mode: config.mode,
-      ssoConfigured: Boolean(config.mode === 'LIVE' && liveAuthProvider.isConfigured() && config.oidcClientId),
+      ssoConfigured: Boolean(ssoEnabled && ssoSecretOk),
       providerName: liveAuthProvider.name,
       redirectUri: getRedirectUri(req, '/auth/callback'),
     });
@@ -438,6 +476,15 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         503,
         'AUTH_PROVIDER_UNAVAILABLE',
         'Configure OIDC_ISSUER, OIDC_AUDIENCE, OIDC_JWKS_URI, and OIDC_CLIENT_ID to enable interactive SSO login.',
+      );
+      return;
+    }
+    if (!isOidcSessionSecretValid(config.oidcSessionSecret)) {
+      sendError(
+        res,
+        503,
+        'OIDC_SESSION_SECRET_INVALID',
+        `OIDC_SESSION_SECRET must be set to at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters when SSO is enabled in LIVE mode.`,
       );
       return;
     }
@@ -481,16 +528,28 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       return;
     }
 
+    if (config.mode !== 'LIVE' || !liveAuthProvider.isConfigured() || !config.oidcClientId) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Enterprise OIDC SSO is not configured on this server.'));
+      return;
+    }
+    if (!isOidcSessionSecretValid(config.oidcSessionSecret)) {
+      res
+        .status(503)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            `OIDC_SESSION_SECRET must be configured with at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters.`,
+          ),
+        );
+      return;
+    }
+
     const incomingState = typeof req.query.state === 'string' ? req.query.state : undefined;
     const code = typeof req.query.code === 'string' ? req.query.code : undefined;
     const pending = consumeOAuthState(incomingState, cookieNonce);
     if (!pending || !code) {
       res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Invalid or expired OAuth sign-in state.'));
-      return;
-    }
-
-    if (config.mode !== 'LIVE' || !liveAuthProvider.isConfigured() || !config.oidcClientId) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Enterprise OIDC SSO is not configured on this server.'));
       return;
     }
 
@@ -565,6 +624,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           token: sessionToken,
           userId: verifiedUser.id,
           sessionTimeoutMinutes: timeoutMinutes,
+          secretOverride: config.oidcSessionSecret,
+          requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
         },
         repository,
       );
@@ -605,7 +666,10 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       sendError(res, 403, 'CSRF_ORIGIN_REJECTED', 'Cross-origin logout request rejected.');
       return;
     }
-    await deletePersistedOidcSession(sessionId, repository);
+    await deletePersistedOidcSession(sessionId, repository, {
+      secretOverride: config.oidcSessionSecret,
+      requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
+    });
     clearCookieAttributeHeader(res, SESSION_COOKIE_NAME, req, '/');
     res.json({ ok: true });
   }));
@@ -623,7 +687,10 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       const sessionId = cookies[SESSION_COOKIE_NAME];
       if (!sessionId) return null;
       const settings = await repository.getSettings();
-      return getPersistedOidcSessionToken(sessionId, settings.security.sessionTimeoutMinutes, repository);
+      return getPersistedOidcSessionToken(sessionId, settings.security.sessionTimeoutMinutes, repository, {
+        secretOverride: config.oidcSessionSecret,
+        requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
+      });
     },
     validateCookieMutationOrigin: isAllowedCookieMutationOrigin,
   });
@@ -653,6 +720,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         maxContextChars: settings.retrieval.maxContextChars,
         rerankingEnabled: settings.retrieval.rerankingEnabled,
         sessionTimeoutMinutes: settings.security.sessionTimeoutMinutes,
+        maxDocumentSizeMb: settings.security.maxDocumentSizeMb,
       },
       allowDemoIdentitySwitch: config.mode === 'DEMO' && config.allowDemoIdentity,
       integrations,
@@ -1061,38 +1129,143 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     res.json({ document: doc, chunks: chunks.map(({ embedding: _e, ...rest }) => rest) });
   }));
 
-  app.post('/api/documents/upload', requirePermission('knowledge:manage'), asyncHandler(async (req, res) => {
-    const user = getAuthenticatedUser(res)!;
-    const parsed = UploadDocumentSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'VALIDATION_ERROR', 'Invalid document upload payload.', parsed.error.flatten());
+  const parseDocumentUploadBody = (req: Request, res: Response, next: NextFunction) => {
+    if (req.is('multipart/form-data')) {
+      multipartUpload.single('file')(req, res, (err?: unknown) => {
+        if (err) {
+          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+            sendError(
+              res,
+              413,
+              'FILE_TOO_LARGE',
+              'Uploaded file exceeds the maximum 25 MB upload limit.',
+            );
+            return;
+          }
+          sendError(
+            res,
+            400,
+            'UPLOAD_PARSE_ERROR',
+            err instanceof Error ? err.message : 'Failed to parse multipart file upload.',
+          );
+          return;
+        }
+        next();
+      });
       return;
     }
-    if (!canManageDocument(user, parsed.data.department, parsed.data.classification)) {
-      sendError(res, 403, 'FORBIDDEN', 'Your department or classification ceiling does not allow uploading this document.');
-      return;
-    }
-    const kb = await repository.getKnowledgeBaseById(parsed.data.knowledgeBaseId);
-    if (!kb) {
-      sendError(res, 404, 'KNOWLEDGE_BASE_NOT_FOUND', 'Selected knowledge base does not exist.');
-      return;
-    }
-    if (!canReadKnowledgeBase(user, kb) || !canManageDocument(user, kb.department, kb.classification)) {
-      sendError(res, 403, 'FORBIDDEN', 'You are not authorized to upload into the selected knowledge base.');
-      return;
-    }
-    if (!isDocumentWithinKnowledgeBasePolicy(parsed.data, kb)) {
-      sendError(
-        res,
-        403,
-        'KB_POLICY_VIOLATION',
-        `Document department (${parsed.data.department}) and classification (${parsed.data.classification}) must comply with knowledge base policy (${kb.department}, max ${kb.classification}).`,
+    uploadJsonParser(req, res, (err?: unknown) => {
+      if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+        sendError(
+          res,
+          413,
+          'FILE_TOO_LARGE',
+          'Uploaded document payload exceeds maximum allowed size limit.',
+        );
+        return;
+      }
+      if (err) {
+        sendError(res, 400, 'INVALID_JSON', 'Malformed JSON upload request body.');
+        return;
+      }
+      next();
+    });
+  };
+
+  app.post(
+    '/api/documents/upload',
+    requirePermission('knowledge:manage'),
+    parseDocumentUploadBody,
+    asyncHandler(async (req, res) => {
+      const user = getAuthenticatedUser(res)!;
+      const uploadedFile = req.file;
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      let normalizedTags: string[] = [];
+      if (Array.isArray(rawBody.tags)) {
+        normalizedTags = rawBody.tags.map((t) => String(t).trim()).filter(Boolean);
+      } else if (typeof rawBody.tags === 'string' && rawBody.tags.trim()) {
+        const trimmed = rawBody.tags.trim();
+        if (trimmed.startsWith('[')) {
+          try {
+            const parsedTags = JSON.parse(trimmed);
+            if (Array.isArray(parsedTags)) {
+              normalizedTags = parsedTags.map((t) => String(t).trim()).filter(Boolean);
+            }
+          } catch {
+            normalizedTags = trimmed.split(',').map((t) => t.trim()).filter(Boolean);
+          }
+        } else {
+          normalizedTags = trimmed.split(',').map((t) => t.trim()).filter(Boolean);
+        }
+      }
+
+      const candidatePayload = uploadedFile
+        ? {
+            knowledgeBaseId: rawBody.knowledgeBaseId,
+            title:
+              typeof rawBody.title === 'string' && rawBody.title.trim()
+                ? rawBody.title
+                : uploadedFile.originalname.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '),
+            description: typeof rawBody.description === 'string' ? rawBody.description : '',
+            department: rawBody.department,
+            category: typeof rawBody.category === 'string' && rawBody.category.trim() ? rawBody.category : 'General',
+            tags: normalizedTags,
+            owner: typeof rawBody.owner === 'string' && rawBody.owner.trim() ? rawBody.owner : user.name,
+            classification: rawBody.classification || 'Internal',
+            fileName:
+              typeof rawBody.fileName === 'string' && rawBody.fileName.trim()
+                ? rawBody.fileName
+                : uploadedFile.originalname,
+            fileSizeBytes: uploadedFile.size,
+            contentType:
+              typeof rawBody.contentType === 'string' && rawBody.contentType.trim()
+                ? rawBody.contentType
+                : uploadedFile.mimetype,
+            content: typeof rawBody.content === 'string' ? rawBody.content : '',
+          }
+        : {
+            ...rawBody,
+            tags: rawBody.tags === undefined ? [] : normalizedTags,
+          };
+
+      const parsed = UploadDocumentSchema.safeParse(candidatePayload);
+      if (!parsed.success) {
+        sendError(res, 400, 'VALIDATION_ERROR', 'Invalid document upload payload.', parsed.error.flatten());
+        return;
+      }
+      if (!canManageDocument(user, parsed.data.department, parsed.data.classification)) {
+        sendError(res, 403, 'FORBIDDEN', 'Your department or classification ceiling does not allow uploading this document.');
+        return;
+      }
+      const kb = await repository.getKnowledgeBaseById(parsed.data.knowledgeBaseId);
+      if (!kb) {
+        sendError(res, 404, 'KNOWLEDGE_BASE_NOT_FOUND', 'Selected knowledge base does not exist.');
+        return;
+      }
+      if (!canReadKnowledgeBase(user, kb) || !canManageDocument(user, kb.department, kb.classification)) {
+        sendError(res, 403, 'FORBIDDEN', 'You are not authorized to upload into the selected knowledge base.');
+        return;
+      }
+      if (!isDocumentWithinKnowledgeBasePolicy(parsed.data, kb)) {
+        sendError(
+          res,
+          403,
+          'KB_POLICY_VIOLATION',
+          `Document department (${parsed.data.department}) and classification (${parsed.data.classification}) must comply with knowledge base policy (${kb.department}, max ${kb.classification}).`,
+        );
+        return;
+      }
+      const doc = await ingestDocument(
+        {
+          ...parsed.data,
+          ...(uploadedFile ? { binaryBuffer: uploadedFile.buffer } : {}),
+          user,
+        },
+        ingestionDeps,
       );
-      return;
-    }
-    const doc = await ingestDocument({ ...parsed.data, user }, ingestionDeps);
-    res.status(doc.processingStatus === 'Indexed' ? 201 : 422).json({ document: stripRawDocumentText(doc) });
-  }));
+      res.status(doc.processingStatus === 'Indexed' ? 201 : 422).json({ document: stripRawDocumentText(doc) });
+    }),
+  );
 
   app.patch('/api/documents/:id', requirePermission('knowledge:manage'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
@@ -1552,7 +1725,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       .join('\n\n');
 
     const activeHistory = usedHistory ? priorMessages : [];
-    const conversationHistory = usedHistory ? formatConversationHistoryForPrompt(activeHistory) : '';
+    const conversationHistory = formatConversationHistoryForPrompt(priorMessages);
     const promptParts: string[] = [];
     if (conversationHistory) {
       promptParts.push(`Prior Conversation History:\n<conversation_history>\n${conversationHistory}\n</conversation_history>`);

@@ -35,6 +35,7 @@ import {
 } from '../services/ingestion';
 import {
   chunkText,
+  chunkPagedDocument,
   tokenize,
   extractThaiSearchTerms,
   buildDemoEmbeddingVector,
@@ -54,6 +55,7 @@ import {
   buildConversationalRetrievalQuery,
   formatConversationHistoryForPrompt,
   buildDemoRagSynthesis,
+  isThaiSubjectDroppedFollowUp,
 } from './conversation';
 import {
   createPkcePair,
@@ -65,6 +67,19 @@ import {
   hashOidcSessionId,
   isSafePublicHttpsUrl,
 } from '../services/oidcSession';
+import {
+  assertLiveSsoSessionSecret,
+  isOidcSessionSecretValid,
+  MIN_OIDC_SESSION_SECRET_LENGTH,
+} from '../services/config';
+import {
+  extractPdfPages,
+  extractDocxText,
+} from '../services/documentExtractor';
+import {
+  buildMinimalPdfBuffer,
+  buildMinimalDocxBuffer,
+} from '../tests/fixtures';
 import type { AgentExecution, ChatMessage, DocumentChunk, DocumentRecord, User } from '../../shared/types';
 
 const adminUser: User = {
@@ -858,4 +873,169 @@ test('encryptOidcToken & hashOidcSessionId enforce AES-256-GCM confidentiality, 
   assert.notEqual(hashA, rawSessionId);
   assert.notEqual(hashA, hashB);
   assert.equal(hashA.length, 64);
+});
+
+test('Thai follow-ups ("แล้ว...ล่ะ" & subject-dropped questions) pull prior topic without pulling on standalone topic switches', () => {
+  const procHistory: ChatMessage[] = [
+    {
+      id: 'm-proc-1',
+      role: 'user',
+      content: 'การจัดซื้อจัดจ้างมีวงเงินอนุมัติอย่างไร',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'm-proc-2',
+      role: 'assistant',
+      content: 'คำสั่งซื้อเกิน $25,000 ต้องให้ CFO อนุมัติก่อนดำเนินการ',
+      timestamp: '2026-12-01T00:00:05.000Z',
+      citations: [
+        {
+          id: 'c-proc',
+          chunkId: 'chk-proc',
+          documentId: 'doc-procurement',
+          documentTitle: 'Procurement Approval Procedure',
+          department: 'Procurement',
+          sourceReference: 'FIN-PROC-04',
+          snippet: 'Over $25,000 requires CFO approval.',
+          score: 0.94,
+          scoreMethod: 'hybrid-demo-tfidf-hash',
+        },
+      ],
+    },
+  ];
+
+  // "แล้ว...ล่ะ" variants
+  for (const q of [
+    'แล้วผู้รับเหมาล่ะ',
+    'แล้วถ้าเกิน 50,000 ล่ะครับ',
+    'ผู้รับเหมาภายนอกล่ะคะ',
+    'แล้วฝ่ายขายล่ะ',
+  ]) {
+    const res = buildConversationalRetrievalQuery(q, procHistory);
+    assert.equal(res.usedHistory, true, `Expected "${q}" to use prior topic`);
+    assert.equal(res.retrievalQuery.toLowerCase().includes('procurement'), true);
+  }
+
+  // Thai subject-dropped follow-ups
+  for (const q of [
+    'ต้องขออนุมัติใคร',
+    'ยื่นที่ไหน',
+    'ใช้เวลากี่วัน',
+    'มีข้อยกเว้นไหม',
+    'ต้องเตรียมเอกสารอะไรบ้าง',
+    'ต่างจากเดิมยังไง',
+    'เบิกได้เท่าไหร่ครับ',
+  ]) {
+    assert.equal(isThaiSubjectDroppedFollowUp(q), true, `Expected "${q}" to match subject-dropped Thai follow-up`);
+    const res = buildConversationalRetrievalQuery(q, procHistory);
+    assert.equal(res.usedHistory, true, `Expected "${q}" to merge prior topic`);
+    assert.equal(res.retrievalQuery.toLowerCase().includes('procurement'), true);
+  }
+
+  // Standalone topic switches in Thai or mixed acronyms MUST NOT pull procurement terms into retrieval
+  for (const standalone of [
+    'นโยบายการลาพักร้อนมีกี่วัน',
+    'ขอวิธีเปลี่ยนรหัสผ่านหน่อย',
+    'วิธีตั้งค่า VPN ทำยังไง',
+    'ขั้นตอนการเบิกค่าเดินทางต่างประเทศ',
+  ]) {
+    assert.equal(isThaiSubjectDroppedFollowUp(standalone), false, `Expected "${standalone}" NOT to look subject-dropped`);
+    const res = buildConversationalRetrievalQuery(standalone, procHistory);
+    assert.equal(res.usedHistory, false, `Expected "${standalone}" NOT to pull prior procurement topic`);
+    assert.equal(res.retrievalQuery, standalone);
+  }
+
+  // Meanwhile, formatted prompt history stays available for the LLM across all turns
+  const historyPrompt = formatConversationHistoryForPrompt(procHistory);
+  assert.ok(historyPrompt.includes('การจัดซื้อจัดจ้าง'));
+});
+
+test('LIVE + SSO enforces minimum 32-character OIDC_SESSION_SECRET', () => {
+  assert.equal(MIN_OIDC_SESSION_SECRET_LENGTH, 32);
+  assert.equal(isOidcSessionSecretValid(undefined), false);
+  assert.equal(isOidcSessionSecretValid('too-short'), false);
+  assert.equal(isOidcSessionSecretValid('   padded-short   '), false);
+  assert.equal(isOidcSessionSecretValid('a'.repeat(31)), false);
+  assert.equal(isOidcSessionSecretValid('a'.repeat(32)), true);
+
+  // Refuses startup in LIVE mode when OIDC_CLIENT_ID is set and secret is missing or short
+  assert.throws(
+    () => assertLiveSsoSessionSecret({ mode: 'LIVE', oidcClientId: 'client-id-1', oidcSessionSecret: undefined }),
+    /OIDC_SESSION_SECRET.*32/,
+  );
+  assert.throws(
+    () => assertLiveSsoSessionSecret({ mode: 'LIVE', oidcClientId: 'client-id-1', oidcSessionSecret: 'x'.repeat(31) }),
+    /OIDC_SESSION_SECRET.*32/,
+  );
+
+  // Passes when secret >= 32 chars, or in DEMO mode, or when SSO client is not enabled
+  assert.doesNotThrow(() =>
+    assertLiveSsoSessionSecret({ mode: 'LIVE', oidcClientId: 'client-id-1', oidcSessionSecret: 's'.repeat(32) }),
+  );
+  assert.doesNotThrow(() =>
+    assertLiveSsoSessionSecret({ mode: 'LIVE', oidcClientId: undefined, oidcSessionSecret: undefined }),
+  );
+  assert.doesNotThrow(() =>
+    assertLiveSsoSessionSecret({ mode: 'DEMO', oidcClientId: 'client-id-1', oidcSessionSecret: undefined }),
+  );
+});
+
+test('extractPdfPages, extractDocxText, and chunkPagedDocument extract text and preserve real 1-based page numbers', async () => {
+  // Valid 2-page PDF preserves exact 1-based pageNumber per chunk
+  const pdfBuf = buildMinimalPdfBuffer([
+    'Page one corporate zero trust policy details and VPN authentication instructions.',
+    'Page two exception approval matrix requires CFO signoff above fifty thousand dollars.',
+  ]);
+  const pdf = await extractPdfPages(pdfBuf);
+  assert.equal(pdf.totalPages, 2);
+  assert.equal(pdf.pages.length, 2);
+  assert.equal(pdf.pages[0].pageNumber, 1);
+  assert.equal(pdf.pages[1].pageNumber, 2);
+  assert.ok(pdf.pages[0].text.includes('Page one corporate zero trust'));
+  assert.ok(pdf.pages[1].text.includes('Page two exception approval'));
+
+  const pdfChunks = chunkPagedDocument(pdf.pages, 400, 60);
+  assert.equal(pdfChunks.length >= 2, true);
+  assert.equal(pdfChunks[0].pageNumber, 1);
+  assert.equal(pdfChunks[pdfChunks.length - 1].pageNumber, 2);
+
+  // Re-chunking combinedTextWithPageBreaks preserves real pageNumber values without fabricating them for plain text
+  const rechunked = chunkText(pdf.combinedTextWithPageBreaks, 400, 60);
+  assert.equal(rechunked[0].pageNumber, 1);
+  assert.equal(rechunked[rechunked.length - 1].pageNumber, 2);
+  const plainChunks = chunkText('Plain markdown text without any PDF form feeds.', 400, 60);
+  assert.equal(plainChunks[0].pageNumber, undefined);
+
+  // Rejects invalid/corrupt PDF signature and textless/scanned PDFs
+  await assert.rejects(() => extractPdfPages(Buffer.from('not-a-pdf')), /Invalid PDF file/);
+  const blankPdf = buildMinimalPdfBuffer(['   ', '   ']);
+  await assert.rejects(() => extractPdfPages(blankPdf), /no extractable text/);
+
+  // Valid DOCX extracts clean paragraph text via mammoth
+  const docxBuf = buildMinimalDocxBuffer([
+    'Apex Vendor Security Standard',
+    'All third-party suppliers must pass SOC 2 Type II review before production access.',
+  ]);
+  const docxText = await extractDocxText(docxBuf);
+  assert.ok(docxText.includes('Apex Vendor Security Standard'));
+  assert.ok(docxText.includes('SOC 2 Type II'));
+
+  // Rejects invalid DOCX container
+  await assert.rejects(() => extractDocxText(Buffer.from('not-a-zip')), /Invalid DOCX file/);
+
+  // Content-Type allowlist accepts PDF & DOCX only for matching extensions
+  assert.equal(isAllowedUploadContentType('application/pdf', 'pdf'), true);
+  assert.equal(isAllowedUploadContentType('application/pdf', 'txt'), false);
+  assert.equal(
+    isAllowedUploadContentType('application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'),
+    true,
+  );
+  assert.equal(
+    isAllowedUploadContentType('image/png', 'pdf'),
+    false,
+  );
+  assert.equal(
+    isAllowedUploadContentType('application/x-msdownload', 'docx'),
+    false,
+  );
 });

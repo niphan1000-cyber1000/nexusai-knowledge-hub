@@ -64,13 +64,14 @@ export function KnowledgeBasePage() {
     fileName: 'new-policy.md',
     content: '',
   });
+  const [selectedBinaryFile, setSelectedBinaryFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [detailDoc, setDetailDoc] = useState<DocumentRecord | null>(null);
   const [detailChunks, setDetailChunks] = useState<Array<Omit<DocumentChunk, 'embedding'>>>([]);
 
-  const { currentUser, showToast, refreshContext } = useAppContext();
+  const { currentUser, showToast, refreshContext, workspaceDefaults } = useAppContext();
 
   const loadAll = async () => {
     setLoading(true);
@@ -130,16 +131,25 @@ export function KnowledgeBasePage() {
   const readBrowserFile = (file: File) => {
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
     const titleGuess = file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
+    const maxMb = workspaceDefaults?.maxDocumentSizeMb ?? 10;
+    if (file.size > maxMb * 1024 * 1024) {
+      showToast(
+        `File "${file.name}" (${formatBytes(file.size)}) exceeds the ${maxMb} MB workspace limit.`,
+        'error',
+      );
+    }
     if (ext === 'pdf' || ext === 'docx') {
+      setSelectedBinaryFile(file);
       setUploadForm((f) => ({
         ...f,
         title: f.title || titleGuess,
         fileName: file.name,
         content: '',
       }));
-      showToast(`Detected .${ext.toUpperCase()}. Submit to record honest unsupported-format rejection or upload TXT/MD/CSV/JSON.`, 'info');
+      showToast(`Selected ${file.name} (${formatBytes(file.size)}) for server-side ${ext.toUpperCase()} text extraction.`, 'info');
       return;
     }
+    setSelectedBinaryFile(null);
     const reader = new FileReader();
     reader.onload = () => {
       setUploadForm((f) => ({
@@ -167,7 +177,9 @@ export function KnowledgeBasePage() {
     setSubmitting(true);
     try {
       const targetKbId = uploadForm.knowledgeBaseId || kbs[0]?.id || '';
-      const bytes = Math.max(12, new TextEncoder().encode(uploadForm.content || 'empty').length);
+      const bytes = selectedBinaryFile
+        ? Math.max(1, selectedBinaryFile.size)
+        : Math.max(12, new TextEncoder().encode(uploadForm.content || 'empty').length);
       const res = await api.uploadDocument({
         knowledgeBaseId: targetKbId,
         title: uploadForm.title,
@@ -180,8 +192,10 @@ export function KnowledgeBasePage() {
         fileName: uploadForm.fileName,
         fileSizeBytes: bytes,
         content: uploadForm.content,
+        file: selectedBinaryFile,
       });
       setUploadModalOpen(false);
+      setSelectedBinaryFile(null);
       showToast(`Document "${res.document.title}" indexed (${res.document.chunkCount} chunks).`, 'success');
       await loadAll();
       void refreshContext();
@@ -207,6 +221,11 @@ export function KnowledgeBasePage() {
     try {
       const res = await api.reindexDocument(docId);
       setDetailDoc(res.document);
+      if (detailDoc?.id === docId) {
+        const detail = await api.getDocumentDetail(docId);
+        setDetailDoc(detail.document);
+        setDetailChunks(detail.chunks);
+      }
       showToast('Document re-indexed successfully.', 'success');
       await loadAll();
     } catch (err) {
@@ -229,7 +248,7 @@ export function KnowledgeBasePage() {
     <div className="space-y-6">
       <PageHeader
         title="Knowledge Base"
-        subtitle="Manage enterprise collections, upload supported documents (TXT, MD, CSV, JSON), and inspect ingestion pipeline stages."
+        subtitle="Manage enterprise collections, upload supported documents (PDF, DOCX, TXT, MD, CSV, JSON), and inspect ingestion pipeline stages."
         actions={
           <>
             <button
@@ -271,7 +290,7 @@ export function KnowledgeBasePage() {
           <div>
             <p className="text-sm font-medium text-slate-100">Drag and drop enterprise files to ingest</p>
             <p className="text-xs text-slate-400">
-              Supported text parsers: TXT, MD, CSV, JSON (max 10 MB). Binary PDF/DOCX are honestly marked unsupported in preview runtime.
+              Supported server-side parsers: PDF (with page numbers), DOCX, TXT, MD, CSV, JSON (max {workspaceDefaults?.maxDocumentSizeMb ?? 10} MB).
             </p>
           </div>
         </div>
@@ -394,7 +413,7 @@ export function KnowledgeBasePage() {
       ) : docs.length === 0 ? (
         <EmptyState
           title="No documents match your authorized filters"
-          description="Upload a TXT, MD, CSV, or JSON document, or switch simulated identity if your role restricts access."
+          description="Upload a PDF, DOCX, TXT, MD, CSV, or JSON document, or switch simulated identity if your role restricts access."
           action={
             <button
               type="button"
@@ -634,18 +653,43 @@ export function KnowledgeBasePage() {
               />
             </label>
           </div>
-          <label className="block">
-            <span className="text-slate-300 font-medium">Document Text Content</span>
-            <textarea
-              rows={7}
-              value={uploadForm.content}
-              onChange={(e) => setUploadForm({ ...uploadForm, content: e.target.value })}
-              className="mt-1 w-full p-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono text-[11px]"
-              placeholder="Paste Markdown, TXT, CSV, or JSON text to run real normalization, chunking, and indexing..."
-            />
-          </label>
+          {selectedBinaryFile ? (
+            <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 p-3 flex items-center justify-between gap-3">
+              <div>
+                <p className="font-medium text-cyan-200">Binary file attached: {selectedBinaryFile.name}</p>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Size: {formatBytes(selectedBinaryFile.size)} · Server will extract text{uploadForm.fileName.toLowerCase().endsWith('.pdf') ? ' and preserve PDF page numbers' : ''}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedBinaryFile(null)}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          ) : (
+            <label className="block">
+              <span className="text-slate-300 font-medium">Document Text Content (or select a PDF / DOCX file above)</span>
+              <textarea
+                rows={7}
+                value={uploadForm.content}
+                onChange={(e) => setUploadForm({ ...uploadForm, content: e.target.value })}
+                className="mt-1 w-full p-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 font-mono text-[11px]"
+                placeholder="Paste Markdown, TXT, CSV, or JSON text, or choose a PDF/DOCX file above for server-side extraction..."
+              />
+            </label>
+          )}
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setUploadModalOpen(false)} className="px-4 py-2 rounded-lg bg-slate-800 text-slate-200 cursor-pointer">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedBinaryFile(null);
+                setUploadModalOpen(false);
+              }}
+              className="px-4 py-2 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
+            >
               Cancel
             </button>
             <button type="submit" disabled={submitting} className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer disabled:opacity-50">
@@ -703,7 +747,11 @@ export function KnowledgeBasePage() {
                   {detailChunks.map((c) => (
                     <div key={c.id} className="rounded-lg border border-slate-800 bg-[#0A101D] p-3">
                       <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1.5">
-                        <span>Chunk #{c.chunkIndex} · {c.section ?? 'Section'}</span>
+                        <span>
+                          Chunk #{c.chunkIndex}
+                          {c.pageNumber !== undefined ? ` · Page ${c.pageNumber}` : ''}
+                          {` · ${c.section ?? 'Section'}`}
+                        </span>
                         <span className="font-mono">{c.tokenEstimate} tok · {c.embeddingSource}</span>
                       </div>
                       <p className="text-slate-300 leading-relaxed whitespace-pre-wrap">{c.text}</p>

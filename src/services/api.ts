@@ -69,9 +69,9 @@ export function setDemoIdentityHeaderEnabled(enabled: boolean) {
   demoIdentityHeaderEnabled = enabled;
 }
 
-function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
+function buildAuthHeaders(extra?: HeadersInit, includeJsonContentType = true): Record<string, string> {
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
     'X-Requested-With': 'NexusAI-Client',
     ...((extra as Record<string, string> | undefined) ?? {}),
   };
@@ -150,7 +150,7 @@ export const api = {
   },
   getDocumentDetail: (id: string) =>
     request<{ document: DocumentRecord; chunks: Array<Omit<DocumentChunk, 'embedding'>> }>(`/api/documents/${id}`),
-  uploadDocument: (body: {
+  uploadDocument: async (body: {
     knowledgeBaseId: string;
     title: string;
     description: string;
@@ -162,7 +162,52 @@ export const api = {
     fileName: string;
     fileSizeBytes: number;
     content: string;
-  }) => request<{ document: DocumentRecord }>('/api/documents/upload', { method: 'POST', body: JSON.stringify(body) }),
+    file?: File | null;
+  }): Promise<{ document: DocumentRecord }> => {
+    if (body.file) {
+      const formData = new FormData();
+      formData.append('knowledgeBaseId', body.knowledgeBaseId);
+      formData.append('title', body.title);
+      formData.append('description', body.description);
+      formData.append('department', body.department);
+      formData.append('category', body.category);
+      formData.append('tags', JSON.stringify(body.tags));
+      formData.append('owner', body.owner);
+      formData.append('classification', body.classification);
+      formData.append('fileName', body.fileName);
+      formData.append('file', body.file, body.fileName);
+
+      const res = await fetch('/api/documents/upload', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(undefined, false),
+        body: formData,
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      if (text) {
+        try {
+          json = JSON.parse(text);
+        } catch {
+          throw new ApiError(`Invalid JSON response (${res.status}).`, res.status, 'INVALID_JSON');
+        }
+      }
+      if (!res.ok) {
+        const errObj = json.error as { message?: string; code?: string } | undefined;
+        throw new ApiError(
+          errObj?.message || `Upload failed (${res.status}).`,
+          res.status,
+          errObj?.code || `HTTP_${res.status}`,
+        );
+      }
+      return json as { document: DocumentRecord };
+    }
+    const { file: _ignored, ...jsonBody } = body;
+    return request<{ document: DocumentRecord }>('/api/documents/upload', {
+      method: 'POST',
+      body: JSON.stringify(jsonBody),
+    });
+  },
   updateDocument: (id: string, body: Partial<Pick<DocumentRecord, 'title' | 'description' | 'department' | 'category' | 'tags' | 'classification'>>) =>
     request<{ document: DocumentRecord }>(`/api/documents/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   reindexDocument: (id: string) =>

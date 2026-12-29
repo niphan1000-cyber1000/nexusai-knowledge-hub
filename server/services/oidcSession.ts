@@ -53,12 +53,27 @@ function sha256Hex(value: string): string {
 
 const TOKEN_ENVELOPE_VERSION = 'v1';
 const TOKEN_AAD = Buffer.from('nexusai-oidc-session-v1', 'utf8');
+export const MIN_OIDC_SESSION_SECRET_LENGTH = 32;
 
-function resolveMasterSecret(secretOverride?: string): Buffer {
-  const configured =
-    secretOverride?.trim() ||
-    process.env['OIDC_SESSION_SECRET']?.trim() ||
-    process.env['SESSION_ENCRYPTION_KEY']?.trim();
+export function hasValidOidcSessionSecret(secretOverride?: string): boolean {
+  const configured = (secretOverride ?? process.env['OIDC_SESSION_SECRET'] ?? '').trim();
+  return configured.length >= MIN_OIDC_SESSION_SECRET_LENGTH;
+}
+
+function resolveMasterSecret(secretOverride?: string, requireExplicitSecret = false): Buffer {
+  const explicitOidcSecret = (secretOverride ?? process.env['OIDC_SESSION_SECRET'] ?? '').trim();
+  if (requireExplicitSecret) {
+    if (explicitOidcSecret.length < MIN_OIDC_SESSION_SECRET_LENGTH) {
+      const err = new Error(
+        `OIDC_SESSION_SECRET must be set to at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters when SSO is enabled in LIVE mode.`,
+      ) as Error & { code?: string; status?: number };
+      err.code = 'OIDC_SESSION_SECRET_INVALID';
+      err.status = 503;
+      throw err;
+    }
+    return crypto.createHash('sha256').update(explicitOidcSecret, 'utf8').digest();
+  }
+  const configured = explicitOidcSecret || process.env['SESSION_ENCRYPTION_KEY']?.trim();
   if (configured) {
     return crypto.createHash('sha256').update(configured, 'utf8').digest();
   }
@@ -68,20 +83,28 @@ function resolveMasterSecret(secretOverride?: string): Buffer {
   return globalStore.__nexusEphemeralSessionSecret;
 }
 
-function derivePurposeKey(info: string, secretOverride?: string): Buffer {
-  const ikm = resolveMasterSecret(secretOverride);
+function derivePurposeKey(info: string, secretOverride?: string, requireExplicitSecret = false): Buffer {
+  const ikm = resolveMasterSecret(secretOverride, requireExplicitSecret);
   return Buffer.from(
     crypto.hkdfSync('sha256', ikm, Buffer.from('nexusai-oidc-salt', 'utf8'), Buffer.from(info, 'utf8'), 32),
   );
 }
 
-export function hashOidcSessionId(rawSessionId: string, secretOverride?: string): string {
-  const hmacKey = derivePurposeKey('oidc-session-id-hmac', secretOverride);
+export function hashOidcSessionId(
+  rawSessionId: string,
+  secretOverride?: string,
+  requireExplicitSecret = false,
+): string {
+  const hmacKey = derivePurposeKey('oidc-session-id-hmac', secretOverride, requireExplicitSecret);
   return crypto.createHmac('sha256', hmacKey).update(rawSessionId, 'utf8').digest('hex');
 }
 
-export function encryptOidcToken(plaintextToken: string, secretOverride?: string): string {
-  const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride);
+export function encryptOidcToken(
+  plaintextToken: string,
+  secretOverride?: string,
+  requireExplicitSecret = false,
+): string {
+  const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride, requireExplicitSecret);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
   cipher.setAAD(TOKEN_AAD);
@@ -90,7 +113,11 @@ export function encryptOidcToken(plaintextToken: string, secretOverride?: string
   return `${TOKEN_ENVELOPE_VERSION}:${iv.toString('base64url')}:${authTag.toString('base64url')}:${ciphertext.toString('base64url')}`;
 }
 
-export function decryptOidcToken(payload: string, secretOverride?: string): string | null {
+export function decryptOidcToken(
+  payload: string,
+  secretOverride?: string,
+  requireExplicitSecret = false,
+): string | null {
   if (!payload || typeof payload !== 'string') return null;
   const parts = payload.split(':');
   if (parts.length !== 4 || parts[0] !== TOKEN_ENVELOPE_VERSION) return null;
@@ -100,13 +127,16 @@ export function decryptOidcToken(payload: string, secretOverride?: string): stri
     const ciphertext = Buffer.from(parts[3], 'base64url');
     if (iv.length !== 12 || authTag.length !== 16) return null;
 
-    const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride);
+    const encKey = derivePurposeKey('oidc-token-aes256gcm', secretOverride, requireExplicitSecret);
     const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, iv);
     decipher.setAAD(TOKEN_AAD);
     decipher.setAuthTag(authTag);
     const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return plain.toString('utf8');
-  } catch {
+  } catch (err) {
+    if ((err as { code?: string }).code === 'OIDC_SESSION_SECRET_INVALID') {
+      throw err;
+    }
     return null;
   }
 }
@@ -362,15 +392,19 @@ export async function savePersistedOidcSession(
     userId?: string | null;
     sessionTimeoutMinutes: number;
     maxTokenLifetimeMs?: number;
+    secretOverride?: string;
+    requireExplicitSecret?: boolean;
   },
   store?: OidcSessionStoreAdapter,
 ): Promise<string> {
   const maxLife = params.maxTokenLifetimeMs ?? 24 * 60 * 60 * 1000;
+  const secretOverride = params.secretOverride;
+  const requireExplicitSecret = Boolean(params.requireExplicitSecret);
   if (store?.saveOidcSessionRecord) {
     const now = Date.now();
     const sessionId = crypto.randomBytes(32).toString('hex');
-    const sessionIdHash = hashOidcSessionId(sessionId);
-    const tokenCiphertext = encryptOidcToken(params.token);
+    const sessionIdHash = hashOidcSessionId(sessionId, secretOverride, requireExplicitSecret);
+    const tokenCiphertext = encryptOidcToken(params.token, secretOverride, requireExplicitSecret);
     const idleCutoffIso = new Date(now - Math.max(1, params.sessionTimeoutMinutes) * 60_000).toISOString();
     await store.purgeExpiredOidcSessions?.(idleCutoffIso).catch(() => undefined);
     await store.saveOidcSessionRecord({
@@ -383,6 +417,7 @@ export async function savePersistedOidcSession(
     });
     return sessionId;
   }
+  resolveMasterSecret(secretOverride, requireExplicitSecret);
   return saveOidcSession(params.token, params.sessionTimeoutMinutes, maxLife);
 }
 
@@ -390,10 +425,13 @@ export async function getPersistedOidcSessionToken(
   sessionId: string | undefined,
   sessionTimeoutMinutes: number,
   store?: OidcSessionStoreAdapter,
+  opts?: { secretOverride?: string; requireExplicitSecret?: boolean },
 ): Promise<string | null> {
   if (!sessionId) return null;
+  const secretOverride = opts?.secretOverride;
+  const requireExplicitSecret = Boolean(opts?.requireExplicitSecret);
   if (store?.getOidcSessionRecord) {
-    const sessionIdHash = hashOidcSessionId(sessionId);
+    const sessionIdHash = hashOidcSessionId(sessionId, secretOverride, requireExplicitSecret);
     const record = await store.getOidcSessionRecord(sessionIdHash);
     if (!record) return null;
     const now = Date.now();
@@ -404,7 +442,7 @@ export async function getPersistedOidcSessionToken(
       await store.deleteOidcSessionRecord?.(sessionIdHash).catch(() => undefined);
       return null;
     }
-    const token = decryptOidcToken(record.tokenCiphertext);
+    const token = decryptOidcToken(record.tokenCiphertext, secretOverride, requireExplicitSecret);
     if (!token) {
       await store.deleteOidcSessionRecord?.(sessionIdHash).catch(() => undefined);
       return null;
@@ -412,16 +450,20 @@ export async function getPersistedOidcSessionToken(
     await store.touchOidcSessionRecord?.(sessionIdHash, new Date(now).toISOString()).catch(() => undefined);
     return token;
   }
+  resolveMasterSecret(secretOverride, requireExplicitSecret);
   return getOidcSessionToken(sessionId, sessionTimeoutMinutes);
 }
 
 export async function deletePersistedOidcSession(
   sessionId: string | undefined,
   store?: OidcSessionStoreAdapter,
+  opts?: { secretOverride?: string; requireExplicitSecret?: boolean },
 ): Promise<void> {
   if (!sessionId) return;
   if (store?.deleteOidcSessionRecord) {
-    await store.deleteOidcSessionRecord(hashOidcSessionId(sessionId));
+    await store.deleteOidcSessionRecord(
+      hashOidcSessionId(sessionId, opts?.secretOverride, Boolean(opts?.requireExplicitSecret)),
+    );
     return;
   }
   deleteOidcSession(sessionId);

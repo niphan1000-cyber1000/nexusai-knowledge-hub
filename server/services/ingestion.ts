@@ -17,7 +17,7 @@ import type {
   User,
 } from '../../shared/types';
 import {
-  SUPPORTED_TEXT_FORMATS,
+  SUPPORTED_UPLOAD_FORMATS,
   extractFileExtension,
   sanitizeFileName,
   scanPromptInjection,
@@ -26,10 +26,13 @@ import {
   DEMO_EMBEDDING_DIMENSIONS,
   DEMO_EMBEDDING_MODEL,
   LIVE_EMBEDDING_MODEL,
+  type TextChunkDraft,
   buildDemoEmbeddingVector,
+  chunkPagedDocument,
   chunkText,
   normalizeText,
 } from '../core/retrieval';
+import { extractDocxText, extractPdfPages } from './documentExtractor';
 import { embedTextsWithGemini, isGeminiConfigured } from './gemini';
 import type { KnowledgeRepository } from './repository';
 
@@ -54,6 +57,8 @@ export interface IngestInput {
   fileSizeBytes: number;
   contentType?: string;
   content: string;
+  contentBase64?: string;
+  binaryBuffer?: Buffer;
   user: User;
 }
 
@@ -65,14 +70,39 @@ const ALLOWED_TEXT_MIME_PREFIXES = [
   'application/markdown',
 ];
 
-export function isAllowedUploadContentType(contentType?: string): boolean {
+export function isAllowedUploadContentType(contentType?: string, fileExt?: string): boolean {
   if (!contentType || !contentType.trim()) return true;
   const lower = contentType.trim().toLowerCase().split(';')[0].trim();
+  const ext = fileExt?.toLowerCase();
+  if (ext === 'pdf') {
+    return (
+      lower === 'application/pdf' ||
+      lower === 'application/x-pdf' ||
+      lower === 'application/octet-stream'
+    );
+  }
+  if (ext === 'docx') {
+    return (
+      lower === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      lower === 'application/zip' ||
+      lower === 'application/x-zip-compressed' ||
+      lower === 'application/octet-stream'
+    );
+  }
   return ALLOWED_TEXT_MIME_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
 export function containsBinaryNullBytes(content: string): boolean {
   return content.includes('\u0000');
+}
+
+function decodeBase64Content(raw?: string): { buffer: Buffer | null; invalid: boolean } {
+  if (!raw || !raw.trim()) return { buffer: null, invalid: false };
+  const cleaned = raw.trim().replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    return { buffer: null, invalid: true };
+  }
+  return { buffer: Buffer.from(cleaned, 'base64'), invalid: false };
 }
 
 function makeServiceError(message: string, code: string, status: number): Error & { code: string; status: number } {
@@ -181,8 +211,12 @@ export async function ingestDocument(
   const id = `doc-${crypto.randomUUID()}`;
   const sourceRef = `DOC-${id.slice(4, 12).toUpperCase()}`;
   const maxBytes = settings.security.maxDocumentSizeMb * 1024 * 1024;
-  // Never trust client-declared fileSizeBytes alone; measure actual UTF-8 payload size.
-  const actualContentBytes = Buffer.byteLength(input.content ?? '', 'utf8');
+  // Never trust client-declared fileSizeBytes alone; measure actual binary or UTF-8 payload size.
+  const base64Decoded = input.binaryBuffer ? { buffer: null, invalid: false } : decodeBase64Content(input.contentBase64);
+  const binaryBuffer = input.binaryBuffer ?? base64Decoded.buffer;
+  const actualContentBytes = binaryBuffer
+    ? binaryBuffer.length
+    : Buffer.byteLength(input.content ?? '', 'utf8');
   const recordedBytes = Math.max(actualContentBytes, input.fileSizeBytes);
 
   const pipeline: IngestionStageRecord[] = [
@@ -249,21 +283,27 @@ export async function ingestDocument(
     return failedDoc;
   };
 
+  if (base64Decoded.invalid) {
+    return saveFailed(
+      1,
+      15,
+      'Invalid base64 binary payload provided for document upload.',
+      SUPPORTED_UPLOAD_FORMATS.includes(ext) ? ext : 'txt',
+    );
+  }
+
   if (actualContentBytes > maxBytes || input.fileSizeBytes > maxBytes) {
     return saveFailed(
       1,
       18,
       `Actual file content (${actualContentBytes} bytes) or declared size exceeds configured ${settings.security.maxDocumentSizeMb} MB limit.`,
-      SUPPORTED_TEXT_FORMATS.includes(ext) ? ext : 'txt',
+      SUPPORTED_UPLOAD_FORMATS.includes(ext) ? ext : 'txt',
     );
   }
 
-  if (!SUPPORTED_TEXT_FORMATS.includes(ext)) {
-    const unsupportedMsg =
-      ext === 'pdf' || ext === 'docx'
-        ? `Binary ${ext.toUpperCase()} extraction is not implemented in this runtime. Upload TXT, MD, CSV, or JSON files instead.`
-        : `Unsupported file format ".${ext || 'unknown'}". Allowed formats: TXT, MD, CSV, JSON.`;
-    return saveFailed(1, 20, unsupportedMsg, ext === 'pdf' || ext === 'docx' ? ext : 'txt');
+  if (!SUPPORTED_UPLOAD_FORMATS.includes(ext)) {
+    const unsupportedMsg = `Unsupported file format ".${ext || 'unknown'}". Allowed formats: PDF, DOCX, TXT, MD, CSV, JSON.`;
+    return saveFailed(1, 20, unsupportedMsg, 'txt');
   }
 
   if (
@@ -279,16 +319,30 @@ export async function ingestDocument(
     );
   }
 
-  if (!isAllowedUploadContentType(input.contentType)) {
+  if (!isAllowedUploadContentType(input.contentType, ext)) {
     return saveFailed(
       1,
       20,
-      `Unsupported content-type "${input.contentType}". Only plain-text, Markdown, CSV, and JSON MIME types are permitted.`,
+      `Unsupported content-type "${input.contentType}" for .${ext} upload.`,
       ext,
     );
   }
 
-  if (containsBinaryNullBytes(input.content ?? '')) {
+  const isBinaryDocument = ext === 'pdf' || ext === 'docx';
+  let rawTextContent = input.content ?? '';
+  if (!isBinaryDocument && binaryBuffer) {
+    if (binaryBuffer.includes(0)) {
+      return saveFailed(
+        1,
+        22,
+        'Binary content detected (null bytes present). Upload valid UTF-8 text files only.',
+        ext,
+      );
+    }
+    rawTextContent = binaryBuffer.toString('utf8');
+  }
+
+  if (!isBinaryDocument && containsBinaryNullBytes(rawTextContent)) {
     return saveFailed(
       1,
       22,
@@ -304,16 +358,53 @@ export async function ingestDocument(
     timestamp: now,
   };
 
-  if (!input.content || input.content.trim().length < 8) {
-    return saveFailed(2, 28, 'Document text content is empty or too short to index (minimum 8 characters).', ext);
+  let normalized = '';
+  let previewText = '';
+  let extractionDetail = '';
+  let drafts: TextChunkDraft[] = [];
+
+  if (ext === 'pdf') {
+    if (!binaryBuffer || binaryBuffer.length === 0) {
+      return saveFailed(2, 28, 'PDF upload requires binary PDF content (file upload or contentBase64).', ext);
+    }
+    try {
+      const pdf = await extractPdfPages(binaryBuffer);
+      normalized = pdf.combinedTextWithPageBreaks;
+      previewText = pdf.previewText;
+      extractionDetail = `Extracted ${normalized.replace(/\f/g, '').length} characters across ${pdf.totalPages} PDF page${pdf.totalPages === 1 ? '' : 's'}.`;
+      drafts = chunkPagedDocument(pdf.pages, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
+    } catch (err) {
+      return saveFailed(2, 30, err instanceof Error ? err.message : 'PDF text extraction failed.', ext);
+    }
+  } else if (ext === 'docx') {
+    if (!binaryBuffer || binaryBuffer.length === 0) {
+      return saveFailed(2, 28, 'DOCX upload requires binary DOCX content (file upload or contentBase64).', ext);
+    }
+    try {
+      normalized = await extractDocxText(binaryBuffer);
+      previewText = normalized.slice(0, 420);
+      extractionDetail = `Extracted ${normalized.length} characters from .docx document.`;
+      drafts = chunkText(normalized, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
+    } catch (err) {
+      return saveFailed(2, 30, err instanceof Error ? err.message : 'DOCX text extraction failed.', ext);
+    }
+  } else {
+    if (!rawTextContent || rawTextContent.trim().length < 8) {
+      return saveFailed(2, 28, 'Document text content is empty or too short to index (minimum 8 characters).', ext);
+    }
+    try {
+      normalized = parseContentToText(ext, rawTextContent);
+      previewText = normalized.slice(0, 420);
+      extractionDetail = `Extracted ${normalized.length} characters from .${ext}.`;
+      drafts = chunkText(normalized, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Text extraction failed.';
+      return saveFailed(2, 30, errMsg, ext);
+    }
   }
 
-  let normalized = '';
-  try {
-    normalized = parseContentToText(ext, input.content);
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Text extraction failed.';
-    return saveFailed(2, 30, errMsg, ext);
+  if (drafts.length === 0) {
+    return saveFailed(2, 30, 'No indexable text chunks could be produced from the document.', ext);
   }
 
   const injectionScan = scanPromptInjection(normalized);
@@ -334,10 +425,9 @@ export async function ingestDocument(
     });
   }
 
-  pipeline[2] = { ...pipeline[2], status: 'completed', detail: `Extracted ${normalized.length} characters from .${ext}.`, timestamp: now };
+  pipeline[2] = { ...pipeline[2], status: 'completed', detail: extractionDetail, timestamp: now };
   pipeline[3] = { ...pipeline[3], status: 'completed', detail: 'Whitespace and heading boundaries normalized.', timestamp: now };
 
-  const drafts = chunkText(normalized, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);
   pipeline[4] = {
     ...pipeline[4],
     status: 'completed',
@@ -425,7 +515,7 @@ export async function ingestDocument(
     embeddingModel: embedded.embeddingModel,
     embeddingDimensions: embedded.embeddingDimensions,
     sourceReference: sourceRef,
-    contentPreview: normalized.slice(0, 420),
+    contentPreview: previewText,
     rawText: normalized,
     pipeline,
     isDemoData: mode === 'DEMO',

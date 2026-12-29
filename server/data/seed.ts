@@ -122,7 +122,7 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
   security: {
     sessionTimeoutMinutes: 60,
     maxDocumentSizeMb: 10,
-    allowedFileFormats: ['txt', 'md', 'csv', 'json'],
+    allowedFileFormats: ['txt', 'md', 'csv', 'json', 'pdf', 'docx'],
     dataRetentionDays: 90,
     chatRetentionDays: 90,
     logSensitivePrompts: false,
