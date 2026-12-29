@@ -381,7 +381,8 @@ export async function ingestDocument(
       return saveFailed(2, 28, 'DOCX upload requires binary DOCX content (file upload or contentBase64).', ext);
     }
     try {
-      normalized = await extractDocxText(binaryBuffer);
+      const maxUncompressedBytes = Math.min(50 * 1024 * 1024, Math.max(1, settings.security.maxDocumentSizeMb) * 5 * 1024 * 1024);
+      normalized = await extractDocxText(binaryBuffer, { maxUncompressedBytes });
       previewText = normalized.slice(0, 420);
       extractionDetail = `Extracted ${normalized.length} characters from .docx document.`;
       drafts = chunkText(normalized, settings.retrieval.chunkSize, settings.retrieval.chunkOverlap);

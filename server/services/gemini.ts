@@ -256,3 +256,100 @@ export async function embedTextsWithGemini(
   return vectors;
 }
 
+export interface QueryRewriteResult {
+  standaloneQuery: string;
+  isFollowUp: boolean;
+  latencyMs: number;
+}
+
+/**
+ * Rewrites a conversational user turn into a standalone retrieval query using Gemini
+ * in LIVE mode. Only incorporates prior topic context when the new turn actually
+ * depends on prior turns; preserves standalone topic switches untouched.
+ */
+export async function rewriteConversationalQueryWithGemini(params: {
+  query: string;
+  conversationHistory: string;
+  model?: string;
+  timeoutMs?: number;
+}): Promise<QueryRewriteResult> {
+  const cleanQuery = params.query.trim();
+  const cleanHistory = params.conversationHistory.trim();
+  if (!cleanHistory) {
+    return { standaloneQuery: cleanQuery, isFollowUp: false, latencyMs: 0 };
+  }
+
+  const ai = getClient();
+  const started = Date.now();
+  const allowedRewriteModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
+  const model = params.model && allowedRewriteModels.has(params.model) ? params.model : 'gemini-helium';
+
+  const systemInstruction = `You are a bilingual (Thai and English) search query rewriter for an enterprise RAG knowledge base.
+Given prior conversation turns and the user's latest message, rewrite the latest message into a concise standalone search query.
+
+Rules:
+1. ONLY include subject/topic context from prior conversation turns if the latest message actually follows up on or omits the subject of that prior topic (e.g., pronouns like it/that/those, Thai anaphora like "แล้ว...ล่ะ", or omitted-subject questions like "ต้องขออนุมัติใคร", "ใช้เวลากี่วัน", "มีข้อยกเว้นไหม", "ยื่นที่ไหน").
+2. If the latest message introduces a NEW or independent topic (for example: prior turn asked about "ลาพักร้อน" and latest message asks "มีที่จอดรถไหม", OR prior turn asked about VPN and latest message asks "procurement approval limit"), set "isFollowUp" to false and set "standaloneQuery" strictly to the new topic/question WITHOUT borrowing words from the previous topic.
+3. Preserve key domain nouns, codes, and the language of the latest message. Keep standaloneQuery under 240 characters.`;
+
+  const prompt = `<conversation_history>
+${cleanHistory}
+</conversation_history>
+
+Latest User Message: ${cleanQuery}`;
+
+  const interaction = await ai.interactions.create(
+    {
+      model,
+      input: prompt,
+      system_instruction: systemInstruction,
+      generation_config: {
+        thinking_level: 'minimal',
+        max_output_tokens: 180,
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            standaloneQuery: { type: 'string' },
+            isFollowUp: { type: 'boolean' },
+          },
+          required: ['standaloneQuery', 'isFollowUp'],
+        },
+      },
+      store: false,
+    },
+    {
+      timeout_ms: params.timeoutMs ?? 8_000,
+      retries: { strategy: 'none' as const },
+    },
+  );
+
+  const rawText = (interaction.output_text?.trim() || extractTextFromInteractionSteps(interaction.steps))
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const latencyMs = Date.now() - started;
+  if (!rawText) {
+    return { standaloneQuery: cleanQuery, isFollowUp: false, latencyMs };
+  }
+
+  try {
+    const parsed = JSON.parse(rawText) as { standaloneQuery?: unknown; isFollowUp?: unknown };
+    const rewritten =
+      typeof parsed.standaloneQuery === 'string' && parsed.standaloneQuery.trim().length > 0
+        ? parsed.standaloneQuery.trim().slice(0, 320)
+        : cleanQuery;
+    return {
+      standaloneQuery: rewritten,
+      isFollowUp: Boolean(parsed.isFollowUp),
+      latencyMs,
+    };
+  } catch {
+    return { standaloneQuery: cleanQuery, isFollowUp: false, latencyMs };
+  }
+}
+

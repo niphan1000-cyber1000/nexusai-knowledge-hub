@@ -68,6 +68,7 @@ import {
   embedTextsWithGemini,
   generateGroundedResponse,
   isGeminiConfigured,
+  rewriteConversationalQueryWithGemini,
   streamGroundedResponse,
 } from './services/gemini';
 import { ingestDocument, reindexDocument } from './services/ingestion';
@@ -114,6 +115,7 @@ export interface CreateAppOptions {
   liveAuthProvider?: AuthProvider;
   isGeminiAvailable?: () => boolean;
   embedTexts?: (texts: string[], expectedDimensions?: number) => Promise<number[][]>;
+  rewriteQuery?: typeof rewriteConversationalQueryWithGemini;
   generateResponse?: typeof generateGroundedResponse;
   streamResponse?: typeof streamGroundedResponse;
   fetchOidcDiscovery?: (url: string) => Promise<{ authorization_endpoint?: string; token_endpoint?: string }>;
@@ -170,6 +172,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   const liveAuthProvider: AuthProvider = options.liveAuthProvider ?? new UnconfiguredLiveAuthProvider();
   const isGeminiAvailable = options.isGeminiAvailable ?? (() => isGeminiConfigured());
   const embedTexts = options.embedTexts ?? embedTextsWithGemini;
+  const rewriteQueryFn = options.rewriteQuery ?? rewriteConversationalQueryWithGemini;
   const generateFn = options.generateResponse ?? generateGroundedResponse;
   const streamFn = options.streamResponse;
 
@@ -1684,7 +1687,50 @@ Please rephrase your request as a factual question about authorized Apex Global 
       }).catch(() => undefined);
     }
 
-    const { retrievalQuery, usedHistory } = buildConversationalRetrievalQuery(query, priorMessages);
+    const conversationHistory = formatConversationHistoryForPrompt(priorMessages);
+    let { retrievalQuery, usedHistory } = buildConversationalRetrievalQuery(query, priorMessages);
+    let llmRewriteStage: { name: string; durationMs: number; status: 'ok' | 'warn' | 'blocked' } | null = null;
+
+    if (conversationHistory && (mode === 'LIVE' || Boolean(options.rewriteQuery))) {
+      if (mode === 'LIVE' && !isGeminiAvailable() && !options.rewriteQuery) {
+        return {
+          status: 503,
+          error: { code: 'GEMINI_KEY_MISSING', message: 'GEMINI_API_KEY is required in LIVE mode.' },
+        };
+      }
+      const rewriteStart = Date.now();
+      try {
+        const rewritten = await rewriteQueryFn({
+          query,
+          conversationHistory,
+          model,
+          timeoutMs: 8_000,
+        });
+        const cleanRewritten = rewritten.standaloneQuery?.trim();
+        if (cleanRewritten) {
+          retrievalQuery = cleanRewritten.slice(0, 400);
+          usedHistory = Boolean(rewritten.isFollowUp);
+        }
+        llmRewriteStage = {
+          name: 'LLM conversational query rewrite',
+          durationMs: Math.max(1, rewritten.latencyMs ?? Date.now() - rewriteStart),
+          status: 'ok',
+        };
+      } catch (err) {
+        if ((err as { code?: string }).code === 'GEMINI_KEY_MISSING') {
+          return {
+            status: 503,
+            error: { code: 'GEMINI_KEY_MISSING', message: 'GEMINI_API_KEY is required in LIVE mode.' },
+          };
+        }
+        llmRewriteStage = {
+          name: 'LLM conversational query rewrite (fallback)',
+          durationMs: Math.max(1, Date.now() - rewriteStart),
+          status: 'warn',
+        };
+      }
+    }
+
     const retStart = Date.now();
     const { results: retrievedResults, meta: retrievalMeta } = await retrievalService.retrieve({
       query: retrievalQuery,
@@ -1725,7 +1771,6 @@ Please rephrase your request as a factual question about authorized Apex Global 
       .join('\n\n');
 
     const activeHistory = usedHistory ? priorMessages : [];
-    const conversationHistory = formatConversationHistoryForPrompt(priorMessages);
     const promptParts: string[] = [];
     if (conversationHistory) {
       promptParts.push(`Prior Conversation History:\n<conversation_history>\n${conversationHistory}\n</conversation_history>`);
@@ -1876,6 +1921,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
             durationMs: 2,
             status: injection.flagged ? ('warn' as const) : ('ok' as const),
           },
+          ...(llmRewriteStage ? [llmRewriteStage] : []),
           ...(usedHistory
             ? [{ name: 'Multi-turn follow-up context resolution', durationMs: 1, status: 'ok' as const }]
             : []),

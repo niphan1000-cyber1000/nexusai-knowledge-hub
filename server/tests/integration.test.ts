@@ -23,7 +23,13 @@ import {
 } from '../core/retrieval';
 import type { IntegrationCheck, User } from '../../shared/types';
 import { clearAllOidcTestStores } from '../services/oidcSession';
-import { buildMinimalDocxBuffer, buildMinimalPdfBuffer } from './fixtures';
+import {
+  buildMinimalDocxBuffer,
+  buildMinimalPdfBuffer,
+  buildRealThaiPdfBuffer,
+  buildControlCharPdfBuffer,
+  buildDeflatedDocxZipBombBuffer,
+} from './fixtures';
 
 const liveAdmin: User = {
   id: 'live-admin',
@@ -2695,4 +2701,293 @@ test('Server-side PDF and DOCX uploads extract text, preserve real PDF page numb
     await srv.close();
   }
 });
+
+test('Thai PDF upload indexes accurate text, control-character PDF fails closed (never Indexed), and compressed DOCX ZIP bomb is blocked before mammoth', async () => {
+  const srv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+
+  try {
+    // 1. Real NotoSansThai 2-page PDF -> Indexed cleanly with searchable Thai text & page numbers
+    const realThaiPdf = buildRealThaiPdfBuffer();
+    const thaiForm = new FormData();
+    thaiForm.set('knowledgeBaseId', 'kb-people-ops');
+    thaiForm.set('title', 'คู่มือพนักงานภาษาไทย (PDF)');
+    thaiForm.set('department', 'Human Resources');
+    thaiForm.set('category', 'Policy');
+    thaiForm.set('classification', 'Internal');
+    thaiForm.set('fileName', 'thai-employee-guide.pdf');
+    thaiForm.set('file', new Blob([new Uint8Array(realThaiPdf)], { type: 'application/pdf' }), 'thai-employee-guide.pdf');
+
+    const thaiRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: thaiForm,
+    });
+    assert.equal(thaiRes.status, 201);
+    const thaiBody = await thaiRes.json();
+    assert.equal(thaiBody.document.processingStatus, 'Indexed');
+    assert.ok(thaiBody.document.chunkCount >= 2);
+
+    const detailBody = await (
+      await fetch(`${srv.baseUrl}/api/documents/${thaiBody.document.id}`, {
+        headers: { 'X-Nexus-User-Id': 'user-admin' },
+      })
+    ).json();
+    assert.ok(detailBody.chunks.some((c: { text: string; pageNumber?: number }) => c.pageNumber === 1 && c.text.includes('สิทธิ์ลาพักร้อนได้ 10 วัน')));
+    assert.ok(detailBody.chunks.some((c: { text: string; pageNumber?: number }) => c.pageNumber === 2 && c.text.includes('เคาน์เตอร์')));
+
+    // 2. PDF emitting abnormal replacement/corrupted characters MUST fail (422 + status Failed, NEVER Indexed)
+    const badControlPdf = buildControlCharPdfBuffer('FFFD');
+    const badPdfForm = new FormData();
+    badPdfForm.set('knowledgeBaseId', 'kb-people-ops');
+    badPdfForm.set('title', 'Corrupted Control PDF');
+    badPdfForm.set('department', 'Human Resources');
+    badPdfForm.set('classification', 'Internal');
+    badPdfForm.set('fileName', 'corrupted-control.pdf');
+    badPdfForm.set('file', new Blob([new Uint8Array(badControlPdf)], { type: 'application/pdf' }), 'corrupted-control.pdf');
+
+    const badPdfRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: badPdfForm,
+    });
+    assert.equal(badPdfRes.status, 422);
+    const badPdfBody = await badPdfRes.json();
+    assert.equal(badPdfBody.document.processingStatus, 'Failed');
+    assert.match(badPdfBody.document.errorMessage, /abnormal control/i);
+
+    // Confirm corrupted document is absent from search index
+    const searchBadRes = await (
+      await fetch(`${srv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+        body: JSON.stringify({ query: 'NormalPrefix CorruptedSuffix', mode: 'keyword' }),
+      })
+    ).json();
+    assert.equal(
+      searchBadRes.results.some((r: { documentId: string }) => r.documentId === badPdfBody.document.id),
+      false,
+    );
+
+    // 3. Tiny compressed DOCX expanding to 6 MB (> 5 MB cap when maxDocumentSizeMb=1) -> rejected 422 Failed before mammoth
+    const currentSettings = (
+      await (await fetch(`${srv.baseUrl}/api/settings`, { headers: { 'X-Nexus-User-Id': 'user-admin' } })).json()
+    ).settings;
+    await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        ...currentSettings,
+        security: { ...currentSettings.security, maxDocumentSizeMb: 1 },
+      }),
+    });
+
+    const zipBombDocx = buildDeflatedDocxZipBombBuffer(6 * 1024 * 1024, { spoofDeclaredSize: 128 });
+    assert.ok(zipBombDocx.length < 32 * 1024); // Compressed upload is < 32 KB (passes upload size gate)
+    const bombForm = new FormData();
+    bombForm.set('knowledgeBaseId', 'kb-people-ops');
+    bombForm.set('title', 'DOCX ZIP Bomb');
+    bombForm.set('department', 'Human Resources');
+    bombForm.set('classification', 'Internal');
+    bombForm.set('fileName', 'zip-bomb.docx');
+    bombForm.set(
+      'file',
+      new Blob([new Uint8Array(zipBombDocx)], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      }),
+      'zip-bomb.docx',
+    );
+    const bombRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+      body: bombForm,
+    });
+    assert.equal(bombRes.status, 422);
+    const bombBody = await bombRes.json();
+    assert.equal(bombBody.document.processingStatus, 'Failed');
+    assert.match(bombBody.document.errorMessage, /decompressed ZIP size/i);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('LIVE mode rewrites multi-turn follow-ups via LLM before retrieval and keeps topic switch "มีที่จอดรถไหม" on ระเบียบที่จอดรถ', async () => {
+  // Deterministic 4D domain vectors: leave=[1,0,0,0], parking=[0,1,0,0], other=[0,0,1,0]
+  const topicVector = (text: string): number[] => {
+    if (text.includes('จอดรถ')) return [0, 1, 0, 0];
+    if (text.includes('ลาพักร้อน')) return [1, 0, 0, 0];
+    return [0, 0, 1, 0];
+  };
+
+  const repo = new DemoRepository({ seed: false, initialMode: 'LIVE' });
+  await repo.saveKnowledgeBase({
+    id: 'kb-live-hr',
+    name: 'Live HR & Facilities KB',
+    description: 'Authorized LIVE HR and facilities policies',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Live Admin',
+    ownerId: liveAdmin.id,
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: 'gemini-embedding-2',
+    embeddingDimensions: 4,
+    vectorBackend: 'demo-local',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    isDemoData: false,
+  });
+
+  const liveAuthProvider: AuthProvider = {
+    name: 'test-live-bearer',
+    isConfigured: () => true,
+    async verifyRequest(req: Request) {
+      return req.header('authorization') === 'Bearer live-admin-token' ? liveAdmin : null;
+    },
+    async checkHealth() {
+      return { status: 'connected', label: 'Test Live Auth', detail: 'Active' };
+    },
+  };
+
+  const rewriteCalls: Array<{ query: string; conversationHistory: string }> = [];
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '', embeddingDimensions: 4 },
+    repository: repo,
+    liveAuthProvider,
+    isGeminiAvailable: () => true,
+    embedTexts: async (texts) => texts.map((t) => topicVector(t)),
+    rewriteQuery: async ({ query, conversationHistory }) => {
+      rewriteCalls.push({ query, conversationHistory });
+      if (query.includes('ที่จอดรถ')) {
+        return { standaloneQuery: 'มีที่จอดรถไหม ระเบียบที่จอดรถ', isFollowUp: false, latencyMs: 12 };
+      }
+      if (query.includes('อนุมัติใคร')) {
+        return { standaloneQuery: 'การลาพักร้อนต้องขออนุมัติใคร', isFollowUp: true, latencyMs: 14 };
+      }
+      return { standaloneQuery: query, isFollowUp: false, latencyMs: 10 };
+    },
+    generateResponse: async ({ prompt }) => ({
+      model: 'gemini-helium',
+      text: prompt.includes('ระเบียบที่จอดรถ')
+        ? 'มีสิทธิ์จอดรถที่อาคารจอดรถพนักงานตาม **ระเบียบที่จอดรถพนักงาน**'
+        : 'อ้างอิงตาม **ระเบียบการลาพักร้อนประจำปี** หัวหน้าฝ่ายบุคคลเป็นผู้พิจารณาอนุมัติ',
+      inputTokens: 120,
+      outputTokens: 36,
+      latencyMs: 18,
+    }),
+  });
+
+  try {
+    const uploadDoc = async (title: string, fileName: string, content: string) => {
+      const res = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer live-admin-token',
+        },
+        body: JSON.stringify({
+          knowledgeBaseId: 'kb-live-hr',
+          title,
+          description: title,
+          department: 'Human Resources',
+          category: 'Policy',
+          tags: ['policy'],
+          owner: 'Live Admin',
+          classification: 'Internal',
+          fileName,
+          fileSizeBytes: Buffer.byteLength(content, 'utf8'),
+          content,
+        }),
+      });
+      assert.equal(res.status, 201);
+    };
+
+    await uploadDoc(
+      'ระเบียบการลาพักร้อนประจำปี',
+      'annual-leave.md',
+      'พนักงานประจำที่มีอายุงานครบหนึ่งปีมีสิทธิ์ลาพักร้อนได้ 10 วันต่อปี หัวหน้าฝ่ายบุคคลเป็นผู้พิจารณาอนุมัติ',
+    );
+    await uploadDoc(
+      'ระเบียบที่จอดรถพนักงาน',
+      'parking-policy.md',
+      'ระเบียบที่จอดรถพนักงาน: มีที่จอดรถให้บริการสำหรับพนักงานที่อาคาร A และ B จอดฟรี 2 ชั่วโมงแรกที่เคาน์เตอร์',
+    );
+
+    // Turn 1: Annual leave
+    const t1Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer live-admin-token' },
+      body: JSON.stringify({
+        query: 'ลาพักร้อน',
+        knowledgeBaseId: 'kb-live-hr',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t1Res.status, 200);
+    const t1 = await t1Res.json();
+    assert.equal(t1.assistantMessage.citations[0].documentTitle, 'ระเบียบการลาพักร้อนประจำปี');
+    assert.equal(rewriteCalls.length, 0);
+
+    // Turn 2: Topic switch "มีที่จอดรถไหม" -> LIVE LLM rewriter keeps standalone parking topic -> retrieves ระเบียบที่จอดรถพนักงาน
+    const t2Res = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer live-admin-token' },
+      body: JSON.stringify({
+        conversationId: t1.conversation.id,
+        query: 'มีที่จอดรถไหม',
+        knowledgeBaseId: 'kb-live-hr',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(t2Res.status, 200);
+    const t2 = await t2Res.json();
+    assert.equal(rewriteCalls.length, 1);
+    assert.equal(rewriteCalls[0].query, 'มีที่จอดรถไหม');
+    assert.equal(t2.assistantMessage.citations[0].documentTitle, 'ระเบียบที่จอดรถพนักงาน');
+    assert.equal(
+      t2.assistantMessage.retrievalDetails.pipelineStages.some((s: { name: string }) =>
+        s.name === 'LLM conversational query rewrite',
+      ),
+      true,
+    );
+
+    // Turn 3 (in separate leave conversation): subject-dropped follow-up "ต้องขออนุมัติใคร" -> rewritten to complete query -> retrieves ระเบียบการลาพักร้อนประจำปี
+    const leaveOnlyRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer live-admin-token' },
+      body: JSON.stringify({
+        query: 'ลาพักร้อน',
+        knowledgeBaseId: 'kb-live-hr',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    const leaveConv = await leaveOnlyRes.json();
+
+    const followUpRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer live-admin-token' },
+      body: JSON.stringify({
+        conversationId: leaveConv.conversation.id,
+        query: 'ต้องขออนุมัติใคร',
+        knowledgeBaseId: 'kb-live-hr',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(followUpRes.status, 200);
+    const followUp = await followUpRes.json();
+    assert.equal(followUp.assistantMessage.citations[0].documentTitle, 'ระเบียบการลาพักร้อนประจำปี');
+    assert.equal(
+      followUp.assistantMessage.retrievalDetails.pipelineStages.some((s: { name: string }) =>
+        s.name === 'Multi-turn follow-up context resolution',
+      ),
+      true,
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
 

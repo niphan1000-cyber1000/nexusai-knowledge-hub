@@ -75,10 +75,15 @@ import {
 import {
   extractPdfPages,
   extractDocxText,
+  findAbnormalControlCharacters,
+  inspectDocxZipBeforeExtract,
 } from '../services/documentExtractor';
 import {
   buildMinimalPdfBuffer,
   buildMinimalDocxBuffer,
+  buildRealThaiPdfBuffer,
+  buildControlCharPdfBuffer,
+  buildDeflatedDocxZipBombBuffer,
 } from '../tests/fixtures';
 import type { AgentExecution, ChatMessage, DocumentChunk, DocumentRecord, User } from '../../shared/types';
 
@@ -1039,3 +1044,98 @@ test('extractPdfPages, extractDocxText, and chunkPagedDocument extract text and 
     false,
   );
 });
+
+test('Real Chromium NotoSansThai PDF extracts clean Thai vowels/tone marks and rejects abnormal control characters', async () => {
+  const realThaiPdf = buildRealThaiPdfBuffer();
+  const extracted = await extractPdfPages(realThaiPdf);
+
+  assert.equal(extracted.totalPages, 2);
+  assert.equal(extracted.pages.length, 2);
+  assert.equal(extracted.pages[0].pageNumber, 1);
+  assert.equal(extracted.pages[1].pageNumber, 2);
+
+  // Every tricky Thai tone mark & sara am/sara uee cluster must survive intact with zero NUL/control bytes
+  assert.ok(extracted.pages[0].text.includes('ระเบียบการลาพักร้อนประจำปี'));
+  assert.ok(extracted.pages[0].text.includes('พนักงานประจำที่มีอายุงานครบหนึ่งปีมีสิทธิ์ลาพักร้อนได้ 10 วันต่อปี'));
+  assert.ok(extracted.pages[1].text.includes('คู่มือที่จอดรถและเคาน์เตอร์บริการ'));
+  assert.ok(extracted.pages[1].text.includes('ชั่วโมงแรกที่เคาน์เตอร์'));
+  assert.deepEqual(findAbnormalControlCharacters(extracted.pages.map((p) => p.text).join('\n')), []);
+
+  // Direct guard rejects C0 NUL / BEL control bytes, and MuPDF PDFs emitting U+FFFD or legacy PUA Thai glyphs fail closed
+  const { assertNoAbnormalControlCharacters } = await import('../services/documentExtractor');
+  assert.throws(() => assertNoAbnormalControlCharacters('bad\u0000text', 'PDF page 1'), /U\+0000/);
+  assert.throws(() => assertNoAbnormalControlCharacters('bad\u0007text', 'PDF page 1'), /U\+0007/);
+
+  const replacementPdf = buildControlCharPdfBuffer('FFFD');
+  await assert.rejects(() => extractPdfPages(replacementPdf), /abnormal control or corrupted characters/i);
+
+  const puaPdf = buildControlCharPdfBuffer('F70A');
+  await assert.rejects(() => extractPdfPages(puaPdf), /abnormal control or corrupted characters/i);
+});
+
+test('inspectDocxZipBeforeExtract enforces decompressed ZIP budget even with spoofed headers', async () => {
+  const cleanDocx = buildMinimalDocxBuffer(['Standard Compliance Procedure Document', 'All checks pass cleanly.']);
+  const cleanInspection = await inspectDocxZipBeforeExtract(cleanDocx, { maxUncompressedBytes: 512 * 1024 });
+  assert.equal(cleanInspection.hasWordDocumentXml, true);
+  assert.ok(cleanInspection.actualUncompressedBytes < 64 * 1024);
+
+  // Honest oversized declared uncompressed payload -> rejected immediately before mammoth
+  const bombHonest = buildDeflatedDocxZipBombBuffer(2 * 1024 * 1024);
+  assert.ok(bombHonest.length < 32 * 1024);
+  await assert.rejects(
+    () => extractDocxText(bombHonest, { maxUncompressedBytes: 512 * 1024 }),
+    /decompressed ZIP size/i,
+  );
+
+  // Spoofed header claiming 64 bytes while compressed entry actually expands to 2 MB -> caught via streaming inflate budget
+  const bombSpoofed = buildDeflatedDocxZipBombBuffer(2 * 1024 * 1024, { spoofDeclaredSize: 64 });
+  assert.ok(bombSpoofed.length < 32 * 1024);
+  await assert.rejects(
+    () => extractDocxText(bombSpoofed, { maxUncompressedBytes: 512 * 1024 }),
+    /decompressed ZIP size exceeds/i,
+  );
+});
+
+test('Thai topic switch "มีที่จอดรถไหม" after "ลาพักร้อน" never merges leave keywords while generic "มีข้อยกเว้นไหม" remains a follow-up', () => {
+  const leaveHistory: ChatMessage[] = [
+    {
+      id: 'm-leave-u',
+      role: 'user',
+      content: 'การลาพักร้อนมีกี่วัน',
+      timestamp: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'm-leave-a',
+      role: 'assistant',
+      content: 'พนักงานประจำที่มีอายุงานครบหนึ่งปีมีสิทธิ์ลาพักร้อนได้ 10 วันต่อปี',
+      timestamp: '2026-12-01T00:00:05.000Z',
+      citations: [
+        {
+          id: 'c-leave',
+          chunkId: 'chk-leave',
+          documentId: 'doc-leave',
+          documentTitle: 'ระเบียบการลาพักร้อนประจำปี',
+          department: 'Human Resources',
+          sourceReference: 'HR-LEAVE-01',
+          snippet: 'ลาพักร้อนได้ 10 วันต่อปี',
+          score: 0.92,
+          scoreMethod: 'hybrid-demo-tfidf-hash',
+        },
+      ],
+    },
+  ];
+
+  // Concrete new topic noun after "มี..." -> NOT a subject-dropped follow-up
+  assert.equal(isThaiSubjectDroppedFollowUp('มีที่จอดรถไหม'), false);
+  const parkingSwitch = buildConversationalRetrievalQuery('มีที่จอดรถไหม', leaveHistory);
+  assert.equal(parkingSwitch.usedHistory, false);
+  assert.equal(parkingSwitch.retrievalQuery, 'มีที่จอดรถไหม');
+  assert.equal(parkingSwitch.retrievalQuery.includes('ลาพักร้อน'), false);
+
+  // Generic existence follow-ups remain recognized
+  assert.equal(isThaiSubjectDroppedFollowUp('มีข้อยกเว้นไหม'), true);
+  assert.equal(isThaiSubjectDroppedFollowUp('มีเงื่อนไขอะไรบ้าง'), true);
+  const genericFollowUp = buildConversationalRetrievalQuery('มีข้อยกเว้นไหม', leaveHistory);
+  assert.equal(genericFollowUp.usedHistory, true);
+});
+

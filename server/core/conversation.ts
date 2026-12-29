@@ -12,14 +12,16 @@ const THAI_SCRIPT_ONLY_CHECK_RE = /[\u0E00-\u0E7F]/;
 const THAI_EXPLICIT_TOPIC_INTRO_RE =
   /(?:วิธี|นโยบาย|ระเบียบ|คู่มือ|มาตรฐาน|หลักเกณฑ์|แนวทาง|ขั้นตอนการ|การขอ|การลา|การเบิก|การซื้อ|การตั้งค่า|การเปลี่ยน|การกู้คืน)/;
 const THAI_SUBJECTLESS_START_RE =
-  /^(?:ต้อง|ควร|จะ|ยัง|ไม่|ได้|มี|ใช้|ทำ|ยื่น|ส่ง|แจ้ง|ติดต่อ|ขอ|เบิก|ต่อ|ต่าง|แตกต่าง|ครอบคลุม|นับ|คิด|คำนวณ|หัก|จ่าย|คืน|รับ|อนุมัติ|พิจารณา|ตรวจสอบ|เปิด|ปิด|เริ่ม|หมด|เป็น|อยู่|ให้|ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|เงื่อนไข|ขั้นตอน|รายละเอียด|ข้อยกเว้น|ข้อจำกัด|กำหนด|ระยะเวลา|เอกสาร|หลักฐาน|แบบฟอร์ม|ช่องทาง|วงเงิน|บทลงโทษ|ผลกระทบ|ถ้า|หาก)/;
+  /^(?:ต้อง|ควร|จะ|ยัง|ไม่(?!มี)|ได้|ใช้|ทำ|ยื่น|ส่ง|แจ้ง|ติดต่อ|ขอ|เบิก|ต่อ|ต่าง|แตกต่าง|ครอบคลุม|นับ|คิด|คำนวณ|หัก|จ่าย|คืน|รับ|อนุมัติ|พิจารณา|ตรวจสอบ|เปิด|ปิด|เริ่ม|หมด|เป็น|อยู่|ให้|ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|เงื่อนไข|ขั้นตอน|รายละเอียด|ข้อยกเว้น|ข้อจำกัด|กำหนด|ระยะเวลา|เอกสาร|หลักฐาน|แบบฟอร์ม|ช่องทาง|วงเงิน|บทลงโทษ|ผลกระทบ|ถ้า|หาก)/;
+const THAI_GENERIC_EXISTENCE_FOLLOWUP_RE =
+  /^(?:ไม่|ยัง)?มี(?:แค่|เพียง)?(?:ข้อยกเว้น|ข้อจำกัด|ข้อห้าม|เงื่อนไข|รายละเอียด|ผลกระทบ|ค่าปรับ|ค่าธรรมเนียม|เอกสาร|หลักฐาน|แบบฟอร์ม|ช่องทาง|ขั้นตอน|กำหนด|ระยะเวลา|วงเงิน|บทลงโทษ|ตัวอย่าง|กี่(?:วัน|ชั่วโมง|ครั้ง|คน|เดือน|ปี|ขั้น|ระดับ|แบบ)|เท่าไหร่|เท่าไร|อะไร|เพิ่ม|บ้าง|ไหม|มั้ย|หรือเปล่า|รึเปล่า|เหรอ|หรอ)/;
 const THAI_QUESTION_CUE_RE =
-  /(?:ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|ไหม|มั้ย|หรือเปล่า|รึเปล่า|ได้ไหม|ได้มั้ย|บ้าง|หน่อย|ล่ะ|หล่ะ|\?)/;
+  /(?:ใคร|ที่ไหน|เมื่อไหร่|เมื่อไร|ยังไง|อย่างไร|กี่|เท่าไหร่|เท่าไร|นาน|อะไร|ไหม|มั้ย|หรือเปล่า|รึเปล่า|เหรอ|หรอ|ได้ไหม|ได้มั้ย|บ้าง|หน่อย|ล่ะ|หล่ะ|\?)/;
 
 /**
  * Detects concise Thai follow-up questions that omit the subject/topic noun
  * (e.g., "ต้องขออนุมัติใคร", "ใช้เวลากี่วัน", "มีข้อยกเว้นไหม", "ยื่นที่ไหน")
- * while leaving standalone Thai topic-switch queries untouched.
+ * while leaving standalone Thai topic-switch queries (e.g., "มีที่จอดรถไหม") untouched.
  */
 export function isThaiSubjectDroppedFollowUp(query: string): boolean {
   const clean = query
@@ -36,7 +38,10 @@ export function isThaiSubjectDroppedFollowUp(query: string): boolean {
   if (THAI_EXPLICIT_TOPIC_INTRO_RE.test(clean)) {
     return false;
   }
-  return THAI_SUBJECTLESS_START_RE.test(clean) && THAI_QUESTION_CUE_RE.test(clean);
+  return (
+    (THAI_SUBJECTLESS_START_RE.test(clean) || THAI_GENERIC_EXISTENCE_FOLLOWUP_RE.test(clean)) &&
+    THAI_QUESTION_CUE_RE.test(clean)
+  );
 }
 
 const GENERIC_FRAMING_TOKENS = new Set([
@@ -44,7 +49,12 @@ const GENERIC_FRAMING_TOKENS = new Set([
   'why', 'how', 'what', 'when', 'where', 'who', 'which', 'many', 'much', 'long', 'else',
   'details', 'detail', 'info', 'information', 'please', 'give', 'show', 'list',
   'ช่วย', 'บอก', 'อธิบาย', 'สรุป', 'หน่อย', 'คือ', 'อะไร', 'กี่', 'เท่าไร', 'เท่าไหร่',
-  'ยังไง', 'อย่างไร', 'ทำไม', 'แค่ไหน', 'นาน', 'บ้าง', 'ไหม', 'มั้ย', 'ครับ', 'ค่ะ', 'คะ',
+  'ยังไง', 'อย่างไร', 'ทำไม', 'แค่ไหน', 'นาน', 'บ้าง', 'ไหม', 'มั้ย', 'เหรอ', 'หรอ', 'ครับ', 'ค่ะ', 'คะ',
+]);
+
+const THAI_OVERLAP_STOP_WORDS = new Set([
+  'มี', 'ไม่มี', 'ได้', 'ไม่ได้', 'เป็น', 'อยู่', 'จะ', 'ต้อง', 'ควร', 'ให้', 'มา', 'ไป',
+  'ที่', 'ใน', 'ของ', 'และ', 'กับ', 'หรือ', 'ไม่', 'ใช่', 'ทำ', 'ขอ', 'ใช้', 'ใคร', 'ไหน',
 ]);
 
 function isEligibleHistoryMessage(msg: ChatMessage): boolean {
@@ -79,6 +89,7 @@ export function buildConversationalRetrievalQuery(
 
   const queryTokens = tokenize(clean);
   const contentTokens = queryTokens.filter((t) => !GENERIC_FRAMING_TOKENS.has(t));
+  const overlapCandidates = contentTokens.filter((t) => !THAI_OVERLAP_STOP_WORDS.has(t));
 
   const lastAssistant = [...previousMessages]
     .reverse()
@@ -97,7 +108,7 @@ export function buildConversationalRetrievalQuery(
   const hasAnaphoraCue = ANAPHORA_OR_FOLLOWUP_RE.test(clean);
   const isThaiSubjectDropped = isThaiSubjectDroppedFollowUp(clean);
   const isUnderspecified = contentTokens.length <= 1;
-  const hasPriorOverlap = contentTokens.some((t) => priorTopicTokens.has(t));
+  const hasPriorOverlap = overlapCandidates.some((t) => priorTopicTokens.has(t));
   const looksLikeFollowUp =
     hasAnaphoraCue ||
     isThaiSubjectDropped ||
