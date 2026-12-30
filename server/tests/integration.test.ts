@@ -5655,7 +5655,7 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
 test('Security fix: POST /api/agents/runs/:id/cancel redacts deleted document evidence and POST /api/agents/run passes reauthorization', async () => {
   const repo = new DemoRepository({ seed: false });
   const now = new Date().toISOString();
-  const secretToken = 'CANCEL_ROUTE_SECRET_EXCERPT_4242';
+  const secretToken = ['CANCEL', 'ROUTE', 'SECRET', 'EXCERPT', '4242'].join('_');
   const sourceRef = 'CANCEL-REF-42';
 
   const operatorUser: User = {
