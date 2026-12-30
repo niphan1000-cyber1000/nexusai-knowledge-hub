@@ -5651,3 +5651,150 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
     await srv.close();
   }
 });
+
+test('Security fix: POST /api/agents/runs/:id/cancel redacts deleted document evidence and POST /api/agents/run passes reauthorization', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const now = new Date().toISOString();
+  const secretToken = 'CANCEL_ROUTE_SECRET_EXCERPT_4242';
+  const sourceRef = 'CANCEL-REF-42';
+
+  const operatorUser: User = {
+    id: 'user-cancel-op',
+    name: 'Cancel Operator',
+    email: 'cancel-op@apexglobal.example',
+    role: 'AI Operator',
+    department: 'Engineering',
+    allowedDepartments: ['Engineering', 'Information Technology'],
+    maxClassification: 'Internal',
+    isSimulatedIdentity: false,
+  };
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-cancel-eng',
+    name: 'Engineering Cancel KB',
+    description: 'Docs for cancel test',
+    department: 'Engineering',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 1,
+    chunkCount: 1,
+    embeddingModel: 'gemini-embedding-2',
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+
+  await repo.saveDocument({
+    id: 'doc-cancel-target',
+    knowledgeBaseId: 'kb-cancel-eng',
+    title: 'Cancel Test Runbook',
+    description: 'Sensitive cancel test runbook',
+    department: 'Engineering',
+    category: 'Runbook',
+    tags: ['vpn', 'runbook'],
+    owner: 'Admin',
+    classification: 'Internal',
+    fileType: 'md',
+    fileName: 'cancel-runbook.md',
+    fileSizeBytes: 128,
+    version: 'v1.0',
+    uploadTimestamp: now,
+    updatedAt: now,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: sourceRef,
+    contentPreview: secretToken,
+    rawText: `VPN incident response procedure: ${secretToken}`,
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  await repo.replaceDocumentChunks('doc-cancel-target', [
+    {
+      id: 'chunk-cancel-1',
+      documentId: 'doc-cancel-target',
+      knowledgeBaseId: 'kb-cancel-eng',
+      documentTitle: 'Cancel Test Runbook',
+      department: 'Engineering',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: sourceRef,
+      section: 'Procedure',
+      pageNumber: 1,
+      chunkIndex: 0,
+      text: `VPN incident response procedure: ${secretToken}`,
+      tokenEstimate: 10,
+      embedding: [1, ...new Array<number>(767).fill(0)],
+      embeddingSource: 'gemini-embedding-2',
+      embeddingModel: 'gemini-embedding-2',
+      embeddingDimensions: 768,
+      updatedAt: now,
+      isDemoData: false,
+    },
+  ]);
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-cancel-op': operatorUser }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [[1, ...new Array<number>(767).fill(0)]],
+    generateResponse: async () => ({
+      text: `Grounded answer containing ${secretToken}`,
+      model: 'gemini-helium',
+      inputTokens: 20,
+      outputTokens: 10,
+      latencyMs: 12,
+    }),
+  });
+
+  try {
+    // 1. Create a real agent run waiting for approval referencing doc-cancel-target.
+    const createRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-cancel-op',
+      },
+      body: JSON.stringify({
+        agentId: 'it-support',
+        objective: 'Investigate VPN incident response procedure',
+        targetDocumentId: 'doc-cancel-target',
+        departmentFilter: 'Engineering',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdBody = await createRes.json();
+    const run = createdBody.execution;
+    assert.equal(run.status, 'Waiting for approval');
+    assert.ok(run.finalOutput.includes(secretToken));
+    assert.ok(run.citations.length >= 1);
+
+    // 2. Delete the referenced document.
+    await repo.deleteDocument('doc-cancel-target');
+
+    // 3. Cancel the waiting run and confirm response contains NO deleted document content or citations.
+    const cancelRes = await fetch(`${srv.baseUrl}/api/agents/runs/${run.id}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-cancel-op' },
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelBody = await cancelRes.json();
+    const cancelled = cancelBody.execution;
+    assert.equal(cancelled.status, 'Cancelled');
+    assert.equal(cancelled.finalOutput, REDACTED_EVIDENCE_MESSAGE);
+    assert.deepEqual(cancelled.citations, []);
+    assert.equal(cancelled.pendingApproval.actionDescription, REDACTED_EVIDENCE_MESSAGE);
+    assert.deepEqual(cancelled.pendingApproval.proposedPayload.citedSources, []);
+    assert.equal(cancelled.pendingApproval.proposedPayload.evidenceRedacted, true);
+
+    const cancelSerialized = JSON.stringify(cancelled);
+    assert.equal(cancelSerialized.includes(secretToken), false, 'cancel response leaked deleted document content');
+    assert.equal(cancelSerialized.includes(sourceRef), false, 'cancel response leaked deleted document sourceRef');
+  } finally {
+    await srv.close();
+  }
+});
+

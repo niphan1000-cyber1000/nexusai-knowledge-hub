@@ -2710,7 +2710,8 @@ Please rephrase your request as a factual question about authorized Apex Global 
       return;
     }
     const execution = await runAgentExecution({ ...parsed.data, user }, agentDeps);
-    res.status(201).json({ execution });
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.status(201).json({ execution: reauthorizeAgentExecution(execution, user, kbMap, docMap) });
   }));
 
   app.post('/api/agents/runs/:id/decision', requirePermission('agent:approve'), asyncHandler(async (req, res) => {
@@ -2781,7 +2782,8 @@ Please rephrase your request as a factual question about authorized Apex Global 
       severity: 'Low',
       outcome: 'Success',
     }).catch(() => undefined);
-    res.json({ execution: run });
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ execution: reauthorizeAgentExecution(run, user, kbMap, docMap) });
   }));
 
   // ---------------------------------------------------------------------------
