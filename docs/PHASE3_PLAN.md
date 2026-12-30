@@ -108,6 +108,53 @@ export interface AuthorizationScope {
 
 ---
 
+### 5.2.1 Evidence Reauthorization & Redaction ในทุก List / Summary Endpoint (รวมถึง `title`, `objective`, Recent Lists และ Governance Approvals)
+
+#### ช่องว่างจริงที่พบในโค้ดปัจจุบัน (ต้องปิดใน Part B)
+| จุดที่พบ | ตำแหน่งไฟล์ | ปัญหาปัจจุบัน |
+| --- | --- | --- |
+| `GET /api/dashboard/overview` (`recentAgentExecutions`) | `server/app.ts:1327` | ส่ง `authorizedRuns.slice(0, 4)` โดย **ไม่เรียก `reauthorizeAgentExecution()`** (ข้อมูล `steps`, `citations`, `finalOutput`, `pendingApproval` จากเอกสารที่ถูกถอนสิทธิ์ยังหลุดออกได้) |
+| `GET /api/governance/findings` (`approvals`) | `server/app.ts:3057-3069` | ดึง `r.pendingApproval` จาก `repository.listAgentExecutions()` โดย **ไม่เรียก `reauthorizeAgentExecution()`** และไม่กรองสิทธิ์เอกสารอ้างอิง/เป้าหมาย |
+| `reauthorizeConversation()` | `server/core/conversation.ts:130` | redact เฉพาะ `messages[i].content` / `citations` และตั้ง `evidenceRedacted: true` แต่ **ยังไม่ redact `conversation.title`** (หาก `title` ถูกตั้งจากคำถามแรกที่อ้างถึงเอกสารซึ่งภายหลังถูกถอนสิทธิ์หรือลบ) |
+| `reauthorizeAgentExecution()` | `server/core/conversation.ts:147` | redact `finalOutput`, `citations`, `steps` (`Knowledge retrieval`/`Analysis`), และ `pendingApproval` แต่ **ยังไม่ redact `run.objective`** (แสดงอยู่ทั้งใน `OverviewPage.tsx:375` และ `AgentsPage.tsx:210, 229`) |
+
+#### การออกแบบให้ Reauthorize ได้ครบโดยไม่ต้องโหลดตารางทั้งระบบ
+1. **เพิ่ม scoped lookup แทน full-table `loadAuthorizationMaps()`:**
+   - หลัง SQL ดึงผลลัพธ์ของ **เฉพาะหน้าปัจจุบัน** (สูงสุด 100 แถว, หรือ 4–5 แถวบน Dashboard) ให้ดึงเฉพาะ `document_id` ที่รายการในหน้านั้นอ้างอิงจริง:
+     - **Conversations list / `overview.recentConversations`:**
+       ```sql
+       SELECT DISTINCT m.conversation_id, ci.document_id
+         FROM messages m
+         INNER JOIN citations ci ON ci.message_id = m.id
+        WHERE m.conversation_id = ANY($convIds::text[])
+       ```
+       *(กรณีต้องการตรวจข้อความที่มี `evidence_redacted = TRUE` ที่เคยถูกบันทึกไว้ ให้รวมเงื่อนไข `OR m.evidence_redacted = TRUE` เพื่อตรวจซ้ำได้)*
+     - **Agent executions list / `overview.recentAgentExecutions` / `governance.approvals`:**
+       รวบรวม `target_document_id` และ `citations[*].documentId` จากเฉพาะแถวในหน้าปัจจุบัน
+   - เรียก helper `loadAuthorizationMapsByDocumentIds(docIds)` ซึ่ง query เฉพาะ:
+     - `SELECT * FROM documents WHERE is_demo_data = FALSE AND id = ANY($docIds::text[])` (ไม่ดึง `raw_text`)
+     - `SELECT * FROM knowledge_bases WHERE is_demo_data = FALSE AND id = ANY($kbIds::text[])`
+   - หากเอกสารใดถูกลบไปแล้ว จะไม่อยู่ใน `docMap` → ถือว่า revoked ทันที (fail-closed)
+2. **บังคับเรียก Reauthorization Helpers เดิม + Redact ฟิลด์ Summary:**
+   - **Shared summary helpers (ต่อยอดจาก `server/core/conversation.ts`):**
+     - `reauthorizeConversation(conv, user, kbMap, docMap)` — เมื่อมีข้อความใดมี citation ถูกถอนสิทธิ์หรือถูกลบ (`evidenceRedacted === true`) ให้:
+       - คงการ redact `messages[i].content`, `citations`, `retrievalDetails.chunksUsed` ตามเดิม
+       - ตั้ง `hasRedactedEvidence: true` และ redact `title` เป็น `'[Redacted conversation]'` (ทั้งใน `GET /api/conversations`, `GET /api/conversations/:id`, และ `overview.recentConversations`) เพื่อกันชื่อเอกสาร/เนื้อหาละเอียดอ่อนที่อาจหลุดในหัวข้อสนทนา
+     - `reauthorizeConversationSummary(summary, referencedDocIds, user, kbMap, docMap)` — ใช้กฎ `isAuthorizedForKbAndDocument(user, kb, doc)` เดียวกันทุกประการกับ `reauthorizeConversation` เพื่อไม่ต้อง hydrate `messages` ทั้งหมดใน list/overview; คืน `{ id, title, ownerId, knowledgeBaseId, departmentFilter, model, createdAt, updatedAt, messageCount, hasRedactedEvidence }`
+     - `reauthorizeAgentExecution(run, user, kbMap, docMap)` — เมื่อ `targetRevoked || revokedCitations > 0` ให้:
+       - คงการ redact `finalOutput`, `citations`, `steps` (`Knowledge retrieval`/`Analysis`), `pendingApproval.actionDescription` และ `pendingApproval.proposedPayload` ตามเดิม
+       - ตั้ง `hasRedactedEvidence: true` และ redact `objective` เป็น `REDACTED_EVIDENCE_MESSAGE` (หรือ `'[Redacted objective — referenced source is no longer accessible.]'`) ทั้งใน list, detail และ dashboard
+     - `reauthorizeAgentExecutionSummary(summary, user, kbMap, docMap)` — ตรวจ `targetDocumentId` + `referencedDocumentIds` ด้วยกฎเดียวกัน แล้วคืน summary โดย **ไม่ส่ง `steps`, `finalOutput`, `citations`** ใน list และ `overview.recentAgentExecutions`
+3. **Endpoints ที่ต้องผ่าน Reauthorization & Redaction ครบทุกตัว:**
+   - `GET /api/conversations` (paginated summary) — ผ่าน `reauthorizeConversationSummary` (redact `title` เมื่อมีหลักฐานถูกถอนสิทธิ์)
+   - `GET /api/conversations/:id` (detail) — ผ่าน `reauthorizeConversation` (redact `title` + `messages` + `citations`)
+   - `GET /api/agents` (paginated summary) — ผ่าน `reauthorizeAgentExecutionSummary` (redact `objective` + `pendingApproval` summary เมื่อมีหลักฐานถูกถอนสิทธิ์)
+   - `GET /api/agents/runs/:id` (detail) — ผ่าน `reauthorizeAgentExecution` (redact `objective` + `finalOutput` + `steps` + `citations` + `pendingApproval`)
+   - `GET /api/dashboard/overview` — `recentConversations` ผ่าน `reauthorizeConversationSummary` (redact `title`), `recentAgentExecutions` ผ่าน `reauthorizeAgentExecutionSummary` (redact `objective`, ไม่ส่ง `steps`/`finalOutput`/`citations`)
+   - `GET /api/governance/findings` — `approvals` ผ่าน `reauthorizeAgentExecution` (redact `actionDescription` + `proposedPayload` เมื่อเอกสารอ้างอิง/เป้าหมายถูกถอนสิทธิ์หรือลบ)
+
+---
+
 ### 5.3 Repository Interface (`DemoRepository` และ `PostgresRepository`)
 
 เพิ่ม methods แบบ backward-compatible ใน `KnowledgeRepository` (`server/services/repository.ts`):
@@ -163,17 +210,27 @@ export interface AuthorizationScope {
 
 ---
 
-### 5.5 API & Frontend Changes
+### 5.5 API & Frontend Changes (รวม Audit ผลกระทบ `messages` และ `steps`)
 
 - **API endpoints:**
   - `GET /api/documents?limit=&offset=&knowledgeBaseId=&department=&classification=&status=&q=`
-  - `GET /api/conversations?limit=&offset=`
-  - `GET /api/agents?limit=&offset=`
-  - Response: คืน `{ items, total, limit, offset }` (หรือเพิ่มฟิลด์ `total`, `limit`, `offset`, `hasMore` คู่กับ key เดิมอย่าง `documents` / `conversations` / `executions` เพื่อไม่ให้ client เดิมหรือ integration tests พังทันที)
-- **Frontend (`src/services/api.ts`, `KnowledgeBasePage`, `AssistantPage`, `AgentsPage`):**
-  - เพิ่ม optional pagination params ใน `api.listDocuments`, `api.listConversations`, `api.listAgents`
+  - `GET /api/conversations?limit=&offset=` → คืน `ConversationSummary[]` (มี `messageCount`, `hasRedactedEvidence`, **ไม่ส่ง `messages[]`**)
+  - `GET /api/agents?limit=&offset=` → คืน `AgentExecutionSummary[]` (มี `stepsUsed`, `maxSteps`, `hasRedactedEvidence`, `pendingApprovalStatus`, **ไม่ส่ง `steps[]`, `finalOutput`, `citations[]`**)
+  - Response: คืน `{ items, total, limit, offset, hasMore }` (หรือคง key เดิม `documents` / `conversations` / `executions` คู่กับ `total`, `limit`, `offset`, `hasMore` เพื่อความเข้ากันได้ระหว่าง rollout)
+
+#### Audit หน้า UI ที่อ่าน `messages` หรือ `steps` จาก List Response และแผนไม่ให้พัง
+| หน้า / ไฟล์ | ฟิลด์ที่ใช้จาก List Response ปัจจุบัน | จะพังไหมเมื่อเปลี่ยนเป็น Summary? | แนวทางแก้ไขไม่ให้พัง |
+| --- | --- | --- | --- |
+| **`src/pages/AssistantPage.tsx`**<br>(lines `67`, `83`, `108`, `182`, `207`, `262`, `269`, `343`, `365`, `484`, `501`) | เรียก `api.getConversations()` แล้วอ่าน `c.messages` ทั้งใน sidebar (`c.messages.length`, line `269`) และหน้าแชท/source panel (`first.messages`, `nextConv.messages`, `activeConv.messages.map(...)`) | **พังแน่นอน** ถ้า backend ตัด `messages[]` ก่อนแก้ UI | 1. Sidebar เปลี่ยนไปแสดง `c.messageCount` และ badge เมื่อ `c.hasRedactedEvidence` แทน `c.messages.length`<br>2. เรียก **`api.getConversation(id)`** (มีอยู่แล้วใน `src/services/api.ts:248` → `GET /api/conversations/:id`) เมื่อเปิดหน้าและเลือกห้องแชทครั้งแรกหรือคลิกเปลี่ยนห้อง<br>3. แยก state เป็น `conversations: ConversationSummary[]` + `conversationDetails: Record<string, Conversation>` (พร้อม `loadingDetail` skeleton และ error toast)<br>4. อัปเดตทั้ง `conversations` summary และ `conversationDetails[id]` ตอนสร้างห้อง (`handleNewConversation`), ลบห้อง (`handleDeleteConversation`), ส่งข้อความ, และกด feedback (`handleFeedback`)<br>5. ใช้ `(activeConv?.messages ?? [])` ป้องกัน undefined ขณะโหลด |
+| **`src/pages/AgentsPage.tsx`**<br>(lines `231`, `249-260`, `295`, `318`) | เรียก `api.getAgents()` แล้วอ่าน `activeRun.steps.map(...)` (line `295`), `activeRun.finalOutput` (line `318`), `activeRun.pendingApproval` (lines `249-260`), และ `activeRun.stepsUsed` (line `231`) | **พังแน่นอน** ถ้า backend ตัด `steps[]` / `finalOutput` / `pendingApproval` ก่อนแก้ UI | 1. เพิ่ม helper **`api.getAgentRun(id)`** ใน `src/services/api.ts` ชี้ไปยัง **`GET /api/agents/runs/:id`** (endpoint นี้มีอยู่แล้วที่ `server/app.ts:2686` และเรียก `reauthorizeAgentExecution` อยู่แล้ว)<br>2. แยก state เป็น `executions: AgentExecutionSummary[]` + `runDetails: Record<string, AgentExecution>` (พร้อม `loadingRunDetail` state)<br>3. รายการ Execution History ฝั่งซ้ายใช้เฉพาะ summary fields (`id`, `agentName`, `status`, `objective`, `startedAt`, `isSimulated`)<br>4. เมื่อเลือก run หรือโหลด run แรก ให้เรียก `api.getAgentRun(id)` เพื่อแสดง `steps`, `finalOutput`, และ `pendingApproval`<br>5. อัปเดตทั้ง summary list และ `runDetails[runId]` หลัง `handleRun`, `handleDecision`, และ `handleCancel` |
+| **`src/pages/OverviewPage.tsx`**<br>(lines `369–377`) | อ่าน `data.recentAgentExecutions` เฉพาะ `run.id`, `run.agentName`, `run.status`, `run.objective` (ไม่ได้อ่าน `steps`, `finalOutput`, `citations`, หรือ `pendingApproval`; และ**ไม่ได้ render `recentConversations`**) | **ไม่พัง** | แค่ปรับ TypeScript type ของ `OverviewDashboardData.recentAgentExecutions` ให้รับ `AgentExecutionSummary[]` ได้ และคงการแสดงผล `run.objective` (ซึ่งจะถูก redact เมื่อเอกสารอ้างอิงถูกถอนสิทธิ์) |
+| **`src/pages/GovernancePage.tsx`** | อ่าน `approvals` จาก `GET /api/governance/findings` เท่านั้น ไม่ได้เรียก `api.getAgents()` | **ไม่พัง** | ไม่ต้องแก้ UI; แก้เฉพาะ server ให้เรียก `reauthorizeAgentExecution()` ก่อนส่ง `approvals` เพื่อไม่ให้ payload ของเอกสารที่ถูกถอนสิทธิ์หลุด |
+| หน้าอื่นๆ (`KnowledgeBasePage`, `SemanticSearchPage`, `EvaluationPage`, `ObservabilityPage`, `AuditLogsPage`, `SettingsPage`, `Layout`) | ไม่ได้เรียก `getConversations()` หรือ `getAgents()` และไม่ได้อ่าน `messages` / `steps` | **ไม่พัง** | ไม่ต้องแก้ไข |
+
+- **Type Safety & Rollout Rule:** แยก types `ConversationSummary` และ `AgentExecutionSummary` ใน `shared/types.ts` และ deploy UI (`AssistantPage` + `AgentsPage` ที่เรียก detail endpoint) **ก่อนหรือพร้อมกัน** กับการตัด `messages[]` / `steps[]` ออกจาก list response เพื่อกัน UI crash ช่วง rollout
+- **Pagination UI (`src/services/api.ts`, `KnowledgeBasePage`, `AssistantPage`, `AgentsPage`):**
+  - เพิ่ม optional pagination params ใน `api.getDocuments`, `api.getConversations`, `api.getAgents`
   - เพิ่มปุ่ม `Load more` หรือ prev/next controls แสดง `Showing X of Y` จาก `total` ที่ server ส่งกลับ
-  - ไม่ต้องแก้ไข `OverviewPage.tsx` เพิ่มเติมหาก payload shape ของ `/api/dashboard/overview` คงเดิม
 
 ---
 
@@ -214,19 +271,31 @@ export interface AuthorizationScope {
      - Conversation และ AgentExecution ที่ `owner_id = NULL` (non-admin ต้องไม่เห็น)
      - Timestamp เท่ากันหลายแถว (ตรวจ pagination ข้ามหน้าไม่มีรายการซ้ำ/หาย)
    - ยืนยันผล `items`, `total`, `totalDocuments`, `indexedChunks`, `failedDocuments`, และ per-KB counts **เท่ากับ pure JS helpers ทุกบทบาททั้ง 5 roles**
-2. **PostgreSQL SQL Tests (mock + live `postgres.live.test.ts`):**
+2. **Revoked-Evidence Leak Tests (ครบทุก list/summary endpoint และ dashboard):**
+   - สร้างเอกสาร `Internal` → สร้าง conversation (ตั้ง `title` มีชื่อเอกสาร/ข้อมูลสำคัญ) และ agent execution (มี `objective`, `citations`, `finalOutput`, `pendingApproval`) ที่อ้างอิงเอกสารนั้น → จากนั้น **ถอนสิทธิ์** (เปลี่ยน `department` ของเอกสาร, ยกระดับ `classification` ของ KB แม่ หรือลบเอกสาร)
+   - ยืนยันว่าผลลัพธ์ **ไม่มีชื่อเอกสาร ข้อความอ้างอิง citation หรือ payload เดิมหลุดออก** ในทุก endpoint:
+     - `GET /api/conversations` (summary): `title` ถูก redact เป็น `'[Redacted conversation]'` และ `hasRedactedEvidence: true`
+     - `GET /api/conversations/:id` (detail): `title`, `content`, และ `citations` ถูก redact
+     - `GET /api/agents` (summary): `objective` ถูก redact, `hasRedactedEvidence: true`, และไม่ส่ง `steps`/`finalOutput`/`citations`
+     - `GET /api/agents/runs/:id` (detail): `objective`, `finalOutput`, `steps` (retrieval/analysis), `citations`, และ `pendingApproval` ถูก redact
+     - `GET /api/dashboard/overview`: `recentConversations[*].title` และ `recentAgentExecutions[*].objective` ถูก redact และ `recentAgentExecutions` ไม่มี `steps`/`finalOutput`/`citations`
+     - `GET /api/governance/findings`: `approvals[*].actionDescription` และ `proposedPayload.citedSources` ถูก redact (`evidenceRedacted: true`)
+   - ครอบคลุมทั้งกรณี **เอกสารยังอยู่แต่ถูกเปลี่ยนสิทธิ์** (department/classification/role downgrade) และกรณี **เอกสารถูกลบแล้ว** (ไม่อยู่ใน `docMap`)
+3. **PostgreSQL SQL Tests (mock + live `postgres.live.test.ts`):**
    - ตรวจ SQL query string ต้องมี `INNER JOIN knowledge_bases`, ไม่มี `raw_text` ใน SELECT list ของ `listAuthorizedDocumentsPage`, และส่ง parameterized `$allowedClasses` / `$allowedDepts` / `$userId`
-   - ทดสอบกับ PostgreSQL จริงใน CI (`postgres.live.test.ts`) ยืนยัน row count และ KPI totals ตรงกันทุก role และ `is_demo_data = TRUE` ไม่ปนในผล LIVE
+   - ตรวจว่า scoped authorization lookup query เฉพาะ `document_id` ในหน้านั้น ไม่ทำ full-table scan `documents`
+   - ทดสอบกับ PostgreSQL จริงใน CI (`postgres.live.test.ts`) ยืนยัน row count, KPI totals และ revoked-evidence redaction ตรงกันทุก role และ `is_demo_data = TRUE` ไม่ปนในผล LIVE
 
 ---
 
 ### 5.8 ลำดับการ Rollout
 
 1. **Migration:** Deploy `006_auth_pagination_indexes.sql` (non-blocking)
-2. **Repository layer:** เพิ่ม methods แบบ paged + stats ใน `DemoRepository` และ `PostgresRepository` พร้อม parity + SQL tests (ยังไม่เปลี่ยน routes)
-3. **Overview & KB stats:** สลับ `GET /api/dashboard/overview`, `GET /api/knowledge-bases`, `GET /api/governance/findings`, และ `PATCH /api/knowledge-bases/:id` ให้ใช้ SQL aggregation / `LIMIT`
-4. **List endpoints & UI:** สลับ `GET /api/documents`, `GET /api/conversations`, `GET /api/agents` ให้รองรับ pagination และอัปเดต UI
-5. **Cleanup & Verification:** ตรวจ `EXPLAIN (ANALYZE, BUFFERS)` บน staging dataset และทยอยลด full-table `listDocuments()` calls ที่เหลือ (`loadAuthorizationMaps`, `/api/evaluations`)
+2. **Repository & Reauthorization helpers:** เพิ่ม paged/stats methods, `loadAuthorizationMapsByDocumentIds`, และ summary reauthorization helpers (`title`/`objective` redaction) พร้อม parity + revoked-evidence tests (ยังไม่เปลี่ยน routes)
+3. **UI detail-fetch prep:** เพิ่ม `api.getAgentRun(id)` และปรับ `AssistantPage` + `AgentsPage` ให้ดึงรายละเอียดผ่าน detail endpoints เพื่อเตรียมรองรับ summary responses โดยไม่พัง
+4. **Overview, Governance & KB stats:** สลับ `GET /api/dashboard/overview`, `GET /api/knowledge-bases`, `GET /api/governance/findings`, และ `PATCH /api/knowledge-bases/:id` ให้ใช้ SQL aggregation / `LIMIT` พร้อม reauthorize `recentConversations`, `recentAgentExecutions`, และ `approvals`
+5. **List endpoints & Pagination UI:** สลับ `GET /api/documents`, `GET /api/conversations`, `GET /api/agents` ให้คืน summary + pagination และเปิดปุ่ม `Load more` / prev-next บน UI
+6. **Cleanup & Verification:** ตรวจ `EXPLAIN (ANALYZE, BUFFERS)` บน staging dataset และทยอยลด full-table `listDocuments()` calls ที่เหลือ (`loadAuthorizationMaps`, `/api/evaluations`)
 
 ---
 
@@ -244,7 +313,7 @@ export interface AuthorizationScope {
 | `gemini-4-argon` | ยังอยู่ใน `SUPPORTED_GEMINI_GENERATION_MODELS` | **Deprecated / Auto-routed** | Deprecated **1 ธ.ค. 2026** · Auto-route/shutdown ใน Gemini API **15 ธ.ค. 2026** (Vertex AI lifecycle ทั่วไประบุ 13 ต.ค. 2027+) | **ไม่ใช่การพิมพ์ชื่อผิด** — เป็นประกาศจริงจาก Google: ไม่สามารถเลือกใน AI Studio และสร้างโปรเจกต์ใหม่เรียกไม่ได้แล้ว คำขอเดิมถูกส่งต่อไปยัง **`gemini-4-carbon`** และคิดราคา Carbon ($4.00 / $20.00 ต่อ 1M tokens) |
 | `gemini-embedding-2` | Default + strict embedding allowlist | Active (GA) | เปิดตัวต้นปี 2026 · **ยังไม่ประกาศวัน shutdown** | ตัว preview (`embedding-2-preview`) ถูกปิดไปแล้ว 10 ส.ค. 2026; `gemini-embedding-001` มีกำหนดปิด 14 พ.ค. 2028 |
 
-*(ข้อสังเกตที่พบในโค้ดปัจจุบัน — ยังไม่ได้แก้ไข: `server/data/seed.ts:107-109` ระบุราคา `gemini-helium` เป็น `$0.10 / $0.40`, `gemini-3.5-flash-lite` เป็น `$0.075 / $0.30`, `gemini-4-neon` เป็น `$1.25 / $5.00` ซึ่งไม่ตรงกับราคาปัจจุบันในเอกสาร Google)*
+*(หมายเหตุ: อัปเดตตารางราคาใน `server/data/seed.ts` ให้ครอบคลุมทุกโมเดลใน allowlist และตรงกับราคา standard paid tier ของ Google แล้วเมื่อ 29 ธ.ค. 2026; ใน **LIVE mode** ระบบอ่านราคาจากตาราง `application_settings` ใน PostgreSQL คอลัมน์ `value->'aiModel'->'pricing'` โดยใช้ `DEFAULT_SETTINGS` เป็นค่าเริ่มต้นเฉพาะเมื่อยังไม่มีแถว `key = 'workspace'`)*
 
 ---
 

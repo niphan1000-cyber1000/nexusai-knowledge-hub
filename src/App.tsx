@@ -107,13 +107,15 @@ class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBo
           </p>
         </div>
         <div className="flex items-center justify-center gap-3 pt-1">
-          <button
-            type="button"
-            onClick={this.handleRetry}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer"
-          >
-            Try again
-          </button>
+          {!chunkError && (
+            <button
+              type="button"
+              onClick={this.handleRetry}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer"
+            >
+              Try again
+            </button>
+          )}
           <button
             type="button"
             onClick={this.handleReload}
