@@ -104,7 +104,7 @@ jobs:
       - name: Build multi-stage non-root Docker image
         run: docker build -t nexusai-knowledge-hub:ci .
       - name: Trivy container image vulnerability scan (CRITICAL, HIGH)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
           image-ref: nexusai-knowledge-hub:ci
           format: table
@@ -113,7 +113,7 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
       - name: Generate container CycloneDX SBOM via Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
           image-ref: nexusai-knowledge-hub:ci
           format: cyclonedx
