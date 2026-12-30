@@ -831,7 +831,7 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, 004, and 005 atomica
   const res = await runEnterpriseMigrations(okPool);
   assert.equal(res.applied, true);
   assert.equal(res.version, CURRENT_SCHEMA_VERSION);
-  assert.deepEqual(res.versionsApplied, ['002', '003', '004', '005']);
+  assert.deepEqual(res.versionsApplied, ['002', '003', '004', '005', '006']);
   assert.ok(okPool.events.includes('BEGIN'));
   assert.ok(okPool.events.includes('COMMIT'));
   assert.equal(okPool.releasedCount, 1);
@@ -839,7 +839,7 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, 004, and 005 atomica
   const recordedVersions = okPool.queries
     .filter((q) => q.text.includes('INSERT INTO schema_migrations') && q.values.length > 0)
     .map((q) => q.values[0]);
-  assert.deepEqual(recordedVersions, ['002', '003', '004', '005']);
+  assert.deepEqual(recordedVersions, ['002', '003', '004', '005', '006']);
 
   const failPool = new MockPool((sql) => {
     if (sql.includes('CREATE EXTENSION IF NOT EXISTS pg_trgm')) {

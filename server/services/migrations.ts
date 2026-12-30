@@ -56,8 +56,8 @@ export const REQUIRED_SCHEMA_INDEXES = [
   'idx_oauth_pending_states_expires',
 ] as const;
 
-export const REQUIRED_SCHEMA_VERSIONS = ['004', '005'] as const;
-export const CURRENT_SCHEMA_VERSION = '005';
+export const REQUIRED_SCHEMA_VERSIONS = ['004', '005', '006'] as const;
+export const CURRENT_SCHEMA_VERSION = '006';
 
 export const MIGRATION_FILES = [
   {
@@ -79,6 +79,11 @@ export const MIGRATION_FILES = [
     version: '005',
     name: '005_oauth_pending_states_and_agent_lifecycle',
     file: '005_oauth_pending_states_and_agent_lifecycle.sql',
+  },
+  {
+    version: '006',
+    name: '006_auth_pagination_indexes',
+    file: '006_auth_pagination_indexes.sql',
   },
 ] as const;
 
@@ -109,15 +114,31 @@ export async function runEnterpriseMigrations(
 
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    for (const entry of sqlEntries) {
+    // We execute migrations 002-005 inside a transaction, but migration 006 contains CONCURRENTLY
+    // which cannot run inside a transaction block. We run 002-005 in a transaction, commit, then run 006.
+    const standardEntries = sqlEntries.filter((e) => e.version !== '006');
+    const concurrentEntries = sqlEntries.filter((e) => e.version === '006');
+
+    if (standardEntries.length > 0) {
+      await client.query('BEGIN');
+      for (const entry of standardEntries) {
+        await client.query(entry.sql);
+        await client.query(
+          'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+          [entry.version, entry.name],
+        );
+      }
+      await client.query('COMMIT');
+    }
+
+    for (const entry of concurrentEntries) {
       await client.query(entry.sql);
       await client.query(
         'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
         [entry.version, entry.name],
       );
     }
-    await client.query('COMMIT');
+
     return {
       applied: true,
       version: CURRENT_SCHEMA_VERSION,

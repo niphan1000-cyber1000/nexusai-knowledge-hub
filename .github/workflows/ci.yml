@@ -47,12 +47,13 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Apply ordered migrations 002-005
+      - name: Apply ordered migrations 002-006
         run: |
           PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_full_enterprise_schema.sql
           PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_thai_pg_trgm_and_english_fts.sql
           PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/004_oidc_sessions_and_retention.sql
           PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql
+          PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/006_auth_pagination_indexes.sql
       - name: Run mandatory live PostgreSQL + pgvector integration tests
         run: npm run test:pg-live
 

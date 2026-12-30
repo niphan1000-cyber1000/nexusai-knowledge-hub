@@ -7,8 +7,9 @@
 3. `003_thai_pg_trgm_and_english_fts.sql` — Idempotent upgrade enabling `pg_trgm`, adding `idx_chunks_trgm_gin` for Thai/multilingual substring search, and indexing `document_chunks.tsv` on `'english'`.
 4. `004_oidc_sessions_and_retention.sql` — Adds `oidc_sessions` (encrypted OIDC access tokens keyed by HMAC-SHA256 session ID digest) and separates `audit_retention_days` vs `chat_retention_days` in `application_settings`.
 5. `005_oauth_pending_states_and_agent_lifecycle.sql` — Adds `oauth_pending_states` (distributed single-use PKCE state/nonce store with TTL) and `agent_executions.failure_reason`.
+6. `006_auth_pagination_indexes.sql` — Adds authorization and pagination performance indexes (`CREATE INDEX CONCURRENTLY` executed outside transaction blocks).
 
-For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005`** in order (do **not** run legacy `001` first). Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes.
+For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005` -> `006`** in order (do **not** run legacy `001` first). Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes.
 
 ## Running Migrations
 
@@ -17,6 +18,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_full_enterpri
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_thai_pg_trgm_and_english_fts.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/004_oidc_sessions_and_retention.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/006_auth_pagination_indexes.sql
 ```
 
 Or run programmatically via `runEnterpriseMigrations(pool)` in `server/services/migrations.ts`, which applies `002`–`005` atomically inside a single transaction.
