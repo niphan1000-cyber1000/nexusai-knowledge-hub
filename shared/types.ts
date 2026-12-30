@@ -291,6 +291,20 @@ export interface Conversation {
   isDemoData: boolean;
 }
 
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  ownerId: string;
+  knowledgeBaseId: string;
+  departmentFilter: Department | 'All';
+  model: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  hasRedactedEvidence?: boolean;
+  isDemoData: boolean;
+}
+
 export type AgentId =
   | 'knowledge-research'
   | 'document-analysis'
@@ -357,6 +371,29 @@ export interface AgentExecution {
   failureReason?: string;
   severityEstimate?: RiskLevel;
   pendingApproval?: AgentPendingApproval;
+  isDemoData: boolean;
+}
+
+export interface AgentExecutionSummary {
+  id: string;
+  agentId: AgentId;
+  agentName: string;
+  ownerId: string;
+  department?: Department;
+  objective: string;
+  targetDocumentId?: string;
+  status: AgentStatus;
+  mode: AppMode;
+  isSimulated: boolean;
+  startedAt: string;
+  completedAt?: string;
+  durationMs: number;
+  stepsUsed: number;
+  maxSteps: number;
+  failureReason?: string;
+  severityEstimate?: RiskLevel;
+  hasRedactedEvidence?: boolean;
+  pendingApprovalStatus?: 'Pending' | 'Approved' | 'Rejected' | 'None';
   isDemoData: boolean;
 }
 
