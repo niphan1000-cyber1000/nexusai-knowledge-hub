@@ -21,6 +21,7 @@ import type { AuthProvider } from '../services/auth';
 import { OidcJwtAuthProvider, type JwkKey } from '../services/oidcAuth';
 import { DemoRepository } from '../services/repository';
 import { loadRuntimeConfig } from '../services/config';
+import { REDACTED_EVIDENCE_MESSAGE } from '../core/conversation';
 import {
   LIVE_EMBEDDING_MODEL,
   DEMO_EMBEDDING_MODEL,
@@ -5404,4 +5405,249 @@ test('Phase 3 Part A #1: LIVE overview derives recommendedActions strictly from 
   }
 });
 
+test('Security fix: overview recentAgentExecutions and governance approvals redact deleted and revoked document evidence', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const now = new Date().toISOString();
+  const operatorUser: User = {
+    id: 'user-gov-op',
+    name: 'Gov Operator',
+    email: 'gov-op@apexglobal.example',
+    role: 'AI Operator',
+    department: 'Engineering',
+    allowedDepartments: ['Engineering', 'Information Technology'],
+    maxClassification: 'Internal',
+    isSimulatedIdentity: false,
+  };
 
+  await repo.saveKnowledgeBase({
+    id: 'kb-eng',
+    name: 'Engineering KB',
+    description: 'Engineering docs',
+    department: 'Engineering',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: 'gemini-embedding-2',
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+
+  const makeDoc = (id: string, title: string, ref: string) => ({
+    id,
+    knowledgeBaseId: 'kb-eng',
+    title,
+    description: 'Sensitive source',
+    department: 'Engineering' as const,
+    category: 'Runbook' as const,
+    tags: [],
+    owner: 'Admin',
+    classification: 'Internal' as const,
+    fileType: 'md' as const,
+    fileName: `${id}.md`,
+    fileSizeBytes: 64,
+    version: 'v1.0',
+    uploadTimestamp: now,
+    updatedAt: now,
+    processingStatus: 'Indexed' as const,
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: ref,
+    contentPreview: `PREVIEW-${ref}`,
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  await repo.saveDocument(makeDoc('doc-to-delete', 'Delete Target Runbook', 'DEL-REF-99'));
+  await repo.saveDocument(makeDoc('doc-to-revoke', 'Revoke Target Policy', 'REV-REF-88'));
+
+  const makeRun = (
+    id: string,
+    docId: string,
+    docTitle: string,
+    ref: string,
+    secretText: string,
+  ) => ({
+    id,
+    agentId: 'it-support' as const,
+    agentName: 'IT Support Agent',
+    ownerId: operatorUser.id,
+    objective: 'Summarize incident guide',
+    status: 'Waiting for approval' as const,
+    mode: 'LIVE' as const,
+    startedAt: now,
+    completedAt: now,
+    durationMs: 120,
+    stepsUsed: 2,
+    maxSteps: 6,
+    isSimulated: false,
+    isDemoData: false,
+    targetDocumentId: docId,
+    steps: [
+      {
+        id: `${id}-s1`,
+        stepNumber: 1,
+        stage: 'Knowledge retrieval' as const,
+        title: 'Retrieve docs',
+        detail: `Retrieved ${secretText}`,
+        toolName: 'search_knowledge_base',
+        toolOutputSummary: `Snippet ${secretText}`,
+        durationMs: 40,
+        status: 'completed' as const,
+        timestamp: now,
+      },
+      {
+        id: `${id}-s2`,
+        stepNumber: 2,
+        stage: 'Analysis' as const,
+        title: 'Analyze findings',
+        detail: `Analyzed ${secretText}`,
+        durationMs: 80,
+        status: 'completed' as const,
+        timestamp: now,
+      },
+    ],
+    citations: [
+      {
+        id: `${id}-cit-1`,
+        documentId: docId,
+        documentTitle: docTitle,
+        sourceReference: ref,
+        department: 'Engineering' as const,
+        snippet: `SNIPPET-${secretText}`,
+        score: 0.91,
+        chunkId: `${docId}-c1`,
+      },
+    ],
+    finalOutput: `FINAL-${secretText}`,
+    pendingApproval: {
+      id: `appr-${id}`,
+      actionTitle: 'Publish brief',
+      actionDescription: `Approve publishing ${secretText}`,
+      riskLevel: 'High' as const,
+      proposedPayload: {
+        agentId: 'it-support',
+        department: 'Engineering',
+        citedSources: [ref],
+      },
+    },
+  });
+
+  const delSecret = 'TOP_SECRET_DELETED_TOKEN_777';
+  const revSecret = 'TOP_SECRET_REVOKED_TOKEN_888';
+  await repo.saveAgentExecution(
+    makeRun('run-deleted-doc', 'doc-to-delete', 'Delete Target Runbook', 'DEL-REF-99', delSecret),
+  );
+  await repo.saveAgentExecution(
+    makeRun('run-revoked-doc', 'doc-to-revoke', 'Revoke Target Policy', 'REV-REF-88', revSecret),
+  );
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-op': operatorUser }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+  });
+
+  try {
+    // Baseline: while both documents are authorized, content is visible.
+    const beforeOverview = await (
+      await fetch(`${srv.baseUrl}/api/dashboard/overview`, {
+        headers: { Authorization: 'Bearer tok-op' },
+      })
+    ).json();
+    const beforeOverviewStr = JSON.stringify(beforeOverview.recentAgentExecutions);
+    assert.ok(beforeOverviewStr.includes(delSecret));
+    assert.ok(beforeOverviewStr.includes(revSecret));
+
+    const beforeGov = await (
+      await fetch(`${srv.baseUrl}/api/governance/findings`, {
+        headers: { Authorization: 'Bearer tok-op' },
+      })
+    ).json();
+    const beforeGovStr = JSON.stringify(beforeGov.approvals);
+    assert.ok(beforeGovStr.includes(delSecret));
+    assert.ok(beforeGovStr.includes(revSecret));
+
+    // Mutate: delete one doc AND escalate permissions (department + classification) on the other.
+    await repo.deleteDocument('doc-to-delete');
+    const revDoc = await repo.getDocumentById('doc-to-revoke');
+    assert.ok(revDoc);
+    await repo.saveDocument({
+      ...revDoc,
+      department: 'Cybersecurity',
+      classification: 'Restricted',
+    });
+
+    // Verify /api/agents, /api/dashboard/overview, and /api/governance/findings all redact both runs.
+    const [agentsRes, overviewRes, govRes] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/agents`, { headers: { Authorization: 'Bearer tok-op' } }),
+      fetch(`${srv.baseUrl}/api/dashboard/overview`, { headers: { Authorization: 'Bearer tok-op' } }),
+      fetch(`${srv.baseUrl}/api/governance/findings`, { headers: { Authorization: 'Bearer tok-op' } }),
+    ]);
+
+    assert.equal(agentsRes.status, 200);
+    assert.equal(overviewRes.status, 200);
+    assert.equal(govRes.status, 200);
+
+    const agentsBody = await agentsRes.json();
+    const overviewBody = await overviewRes.json();
+    const govBody = await govRes.json();
+
+    for (const [label, payload] of [
+      ['GET /api/agents', agentsBody.executions],
+      ['GET /api/dashboard/overview recentAgentExecutions', overviewBody.recentAgentExecutions],
+    ] as const) {
+      assert.equal(payload.length, 2, `${label} should still return both runs`);
+      const serialized = JSON.stringify(payload);
+      assert.equal(serialized.includes(delSecret), false, `${label} leaked deleted doc evidence`);
+      assert.equal(serialized.includes(revSecret), false, `${label} leaked revoked doc evidence`);
+      assert.equal(serialized.includes('DEL-REF-99'), false, `${label} leaked deleted doc citation ref`);
+      assert.equal(serialized.includes('REV-REF-88'), false, `${label} leaked revoked doc citation ref`);
+      for (const run of payload) {
+        assert.equal(run.finalOutput, REDACTED_EVIDENCE_MESSAGE, `${label} finalOutput must be redacted`);
+        assert.deepEqual(run.citations, [], `${label} citations must be empty`);
+        assert.equal(run.pendingApproval.actionDescription, REDACTED_EVIDENCE_MESSAGE);
+        assert.deepEqual(run.pendingApproval.proposedPayload.citedSources, []);
+        assert.equal(run.pendingApproval.proposedPayload.evidenceRedacted, true);
+      }
+    }
+
+    assert.equal(govBody.approvals.length, 2);
+    const govSerialized = JSON.stringify(govBody.approvals);
+    assert.equal(govSerialized.includes(delSecret), false, 'governance approvals leaked deleted doc evidence');
+    assert.equal(govSerialized.includes(revSecret), false, 'governance approvals leaked revoked doc evidence');
+    assert.equal(govSerialized.includes('DEL-REF-99'), false, 'governance approvals leaked deleted doc citation ref');
+    assert.equal(govSerialized.includes('REV-REF-88'), false, 'governance approvals leaked revoked doc citation ref');
+    for (const approval of govBody.approvals) {
+      assert.equal(approval.actionDescription, REDACTED_EVIDENCE_MESSAGE);
+      assert.deepEqual(approval.proposedPayload.citedSources, []);
+      assert.equal(approval.proposedPayload.evidenceRedacted, true);
+    }
+
+    // Also confirm parent KB classification escalation alone triggers redaction (no doc-only fallback).
+    await repo.saveDocument({
+      ...revDoc,
+      department: 'Engineering',
+      classification: 'Internal',
+    });
+    const kb = await repo.getKnowledgeBaseById('kb-eng');
+    assert.ok(kb);
+    await repo.saveKnowledgeBase({
+      ...kb,
+      classification: 'Restricted',
+    });
+
+    const overviewAfterKbRes = await fetch(`${srv.baseUrl}/api/dashboard/overview`, {
+      headers: { Authorization: 'Bearer tok-op' },
+    });
+    const overviewAfterKb = await overviewAfterKbRes.json();
+    const kbEscSerialized = JSON.stringify(overviewAfterKb.recentAgentExecutions);
+    assert.equal(kbEscSerialized.includes(revSecret), false, 'overview leaked evidence after parent KB escalation');
+    assert.equal(kbEscSerialized.includes('REV-REF-88'), false, 'overview leaked citation ref after parent KB escalation');
+  } finally {
+    await srv.close();
+  }
+});

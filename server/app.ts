@@ -1096,6 +1096,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
     const authorizedKbs = allKbs.filter((kb) => canReadKnowledgeBase(user, kb));
     const kbMap = new Map(authorizedKbs.map((kb) => [kb.id, kb]));
+    const allKbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
+    const allDocMap = new Map(allDocs.map((d) => [d.id, d]));
     const authorizedDocs = allDocs.filter((d) => {
       const kb = kbMap.get(d.knowledgeBaseId);
       return kb ? isAuthorizedForKbAndDocument(user, kb, d) : false;
@@ -1324,7 +1326,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           ]
         : [],
       recentAlerts: findings.slice(0, 4),
-      recentAgentExecutions: authorizedRuns.slice(0, 4),
+      recentAgentExecutions: authorizedRuns
+        .slice(0, 4)
+        .map((r) => reauthorizeAgentExecution(r, user, allKbMap, allDocMap)),
       recommendedActions,
       health: await getIntegrationStatus(),
     };
@@ -3055,12 +3059,15 @@ Please rephrase your request as a factual question about authorized Apex Global 
   // Governance & Responsible AI
   // ---------------------------------------------------------------------------
   app.get('/api/governance/findings', requirePermission('governance:read'), asyncHandler(async (_req, res) => {
-    const [findings, runs] = await Promise.all([
+    const user = getAuthenticatedUser(res)!;
+    const [findings, runs, { kbMap, docMap }] = await Promise.all([
       repository.listGovernanceFindings(),
       repository.listAgentExecutions(),
+      loadAuthorizationMaps(),
     ]);
     const approvals = runs
-      .filter((r) => r.pendingApproval)
+      .filter((r) => canAccessAgentExecution(user, r) && r.pendingApproval)
+      .map((r) => reauthorizeAgentExecution(r, user, kbMap, docMap))
       .map((r) => ({
         executionId: r.id,
         agentName: r.agentName,
