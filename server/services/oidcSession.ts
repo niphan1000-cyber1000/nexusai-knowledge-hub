@@ -822,11 +822,13 @@ export async function resolveOidcEndpoints(params: {
   return { authorizeUrl, tokenUrl };
 }
 
-export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string, scriptNonce?: string): string {
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'Authentication failed' };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeNonce = scriptNonce?.replace(/[^a-zA-Z0-9+/=_-]/g, '');
+  const nonceAttr = safeNonce ? ` nonce="${safeNonce}"` : '';
   const statusHeading = success ? 'Sign-in verified' : 'Sign-in failed';
   const statusText = success
     ? 'Authentication successful. This window should close automatically.'
@@ -849,7 +851,7 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
       <h1>${statusHeading}</h1>
       <p>${statusText}</p>
     </div>
-    <script>
+    <script${nonceAttr}>
       (function () {
         var msg = ${safeJson};
         if (window.opener) {

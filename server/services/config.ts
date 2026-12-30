@@ -5,13 +5,14 @@
  */
 import type { AppMode } from '../../shared/types';
 import {
+  DEFAULT_ALLOWLIST_GENERATION_MODELS,
+  DEFAULT_GEMINI_MODEL,
+  GEMINI_EMBEDDING_MODEL,
   getConfiguredEmbeddingDimensions,
   isGeminiConfigured,
   isKnownSupportedGeminiEmbeddingModel,
   isKnownSupportedGeminiGenerationModel,
   REQUIRED_PGVECTOR_DIMENSIONS,
-  SUPPORTED_GEMINI_EMBEDDING_MODELS,
-  SUPPORTED_GEMINI_GENERATION_MODELS,
 } from './gemini';
 
 export type RateLimitBackendMode = 'redis' | 'gateway' | 'memory';
@@ -36,13 +37,25 @@ export interface RuntimeConfig {
   readonly failClosedOnLiveStartup: boolean;
   readonly geminiConfigured: boolean;
   readonly redisUrl?: string;
+  readonly redisTlsCaPath?: string;
+  readonly redisTimeoutMs: number;
+  readonly gatewaySharedSecret?: string;
+  readonly gatewaySecretHeader: string;
   readonly rateLimitBackend: RateLimitBackendMode;
   readonly rateLimitWindowMs: number;
+  readonly rateLimitPreauthIpMax: number;
   readonly rateLimitMax: number;
   readonly rateLimitChatMax: number;
   readonly rateLimitEmbeddingsMax: number;
   readonly rateLimitUploadMax: number;
   readonly rateLimitAgentMax: number;
+  readonly rateLimitTenantGeneralMax: number;
+  readonly rateLimitTenantChatMax: number;
+  readonly rateLimitTenantEmbeddingsMax: number;
+  readonly rateLimitTenantUploadMax: number;
+  readonly rateLimitTenantAgentMax: number;
+  readonly rateLimitFailClosedOnRedisError: boolean;
+  readonly rateLimitAllowMemoryFallbackInDemo: boolean;
   readonly oidcIssuer?: string;
   readonly oidcAudience?: string;
   readonly oidcJwksUri?: string;
@@ -55,11 +68,7 @@ export interface RuntimeConfig {
 }
 
 export const MIN_OIDC_SESSION_SECRET_LENGTH = 32;
-export const DEFAULT_GEMINI_ALLOWED_MODELS = [
-  'gemini-helium',
-  'gemini-3.5-flash-lite',
-  'gemini-4-neon',
-] as const;
+export const DEFAULT_GEMINI_ALLOWED_MODELS = DEFAULT_ALLOWLIST_GENERATION_MODELS;
 
 export function isOidcSessionSecretValid(secret?: string): boolean {
   return (secret?.trim().length ?? 0) >= MIN_OIDC_SESSION_SECRET_LENGTH;
@@ -111,8 +120,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
       : normalizeConfiguredAppUrl(process.env.APP_URL);
 
   const rawTrustProxy = process.env.TRUST_PROXY?.trim();
-  const hasCloudProxyUrl = Boolean(appUrl);
-  let trustProxy: boolean | number = nodeEnv === 'production' || hasCloudProxyUrl ? 1 : false;
+  let trustProxy: boolean | number = false;
   if (overrides?.trustProxy !== undefined) {
     trustProxy = overrides.trustProxy;
   } else if (rawTrustProxy) {
@@ -135,7 +143,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const geminiDefaultModel =
     overrides?.geminiDefaultModel?.trim() ||
     process.env.GEMINI_DEFAULT_MODEL?.trim() ||
-    'gemini-helium';
+    DEFAULT_GEMINI_MODEL;
   const configuredAllowed =
     overrides?.geminiAllowedModels ??
     (process.env.GEMINI_ALLOWED_MODELS ?? '')
@@ -152,7 +160,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const geminiEmbeddingModel =
     overrides?.geminiEmbeddingModel?.trim() ||
     process.env.GEMINI_EMBEDDING_MODEL?.trim() ||
-    'gemini-embedding-2';
+    GEMINI_EMBEDDING_MODEL;
 
   const rawMaxConcurrent = Number(
     overrides?.agentMaxConcurrentRuns ?? process.env.AGENT_MAX_CONCURRENT_RUNS ?? 4,
@@ -181,6 +189,26 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     overrides?.redisUrl !== undefined
       ? overrides.redisUrl?.trim() || undefined
       : process.env.REDIS_URL?.trim() || undefined;
+  const redisTlsCaPath =
+    overrides?.redisTlsCaPath !== undefined
+      ? overrides.redisTlsCaPath?.trim() || undefined
+      : process.env.REDIS_TLS_CA_PATH?.trim() || undefined;
+  const redisTimeoutMs = parsePositiveInt(
+    overrides?.redisTimeoutMs ?? process.env.REDIS_TIMEOUT_MS,
+    450,
+    100,
+    10_000,
+  );
+  const gatewaySharedSecret =
+    overrides?.gatewaySharedSecret !== undefined
+      ? overrides.gatewaySharedSecret?.trim() || undefined
+      : process.env.GATEWAY_SHARED_SECRET?.trim() || undefined;
+  const gatewaySecretHeader = (
+    overrides?.gatewaySecretHeader?.trim() ||
+    process.env.GATEWAY_SECRET_HEADER?.trim() ||
+    'x-nexus-gateway-secret'
+  ).toLowerCase();
+
   const rawRlBackend = (overrides?.rateLimitBackend ?? process.env.RATE_LIMIT_BACKEND)?.trim().toLowerCase();
   const rateLimitBackend: RateLimitBackendMode =
     rawRlBackend === 'redis'
@@ -199,6 +227,10 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     1000,
     3_600_000,
   );
+  const rateLimitPreauthIpMax = parsePositiveInt(
+    overrides?.rateLimitPreauthIpMax ?? process.env.RATE_LIMIT_PREAUTH_IP_MAX,
+    60,
+  );
   const rateLimitMax = parsePositiveInt(overrides?.rateLimitMax ?? process.env.RATE_LIMIT_MAX, 180);
   const rateLimitChatMax = parsePositiveInt(
     overrides?.rateLimitChatMax ?? process.env.RATE_LIMIT_CHAT_MAX,
@@ -216,6 +248,33 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     overrides?.rateLimitAgentMax ?? process.env.RATE_LIMIT_AGENT_MAX,
     10,
   );
+  const rateLimitTenantGeneralMax = parsePositiveInt(
+    overrides?.rateLimitTenantGeneralMax ?? process.env.RATE_LIMIT_TENANT_GENERAL_MAX,
+    Math.max(rateLimitMax * 5, 500),
+  );
+  const rateLimitTenantChatMax = parsePositiveInt(
+    overrides?.rateLimitTenantChatMax ?? process.env.RATE_LIMIT_TENANT_CHAT_MAX,
+    Math.max(rateLimitChatMax * 5, 100),
+  );
+  const rateLimitTenantEmbeddingsMax = parsePositiveInt(
+    overrides?.rateLimitTenantEmbeddingsMax ?? process.env.RATE_LIMIT_TENANT_EMBEDDINGS_MAX,
+    Math.max(rateLimitEmbeddingsMax * 5, 150),
+  );
+  const rateLimitTenantUploadMax = parsePositiveInt(
+    overrides?.rateLimitTenantUploadMax ?? process.env.RATE_LIMIT_TENANT_UPLOAD_MAX,
+    Math.max(rateLimitUploadMax * 5, 50),
+  );
+  const rateLimitTenantAgentMax = parsePositiveInt(
+    overrides?.rateLimitTenantAgentMax ?? process.env.RATE_LIMIT_TENANT_AGENT_MAX,
+    Math.max(rateLimitAgentMax * 5, 30),
+  );
+  // Fail closed on Redis errors in LIVE or production environments; allow memory fallback only in DEMO mode.
+  const rateLimitFailClosedOnRedisError =
+    overrides?.rateLimitFailClosedOnRedisError ?? (mode === 'LIVE' || nodeEnv === 'production');
+  const rateLimitAllowMemoryFallbackInDemo =
+    mode === 'DEMO' &&
+    nodeEnv !== 'production' &&
+    (overrides?.rateLimitAllowMemoryFallbackInDemo ?? process.env.RATE_LIMIT_ALLOW_MEMORY_FALLBACK_IN_DEMO !== 'false');
 
   // DEMO identity header is strictly disabled in LIVE mode regardless of env var.
   const allowDemoIdentity =
@@ -249,13 +308,25 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     failClosedOnLiveStartup,
     geminiConfigured,
     redisUrl,
+    redisTlsCaPath,
+    redisTimeoutMs,
+    gatewaySharedSecret,
+    gatewaySecretHeader,
     rateLimitBackend,
     rateLimitWindowMs,
+    rateLimitPreauthIpMax,
     rateLimitMax,
     rateLimitChatMax,
     rateLimitEmbeddingsMax,
     rateLimitUploadMax,
     rateLimitAgentMax,
+    rateLimitTenantGeneralMax,
+    rateLimitTenantChatMax,
+    rateLimitTenantEmbeddingsMax,
+    rateLimitTenantUploadMax,
+    rateLimitTenantAgentMax,
+    rateLimitFailClosedOnRedisError,
+    rateLimitAllowMemoryFallbackInDemo,
     oidcIssuer: overrides?.oidcIssuer ?? (process.env.OIDC_ISSUER?.trim() || undefined),
     oidcAudience: overrides?.oidcAudience ?? (process.env.OIDC_AUDIENCE?.trim() || undefined),
     oidcJwksUri: overrides?.oidcJwksUri ?? (process.env.OIDC_JWKS_URI?.trim() || undefined),
@@ -274,7 +345,7 @@ export function validateConfiguredGeminiModels(
   const issues: string[] = [];
   if (!isKnownSupportedGeminiGenerationModel(config.geminiDefaultModel)) {
     issues.push(
-      `Unsupported GEMINI_DEFAULT_MODEL "${config.geminiDefaultModel}". Supported models: ${SUPPORTED_GEMINI_GENERATION_MODELS.join(', ')}.`,
+      `Invalid or deprecated GEMINI_DEFAULT_MODEL "${config.geminiDefaultModel}". Use an active Gemini generation model ID and confirm live availability with "npm run smoke:gemini".`,
     );
   }
   const invalidAllowed = config.geminiAllowedModels.filter(
@@ -282,12 +353,12 @@ export function validateConfiguredGeminiModels(
   );
   if (invalidAllowed.length > 0) {
     issues.push(
-      `Unsupported GEMINI_ALLOWED_MODELS entries (${invalidAllowed.join(', ')}). Supported models: ${SUPPORTED_GEMINI_GENERATION_MODELS.join(', ')}.`,
+      `Invalid or deprecated GEMINI_ALLOWED_MODELS entries (${invalidAllowed.join(', ')}). Confirm active model IDs via "npm run smoke:gemini".`,
     );
   }
   if (!isKnownSupportedGeminiEmbeddingModel(config.geminiEmbeddingModel)) {
     issues.push(
-      `Unsupported GEMINI_EMBEDDING_MODEL "${config.geminiEmbeddingModel}". Supported models: ${SUPPORTED_GEMINI_EMBEDDING_MODELS.join(', ')}.`,
+      `Invalid or deprecated GEMINI_EMBEDDING_MODEL "${config.geminiEmbeddingModel}". Expected an active embedding model such as "${GEMINI_EMBEDDING_MODEL}".`,
     );
   }
   return { valid: issues.length === 0, issues };

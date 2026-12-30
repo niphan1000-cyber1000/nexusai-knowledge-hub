@@ -8,8 +8,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import type { Request } from 'express';
 import { createApp, type CreateAppOptions } from '../app';
@@ -180,7 +184,8 @@ test('LIVE mode with unconfigured auth provider fails closed with 503', async ()
     assert.equal(resReady.status, 503);
     const readyBody = await resReady.json();
     assert.equal(readyBody.status, 'not-ready');
-    assert.equal(readyBody.integrations.auth.status, 'unavailable');
+    assert.equal(readyBody.integrations, undefined);
+    assert.equal(readyBody.missingRequirements, undefined);
 
     const resDocs = await fetch(`${srv.baseUrl}/api/documents`, {
       headers: { 'X-Nexus-User-Id': 'user-admin' },
@@ -604,9 +609,9 @@ test('health checks fail honestly on unreachable/missing PostgreSQL, and runtime
     const res = await fetch(`${liveSrv.baseUrl}/api/health/ready`);
     assert.equal(res.status, 503);
     const body = await res.json();
-    assert.equal(body.integrations.database.status, 'unavailable');
-    assert.notEqual(body.integrations.database.status, 'connected');
-    assert.ok(Array.isArray(body.missingRequirements) && body.missingRequirements.length >= 1);
+    assert.equal(body.status, 'not-ready');
+    assert.equal(body.integrations, undefined);
+    assert.equal(body.missingRequirements, undefined);
   } finally {
     await liveSrv.close();
   }
@@ -1155,7 +1160,7 @@ test('loadRuntimeConfig defaults to LIVE in production when APP_MODE is unset', 
     const prodCfg = loadRuntimeConfig({ nodeEnv: 'production' });
     assert.equal(prodCfg.mode, 'LIVE');
     assert.equal(prodCfg.allowDemoIdentity, false);
-    assert.equal(prodCfg.trustProxy, 1);
+    assert.equal(prodCfg.trustProxy, false);
 
     const devCfg = loadRuntimeConfig({ nodeEnv: 'development' });
     assert.equal(devCfg.mode, 'DEMO');
@@ -2537,9 +2542,8 @@ test('LIVE mode with SSO refuses startup and fails closed HTTP endpoints when OI
     const readyRes = await fetch(`${srv.baseUrl}/api/health/ready`);
     assert.equal(readyRes.status, 503);
     const readyBody = await readyRes.json();
-    assert.ok(
-      readyBody.missingRequirements.some((m: string) => m.includes('OIDC_SESSION_SECRET') && m.includes('32')),
-    );
+    assert.equal(readyBody.status, 'not-ready');
+    assert.equal(readyBody.missingRequirements, undefined);
 
     const cfgRes = await fetch(`${srv.baseUrl}/api/auth/config`);
     assert.equal(cfgRes.status, 200);
@@ -3967,7 +3971,9 @@ test('Distributed Redis rate limiter enforces independent quotas for chat, embed
   });
 
   try {
-    const readyRes = await fetch(`${srv.baseUrl}/api/health/ready`);
+    const readyRes = await fetch(`${srv.baseUrl}/api/health/ready`, {
+      headers: { 'X-Nexus-User-Id': 'user-admin' },
+    });
     const readyBody = await readyRes.json();
     assert.equal(readyBody.integrations.rateLimiter.status, 'connected');
 
@@ -4288,6 +4294,992 @@ test('Mid-flight authorization revocation redacts in-flight conversations and ab
   }
 });
 
+async function startConfigurableMockRedisServer(opts: {
+  port?: number;
+  password?: string;
+  tlsCert?: { key: string; cert: string };
+} = {}): Promise<{
+  port: number;
+  counters: Map<string, number>;
+  evalCalls: string[];
+  close: () => Promise<void>;
+}> {
+  const counters = new Map<string, number>();
+  const evalCalls: string[] = [];
 
+  function parseCommands(buf: Buffer): Array<{ cmd: string[]; consumed: number }> {
+    const out: Array<{ cmd: string[]; consumed: number }> = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      if (buf[offset] !== 0x2a) break;
+      const firstCr = buf.indexOf('\r\n', offset);
+      if (firstCr === -1) break;
+      const argCount = Number(buf.toString('utf8', offset + 1, firstCr));
+      let cur = firstCr + 2;
+      const args: string[] = [];
+      let incomplete = false;
+      for (let i = 0; i < argCount; i += 1) {
+        if (buf[cur] !== 0x24) {
+          incomplete = true;
+          break;
+        }
+        const lenCr = buf.indexOf('\r\n', cur);
+        if (lenCr === -1) {
+          incomplete = true;
+          break;
+        }
+        const len = Number(buf.toString('utf8', cur + 1, lenCr));
+        const valStart = lenCr + 2;
+        const valEnd = valStart + len;
+        if (buf.length < valEnd + 2) {
+          incomplete = true;
+          break;
+        }
+        args.push(buf.toString('utf8', valStart, valEnd));
+        cur = valEnd + 2;
+      }
+      if (incomplete || args.length < argCount) break;
+      out.push({ cmd: args, consumed: cur });
+      offset = cur;
+    }
+    return out;
+  }
 
+  const handleSocket = (socket: net.Socket) => {
+    socket.on('error', () => {
+      // Expected on abrupt client disconnects during negative auth / TLS tests
+    });
+    let pending = Buffer.alloc(0);
+    let authed = !opts.password;
+    socket.on('data', (chunk) => {
+      pending = Buffer.concat([pending, chunk]);
+      const cmds = parseCommands(pending);
+      if (cmds.length === 0) return;
+      pending = pending.subarray(cmds[cmds.length - 1].consumed);
+      for (const { cmd } of cmds) {
+        const name = (cmd[0] ?? '').toUpperCase();
+        if (name === 'AUTH') {
+          const provided = cmd.length >= 3 ? cmd[2] : cmd[1];
+          if (opts.password && provided !== opts.password) {
+            socket.write('-WRONGPASS invalid username-password pair\r\n');
+          } else {
+            authed = true;
+            socket.write('+OK\r\n');
+          }
+        } else if (!authed) {
+          socket.write('-NOAUTH Authentication required.\r\n');
+        } else if (name === 'PING') {
+          socket.write('+PONG\r\n');
+        } else if (name === 'SELECT') {
+          socket.write('+OK\r\n');
+        } else if (name === 'EVAL') {
+          const key = cmd[3] ?? 'unknown';
+          const windowMs = Number(cmd[4] ?? 60_000);
+          evalCalls.push(key);
+          const next = (counters.get(key) ?? 0) + 1;
+          counters.set(key, next);
+          socket.write(`*2\r\n:${next}\r\n:${windowMs}\r\n`);
+        } else {
+          socket.write('-ERR unknown command\r\n');
+        }
+      }
+    });
+  };
+
+  const server = opts.tlsCert
+    ? tls.createServer({ key: opts.tlsCert.key, cert: opts.tlsCert.cert }, handleSocket)
+    : net.createServer(handleSocket);
+  if (opts.tlsCert) {
+    server.on('tlsClientError', () => {
+      // Expected when client rejects untrusted self-signed cert
+    });
+  }
+
+  const openSockets = new Set<net.Socket>();
+  server.on(opts.tlsCert ? 'secureConnection' : 'connection', (sock: net.Socket) => {
+    openSockets.add(sock);
+    sock.on('close', () => openSockets.delete(sock));
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(opts.port ?? 0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      resolve({
+        port: addr.port,
+        counters,
+        evalCalls,
+        close: () =>
+          new Promise<void>((r) => {
+            for (const s of openSockets) s.destroy();
+            server.close(() => r());
+          }),
+      });
+    });
+  });
+}
+
+test('Spoofed X-RateLimit-Remaining and RateLimit-Remaining headers are ignored and gateway mode enforces shared secret or Redis', async () => {
+  // 1. Gateway with GATEWAY_SHARED_SECRET rejects missing/forged secret, ignores spoofed Remaining headers
+  const gatewaySecret = 'test-gateway-shared-secret-value-12345';
+  const gwSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'gateway',
+      gatewaySharedSecret: gatewaySecret,
+      gatewaySecretHeader: 'x-nexus-gateway-secret',
+      rateLimitWindowMs: 60_000,
+      rateLimitMax: 20,
+      rateLimitChatMax: 1,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+    generateResponse: async () => ({
+      text: 'Verified gateway response.',
+      model: 'gemini-helium',
+      inputTokens: 10,
+      outputTokens: 5,
+      latencyMs: 5,
+    }),
+  });
+
+  try {
+    const missingSecret = await fetch(`${gwSrv.baseUrl}/api/session/me`, {
+      headers: {
+        Authorization: 'Bearer tok-admin',
+        'X-RateLimit-Remaining': '99999',
+        'RateLimit-Remaining': '99999',
+      },
+    });
+    assert.equal(missingSecret.status, 503);
+    assert.equal((await missingSecret.json()).error.code, 'GATEWAY_AUTH_REQUIRED');
+
+    const badSecret = await fetch(`${gwSrv.baseUrl}/api/session/me`, {
+      headers: {
+        Authorization: 'Bearer tok-admin',
+        'x-nexus-gateway-secret': 'forged-secret',
+        'X-RateLimit-Remaining': '99999',
+      },
+    });
+    assert.equal(badSecret.status, 503);
+    assert.equal((await badSecret.json()).error.code, 'GATEWAY_AUTH_REQUIRED');
+
+    const okSecret = await fetch(`${gwSrv.baseUrl}/api/session/me`, {
+      headers: {
+        Authorization: 'Bearer tok-admin',
+        'x-nexus-gateway-secret': gatewaySecret,
+        'X-RateLimit-Remaining': '99999',
+      },
+    });
+    assert.equal(okSecret.status, 200);
+    assert.equal(okSecret.headers.get('x-ratelimit-backend'), 'gateway');
+  } finally {
+    await gwSrv.close();
+  }
+
+  // 2. Gateway WITHOUT secret or Redis fails closed in LIVE/production even with forged Remaining headers
+  const unconfiguredGw = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'gateway',
+      gatewaySharedSecret: undefined,
+      redisUrl: undefined,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+
+  try {
+    const blocked = await fetch(`${unconfiguredGw.baseUrl}/api/session/me`, {
+      headers: {
+        Authorization: 'Bearer tok-admin',
+        'X-RateLimit-Remaining': '99999',
+        'RateLimit-Remaining': '99999',
+      },
+    });
+    assert.equal(blocked.status, 503);
+    assert.equal((await blocked.json()).error.code, 'RATE_LIMITER_UNAVAILABLE');
+  } finally {
+    await unconfiguredGw.close();
+  }
+
+  // 3. Gateway WITH Redis enforces real quotas in Redis and ignores spoofed Remaining headers
+  const redis = await startConfigurableMockRedisServer();
+  const gwRedisSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'gateway',
+      redisUrl: `redis://127.0.0.1:${redis.port}`,
+      rateLimitMax: 20,
+      rateLimitEmbeddingsMax: 1,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+  });
+
+  try {
+    const first = await fetch(`${gwRedisSrv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-admin',
+        'X-RateLimit-Remaining': '99999',
+        'RateLimit-Remaining': '99999',
+      },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('x-ratelimit-backend'), 'gateway');
+    assert.ok(redis.evalCalls.length >= 2, 'Expected gateway+Redis mode to execute Redis EVAL calls');
+
+    const second = await fetch(`${gwRedisSrv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-admin',
+        'X-RateLimit-Remaining': '99999',
+        'RateLimit-Remaining': '99999',
+      },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(second.status, 429);
+    assert.equal((await second.json()).error.code, 'RATE_LIMIT_EXCEEDED');
+  } finally {
+    await gwRedisSrv.close();
+    await redis.close();
+  }
+});
+
+test('Redis rate limiter enforces concurrent bursts, fails closed on outage in LIVE (DEMO fallback only), recovers, handles WRONGPASS without leaking secret, and supports TLS', async () => {
+  // A. Concurrent burst (12 concurrent against limit 5 -> exact 5 ok, 7 429), outage, and recovery
+  let redis = await startConfigurableMockRedisServer();
+  const port = redis.port;
+  const liveSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'redis',
+      redisUrl: `redis://127.0.0.1:${port}`,
+      redisTimeoutMs: 250,
+      rateLimitWindowMs: 60_000,
+      rateLimitMax: 100,
+      rateLimitChatMax: 5,
+      rateLimitEmbeddingsMax: 5,
+      rateLimitUploadMax: 5,
+      rateLimitAgentMax: 5,
+      rateLimitTenantGeneralMax: 100,
+      rateLimitTenantChatMax: 50,
+      rateLimitTenantEmbeddingsMax: 50,
+      rateLimitTenantUploadMax: 50,
+      rateLimitTenantAgentMax: 50,
+      rateLimitFailClosedOnRedisError: true,
+      rateLimitAllowMemoryFallbackInDemo: false,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+    generateResponse: async () => ({
+      text: 'ok',
+      model: 'gemini-helium',
+      inputTokens: 10,
+      outputTokens: 5,
+      latencyMs: 5,
+    }),
+  });
+
+  try {
+    // Concurrent burst
+    const burst = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        fetch(`${liveSrv.baseUrl}/api/search`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+          body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+        }),
+      ),
+    );
+    const okCount = burst.filter((r) => r.status === 200).length;
+    const limitedCount = burst.filter((r) => r.status === 429).length;
+    assert.equal(okCount, 5);
+    assert.equal(limitedCount, 7);
+
+    // Outage -> LIVE fails closed (503) on expensive routes
+    await redis.close();
+    const downChecks = await Promise.all([
+      fetch(`${liveSrv.baseUrl}/api/chat/query`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ query: 'VPN', searchMode: 'hybrid' }),
+      }),
+      fetch(`${liveSrv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+      }),
+      fetch(`${liveSrv.baseUrl}/api/documents/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ knowledgeBaseId: 'kb-it-ops', title: 'X' }),
+      }),
+      fetch(`${liveSrv.baseUrl}/api/agents/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Test', departmentFilter: 'All' }),
+      }),
+    ]);
+    for (const resp of downChecks) {
+      assert.equal(resp.status, 503);
+      assert.equal((await resp.json()).error.code, 'RATE_LIMITER_UNAVAILABLE');
+    }
+
+    // Recovery -> restart Redis on the same port
+    redis = await startConfigurableMockRedisServer({ port });
+    const recoveredReady = await (
+      await fetch(`${liveSrv.baseUrl}/api/health/ready`, {
+        headers: { Authorization: 'Bearer tok-admin' },
+      })
+    ).json();
+    assert.equal(recoveredReady.integrations.rateLimiter.status, 'connected');
+    const recoveredChat = await fetch(`${liveSrv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ query: 'VPN', searchMode: 'hybrid' }),
+    });
+    assert.equal(recoveredChat.status, 200);
+    assert.equal(recoveredChat.headers.get('x-ratelimit-backend'), 'redis');
+  } finally {
+    await liveSrv.close();
+    await redis.close();
+  }
+
+  // B. DEMO mode allows optional memory fallback when Redis is unreachable
+  const demoSrv = await startTestServer({
+    config: {
+      mode: 'DEMO',
+      nodeEnv: 'test',
+      allowDemoIdentity: true,
+      rateLimitBackend: 'redis',
+      redisUrl: `redis://127.0.0.1:${port}`, // closed port
+      redisTimeoutMs: 150,
+      rateLimitFailClosedOnRedisError: false,
+      rateLimitAllowMemoryFallbackInDemo: true,
+    },
+    isGeminiAvailable: () => false,
+  });
+  try {
+    const demoFallback = await fetch(`${demoSrv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(demoFallback.status, 200);
+    assert.equal(demoFallback.headers.get('x-ratelimit-backend'), 'memory');
+  } finally {
+    await demoSrv.close();
+  }
+
+  // C. Redis WRONGPASS fails closed (503) and scrubs password from readiness response
+  const realPass = 'SuperSecretRedisPwd_9988';
+  const wrongPass = 'WrongRedisPwd_7766';
+  const authRedis = await startConfigurableMockRedisServer({ password: realPass });
+  const authFailSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'redis',
+      redisUrl: `redis://:${wrongPass}@127.0.0.1:${authRedis.port}`,
+      redisTimeoutMs: 250,
+      rateLimitFailClosedOnRedisError: true,
+      rateLimitAllowMemoryFallbackInDemo: false,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+  try {
+    const readyRes = await fetch(`${authFailSrv.baseUrl}/api/health/ready`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    const readyText = await readyRes.text();
+    const readyJson = JSON.parse(readyText);
+    assert.equal(readyJson.integrations.rateLimiter.status, 'unavailable');
+    assert.equal(readyText.includes(wrongPass), false);
+    assert.equal(readyText.includes(realPass), false);
+
+    const reqRes = await fetch(`${authFailSrv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(reqRes.status, 503);
+    assert.equal((await reqRes.json()).error.code, 'RATE_LIMITER_UNAVAILABLE');
+  } finally {
+    await authFailSrv.close();
+    await authRedis.close();
+  }
+
+  // D. Real TLS (rediss://) Redis verification with ephemeral CA cert (trust passes; untrusted fails closed)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-redis-tls-'));
+  const keyPath = path.join(tmpDir, 'server.key');
+  const certPath = path.join(tmpDir, 'server.crt');
+  let tlsRedis: Awaited<ReturnType<typeof startConfigurableMockRedisServer>> | undefined;
+  try {
+    const openssl = spawnSync('openssl', [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1,DNS:localhost',
+    ]);
+    assert.equal(openssl.status, 0, `openssl failed: ${openssl.stderr?.toString()}`);
+    const keyPem = fs.readFileSync(keyPath, 'utf8');
+    const certPem = fs.readFileSync(certPath, 'utf8');
+
+    tlsRedis = await startConfigurableMockRedisServer({
+      password: 'tls-redis-secret-123',
+      tlsCert: { key: keyPem, cert: certPem },
+    });
+
+    const trustedTlsSrv = await startTestServer({
+      config: {
+        mode: 'LIVE',
+        nodeEnv: 'production',
+        appUrl: 'https://app.nexus.example',
+        databaseUrl: '',
+        rateLimitBackend: 'redis',
+        redisUrl: `rediss://:tls-redis-secret-123@127.0.0.1:${tlsRedis.port}`,
+        redisTimeoutMs: 500,
+        rateLimitFailClosedOnRedisError: true,
+        rateLimitAllowMemoryFallbackInDemo: false,
+      },
+      redisTlsCa: certPem,
+      liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+      repository: new DemoRepository({ seed: true }),
+      isGeminiAvailable: () => true,
+      embedTexts: async () => [new Array(768).fill(0.05)],
+    });
+    try {
+      const okReady = await (
+        await fetch(`${trustedTlsSrv.baseUrl}/api/health/ready`, {
+          headers: { Authorization: 'Bearer tok-admin' },
+        })
+      ).json();
+      assert.equal(okReady.integrations.rateLimiter.status, 'connected');
+      const okSearch = await fetch(`${trustedTlsSrv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+      });
+      assert.equal(okSearch.status, 200);
+      assert.equal(okSearch.headers.get('x-ratelimit-backend'), 'redis');
+    } finally {
+      await trustedTlsSrv.close();
+    }
+
+    const untrustedTlsSrv = await startTestServer({
+      config: {
+        mode: 'LIVE',
+        nodeEnv: 'production',
+        appUrl: 'https://app.nexus.example',
+        databaseUrl: '',
+        rateLimitBackend: 'redis',
+        redisUrl: `rediss://:tls-redis-secret-123@127.0.0.1:${tlsRedis.port}`,
+        redisTimeoutMs: 500,
+        rateLimitFailClosedOnRedisError: true,
+        rateLimitAllowMemoryFallbackInDemo: false,
+      },
+      // Omit CA -> strict rejectUnauthorized rejects self-signed cert
+      liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+      repository: new DemoRepository({ seed: true }),
+      isGeminiAvailable: () => true,
+    });
+    try {
+      const badReady = await (
+        await fetch(`${untrustedTlsSrv.baseUrl}/api/health/ready`, {
+          headers: { Authorization: 'Bearer tok-admin' },
+        })
+      ).json();
+      assert.equal(badReady.integrations.rateLimiter.status, 'unavailable');
+      const badSearch = await fetch(`${untrustedTlsSrv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+        body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+      });
+      assert.equal(badSearch.status, 503);
+      assert.equal((await badSearch.json()).error.code, 'RATE_LIMITER_UNAVAILABLE');
+    } finally {
+      await untrustedTlsSrv.close();
+    }
+  } finally {
+    await tlsRedis?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Rate limiter isolates preauth_ip, user, and tenant quotas, excludes health probes, and returns JSON 404 for unknown /api routes', async () => {
+  const tenantAUser1: User = { ...liveDeptUser, id: 'ta-u1', email: 'u1@tenant-a.example', tenantId: 'tid-tenant-a' };
+  const tenantAUser2: User = { ...liveDeptUser, id: 'ta-u2', email: 'u2@tenant-a.example', tenantId: 'tid-tenant-a' };
+  const tenantBUser1: User = { ...liveDeptUser, id: 'tb-u1', email: 'u1@tenant-b.example', tenantId: 'tid-tenant-b' };
+
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'memory',
+      rateLimitWindowMs: 60_000,
+      rateLimitPreauthIpMax: 1,
+      rateLimitMax: 20,
+      rateLimitEmbeddingsMax: 5,
+      rateLimitTenantGeneralMax: 20,
+      rateLimitTenantEmbeddingsMax: 2,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({
+      'tok-ta1': tenantAUser1,
+      'tok-ta2': tenantAUser2,
+      'tok-tb1': tenantBUser1,
+    }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+  });
+
+  try {
+    // 1. Health probes are never throttled even with preauth_ip cap = 1
+    for (let i = 0; i < 4; i += 1) {
+      const liveProbe = await fetch(`${srv.baseUrl}/api/health/live`);
+      assert.equal(liveProbe.status, 200);
+      assert.equal(liveProbe.headers.get('x-ratelimit-bucket'), null);
+
+      const readyProbe = await fetch(`${srv.baseUrl}/api/health/ready`);
+      assert.ok([200, 503].includes(readyProbe.status));
+      assert.equal(readyProbe.headers.get('x-ratelimit-bucket'), null);
+    }
+
+    // 2. Pre-auth IP quota is scoped solely to pre-auth endpoints (/api/auth/*)
+    const preAuth1 = await fetch(`${srv.baseUrl}/api/auth/config`);
+    assert.equal(preAuth1.status, 200);
+    assert.equal(preAuth1.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+    assert.equal(preAuth1.headers.get('x-ratelimit-scope'), 'ip');
+
+    const preAuth2 = await fetch(`${srv.baseUrl}/api/auth/config`);
+    assert.equal(preAuth2.status, 429);
+    assert.equal(preAuth2.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+    assert.equal(preAuth2.headers.get('x-ratelimit-scope'), 'ip');
+
+    // 3. Authenticated NAT users are NOT blocked by exhausted preauth_ip; tenant quota isolates tenants (client X-Tenant-Id ignored)
+    const ta1 = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-ta1',
+        'X-Tenant-Id': 'tid-spoofed-1',
+      },
+      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+    });
+    assert.equal(ta1.status, 200);
+
+    const ta2 = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-ta2',
+        'X-Tenant-Id': 'tid-spoofed-2',
+      },
+      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+    });
+    assert.equal(ta2.status, 200);
+
+    // 3rd call in Tenant A hits tenant cap (2) even though user ta-u2 still has user quota left and spoofed X-Tenant-Id
+    const taBlocked = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-ta2',
+        'X-Tenant-Id': 'tid-spoofed-3',
+      },
+      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+    });
+    assert.equal(taBlocked.status, 429);
+    assert.equal(taBlocked.headers.get('x-ratelimit-bucket'), 'embeddings');
+    assert.equal(taBlocked.headers.get('x-ratelimit-scope'), 'tenant');
+
+    // Tenant B is unaffected by Tenant A's exhausted quota
+    const tb1 = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-tb1' },
+      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+    });
+    assert.equal(tb1.status, 200);
+
+    // 4. Unknown /api routes return JSON 401 when unauthenticated, and JSON 404 when authenticated (never HTML)
+    for (const p of ['/api', '/api/', '/api/does-not-exist']) {
+      const unauth = await fetch(`${srv.baseUrl}${p}`);
+      assert.equal(unauth.status, 401);
+      assert.ok((unauth.headers.get('content-type') ?? '').includes('application/json'));
+
+      const auth404 = await fetch(`${srv.baseUrl}${p}`, {
+        headers: { Authorization: 'Bearer tok-tb1' },
+      });
+      assert.equal(auth404.status, 404);
+      assert.ok((auth404.headers.get('content-type') ?? '').includes('application/json'));
+      assert.equal((await auth404.json()).error.code, 'ENDPOINT_NOT_FOUND');
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 1 #1: production /auth/callback emits per-response CSP nonce matching script tag on success and error responses without leaking internal errors', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: 'jwk' }) as JwkKey;
+  jwk.kid = 'k-csp-1';
+  jwk.alg = 'RS256';
+  jwk.use = 'sig';
+
+  const issuer = 'https://login.example.com/csp';
+  const clientId = 'nexus-csp-client';
+  const audience = 'api://nexus-csp';
+  const sessionSecret = 'csp-callback-session-secret-32chars-min';
+  let lastNonce = '';
+  const signJwt = (aud: string, nonce?: string) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'k-csp-1' })).toString('base64url');
+    const p = Buffer.from(
+      JSON.stringify({
+        iss: issuer,
+        aud,
+        sub: 'sub-csp-1',
+        email: 'csp-admin@apex.example',
+        roles: ['Nexus.Admin'],
+        exp: Math.floor(Date.now() / 1000) + 300,
+        ...(nonce ? { nonce } : {}),
+      }),
+    ).toString('base64url');
+    const sig = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  let exchangeMode: 'ok' | 'throw' = 'ok';
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience,
+    jwksUri: `${issuer}/keys`,
+    roleMappings: [{ claimValue: 'Nexus.Admin', role: 'Platform Administrator', maxClassification: 'Restricted' }],
+    fetchJwks: async () => ({ keys: [jwk] }),
+  });
+
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+      oidcAuthorizeUrl: `${issuer}/authorize`,
+      oidcTokenUrl: `${issuer}/token`,
+      oidcSessionSecret: sessionSecret,
+    },
+    liveAuthProvider: provider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    exchangeOidcCode: async () => {
+      if (exchangeMode === 'throw') {
+        throw new Error('SECRET_INTERNAL_PG_TOKEN_LEAK_XYZ');
+      }
+      return {
+        id_token: signJwt(clientId, lastNonce),
+        access_token: signJwt(audience),
+      };
+    },
+  });
+
+  const assertNonceCsp = (res: Response, html: string) => {
+    const csp = res.headers.get('content-security-policy') ?? '';
+    const scriptDirective = csp.split(';').map((s) => s.trim()).find((s) => s.startsWith('script-src'));
+    assert.ok(scriptDirective, `Missing script-src in CSP: ${csp}`);
+    assert.equal(scriptDirective.includes("'unsafe-inline'"), false);
+    const m = scriptDirective.match(/^script-src 'self' 'nonce-([^']+)'$/);
+    assert.ok(m, `Expected per-response nonce in script-src, got: ${scriptDirective}`);
+    assert.ok(html.includes(`<script nonce="${m[1]}">`), `Expected matching nonce on <script> tag`);
+  };
+
+  try {
+    // 1. Error path: IdP error query (does not leak error_description)
+    const errRes1 = await fetch(`${srv.baseUrl}/auth/callback?error=access_denied&error_description=INTERNAL_IDP_TRACE`);
+    assert.equal(errRes1.status, 400);
+    const errHtml1 = await errRes1.text();
+    assertNonceCsp(errRes1, errHtml1);
+    assert.equal(errHtml1.includes('INTERNAL_IDP_TRACE'), false);
+
+    // 2. Error path: invalid state
+    const errRes2 = await fetch(`${srv.baseUrl}/auth/callback?code=c1&state=invalid`);
+    assert.equal(errRes2.status, 400);
+    const errHtml2 = await errRes2.text();
+    assertNonceCsp(errRes2, errHtml2);
+
+    // 3. Error path: token exchange exception (does not leak internal err.message)
+    const authUrlRes = await fetch(`${srv.baseUrl}/api/auth/url`);
+    const cookie1 = (authUrlRes.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).join('; ');
+    const authUrl1 = new URL((await authUrlRes.json()).url);
+    lastNonce = authUrl1.searchParams.get('nonce') ?? '';
+    exchangeMode = 'throw';
+    const errRes3 = await fetch(
+      `${srv.baseUrl}/auth/callback?code=c2&state=${encodeURIComponent(authUrl1.searchParams.get('state') ?? '')}`,
+      { headers: { Cookie: cookie1 } },
+    );
+    assert.equal(errRes3.status, 400);
+    const errHtml3 = await errRes3.text();
+    assertNonceCsp(errRes3, errHtml3);
+    assert.equal(errHtml3.includes('SECRET_INTERNAL_PG_TOKEN_LEAK_XYZ'), false);
+
+    // 4. Success path: valid nonce matches CSP and differs from error nonce
+    const authUrlRes2 = await fetch(`${srv.baseUrl}/api/auth/url`);
+    const cookie2 = (authUrlRes2.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).join('; ');
+    const authUrl2 = new URL((await authUrlRes2.json()).url);
+    lastNonce = authUrl2.searchParams.get('nonce') ?? '';
+    exchangeMode = 'ok';
+    const okRes = await fetch(
+      `${srv.baseUrl}/auth/callback?code=c3&state=${encodeURIComponent(authUrl2.searchParams.get('state') ?? '')}`,
+      { headers: { Cookie: cookie2 } },
+    );
+    assert.equal(okRes.status, 200);
+    const okHtml = await okRes.text();
+    assertNonceCsp(okRes, okHtml);
+    assert.notEqual(okRes.headers.get('content-security-policy'), errRes2.headers.get('content-security-policy'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 1 #2: gateway mode with limit 3 rejects the 4th request with 429 even when x-ratelimit-remaining: 999 is sent', async () => {
+  const secret = 'gw-limit-3-test-secret-value-123456';
+  const srv = await startTestServer({
+    rateLimitMax: 3,
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      databaseUrl: '',
+      rateLimitBackend: 'gateway',
+      gatewaySharedSecret: secret,
+      rateLimitWindowMs: 60_000,
+      rateLimitMax: 3,
+      rateLimitTenantGeneralMax: 20,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+  });
+
+  try {
+    for (let i = 1; i <= 3; i += 1) {
+      const r = await fetch(`${srv.baseUrl}/api/session/me`, {
+        headers: {
+          Authorization: 'Bearer tok-admin',
+          'x-nexus-gateway-secret': secret,
+          'x-ratelimit-remaining': '999',
+        },
+      });
+      assert.equal(r.status, 200, `Expected request ${i} to pass`);
+    }
+    const fourth = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: {
+        Authorization: 'Bearer tok-admin',
+        'x-nexus-gateway-secret': secret,
+        'x-ratelimit-remaining': '999',
+      },
+    });
+    assert.equal(fourth.status, 429);
+    assert.equal((await fourth.json()).error.code, 'RATE_LIMIT_EXCEEDED');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 1 #4: /api/health/ready hides details from anonymous/non-admin callers and 5xx errors hide internal details in JSON and SSE', async () => {
+  const repo = new DemoRepository({ seed: true });
+  const originalListDocuments = repo.listDocuments.bind(repo);
+  let failDocs = false;
+  repo.listDocuments = async (...args) => {
+    if (failDocs) {
+      const err = new Error('SELECT * FROM secret_table FAILED: password=dbpass_leak') as Error & { status?: number; code?: string };
+      err.status = 500;
+      err.code = 'DATABASE_ERROR';
+      throw err;
+    }
+    return originalListDocuments(...args);
+  };
+
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      databaseUrl: '',
+    },
+    liveAuthProvider: new StubLiveAuthProvider({
+      'tok-admin': liveAdmin,
+      'tok-user': liveDeptUser,
+    }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+    streamResponse: async (_params, onChunk) => {
+      onChunk('partial ');
+      const err = new Error('FATAL_PG_SOCKET_PASSWORD_LEAK_777') as Error & { status?: number; code?: string };
+      err.status = 500;
+      err.code = 'UPSTREAM_DB_FAILURE';
+      throw err;
+    },
+  });
+
+  try {
+    // Anonymous caller -> minimal payload only (same 503 status)
+    const anonRes = await fetch(`${srv.baseUrl}/api/health/ready`);
+    assert.equal(anonRes.status, 503);
+    const anonBody = await anonRes.json();
+    assert.deepEqual(Object.keys(anonBody).sort(), ['mode', 'status', 'timestamp']);
+
+    // Authenticated Department User (lacks settings:read) -> minimal payload only
+    const userRes = await fetch(`${srv.baseUrl}/api/health/ready`, {
+      headers: { Authorization: 'Bearer tok-user' },
+    });
+    assert.equal(userRes.status, 503);
+    const userBody = await userRes.json();
+    assert.deepEqual(Object.keys(userBody).sort(), ['mode', 'status', 'timestamp']);
+
+    // Authenticated Admin (has settings:read) -> full diagnostics
+    const adminRes = await fetch(`${srv.baseUrl}/api/health/ready`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(adminRes.status, 503);
+    const adminBody = await adminRes.json();
+    assert.ok(Array.isArray(adminBody.missingRequirements));
+    assert.ok(adminBody.integrations?.database);
+
+    // handleRouteError hides raw 5xx err.message while preserving code and requestId
+    failDocs = true;
+    const errRes = await fetch(`${srv.baseUrl}/api/documents`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(errRes.status, 500);
+    const errJson = await errRes.json();
+    assert.equal(errJson.error.code, 'DATABASE_ERROR');
+    assert.ok(errJson.error.requestId);
+    assert.equal(errJson.error.message.includes('dbpass_leak'), false);
+    assert.equal(errJson.error.message.includes('secret_table'), false);
+    failDocs = false;
+
+    // SSE error path in /api/chat/stream hides raw 5xx err.message while preserving code and requestId
+    const sseRes = await fetch(`${srv.baseUrl}/api/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', searchMode: 'hybrid' }),
+    });
+    assert.equal(sseRes.status, 200);
+    const sseText = await sseRes.text();
+    assert.ok(sseText.includes('event: error'));
+    assert.ok(sseText.includes('UPSTREAM_DB_FAILURE'));
+    assert.ok(sseText.includes('requestId'));
+    assert.equal(sseText.includes('FATAL_PG_SOCKET_PASSWORD_LEAK_777'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Phase 2 #6: /api/chat/stream aborts Gemini request signal when client disconnects mid-stream', async () => {
+  let streamStartedResolve!: () => void;
+  const streamStarted = new Promise<void>((r) => {
+    streamStartedResolve = r;
+  });
+  let abortedObservedResolve!: () => void;
+  const abortedObserved = new Promise<void>((r) => {
+    abortedObservedResolve = r;
+  });
+  let receivedSignal: AbortSignal | undefined;
+
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    isGeminiAvailable: () => true,
+    streamResponse: async (params, onChunk) => {
+      receivedSignal = params.signal;
+      onChunk('first chunk ');
+      streamStartedResolve();
+      await new Promise<void>((resolve) => {
+        if (params.signal?.aborted) {
+          abortedObservedResolve();
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 5000);
+        params.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          abortedObservedResolve();
+          resolve();
+        });
+      });
+      return {
+        text: 'first chunk done',
+        model: 'gemini-helium',
+        inputTokens: 10,
+        outputTokens: 5,
+        latencyMs: 10,
+      };
+    },
+  });
+
+  try {
+    const clientAbort = new AbortController();
+    const fetchPromise = fetch(`${srv.baseUrl}/api/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', searchMode: 'hybrid' }),
+      signal: clientAbort.signal,
+    }).catch(() => undefined);
+
+    await streamStarted;
+    clientAbort.abort();
+    await fetchPromise;
+
+    await Promise.race([
+      abortedObserved,
+      new Promise<void>((_r, reject) => setTimeout(() => reject(new Error('Expected stream signal abort on disconnect')), 3000)),
+    ]);
+    assert.equal(receivedSignal?.aborted, true);
+  } finally {
+    await srv.close();
+  }
+});
 

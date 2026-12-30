@@ -22,6 +22,7 @@ import {
   stripRawDocumentText,
   SlidingWindowRateLimiter,
   sanitizeMetadataForLog,
+  buildContentSecurityPolicy,
 } from './security';
 import {
   applyApprovalDecision,
@@ -68,8 +69,11 @@ import {
   extractUsageFromProviderPayload,
   isKnownSupportedGeminiGenerationModel,
   isKnownSupportedGeminiEmbeddingModel,
+  isValidGeminiModelId,
+  verifyGeminiModelsWithProvider,
   REQUIRED_PGVECTOR_DIMENSIONS,
 } from '../services/gemini';
+import { verifyGatewaySharedSecret } from '../services/rateLimiter';
 import {
   createPkcePair,
   createOAuthState,
@@ -81,7 +85,13 @@ import {
   isAllowedCookieMutationOrigin,
   isSafePublicHttpsUrl,
   validateOAuthRedirectUri,
+  renderOAuthCallbackHtml,
 } from '../services/oidcSession';
+import {
+  OidcJwtAuthProvider,
+  parseOidcRoleMappingsJson,
+  createOidcProviderFromEnv,
+} from '../services/oidcAuth';
 import {
   assertLiveSsoSessionSecret,
   assertSupportedGeminiConfig,
@@ -1340,20 +1350,49 @@ test('validateOAuthRedirectUri and isTrustedAppUrlValid enforce HTTPS production
   assert.equal(isTrustedAppUrlValid('https://hub.apex.example', 'production'), true);
 });
 
-test('Supported Gemini model catalog rejects deprecated and placeholder models and enforces 768d finite embeddings', async () => {
+test('Gemini model validation uses format/deprecation guards and live models.list() verification instead of a hardcoded proof list', async () => {
   assert.equal(isKnownSupportedGeminiGenerationModel('gemini-helium'), true);
   assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-hydrogen'), true);
   assert.equal(isKnownSupportedGeminiGenerationModel('gemini-3.5-flash-lite'), true);
   assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-neon'), true);
+  // Any non-deprecated valid official format passes syntax guard when explicitly allowlisted
+  assert.equal(isValidGeminiModelId('gemini-2.5-flash'), true);
+  assert.equal(assertSupportedGenerationModel('gemini-2.5-flash', ['gemini-2.5-flash']), 'gemini-2.5-flash');
   assert.equal(isKnownSupportedGeminiEmbeddingModel('gemini-embedding-2'), true);
 
-  for (const badModel of ['gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-pro', 'gemini-2.0-flash', 'gemini-pending', 'custom-gemini-pro']) {
+  for (const badModel of ['gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-pro', 'gemini-2.0-flash', 'gemini-pending', 'gemini-test-model', 'custom-gemini-pro']) {
     assert.equal(isKnownSupportedGeminiGenerationModel(badModel), false, `Expected ${badModel} to be rejected`);
     assert.throws(
       () => assertSupportedGenerationModel(badModel, [badModel, 'gemini-helium']),
       (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
     );
   }
+
+  // verifyGeminiModelsWithProvider proves existence via ai.models.list(), not a local list
+  const mockListClient = {
+    models: {
+      list: async function* () {
+        yield { name: 'models/gemini-helium' };
+        yield { name: 'models/gemini-embedding-2' };
+      },
+    },
+  } as unknown as NonNullable<Parameters<typeof verifyGeminiModelsWithProvider>[0]>['client'];
+
+  const okVerify = await verifyGeminiModelsWithProvider({
+    generationModels: ['gemini-helium'],
+    embeddingModel: 'gemini-embedding-2',
+    client: mockListClient,
+  });
+  assert.equal(okVerify.verified, true);
+  assert.deepEqual(okVerify.missingModels, []);
+
+  const missingVerify = await verifyGeminiModelsWithProvider({
+    generationModels: ['gemini-helium', 'gemini-nonexistent-99'],
+    embeddingModel: 'gemini-embedding-2',
+    client: mockListClient,
+  });
+  assert.equal(missingVerify.verified, false);
+  assert.deepEqual(missingVerify.missingModels, ['gemini-nonexistent-99']);
 
   assert.throws(
     () =>
@@ -1473,5 +1512,126 @@ test('isAllowedCookieMutationOrigin compares production mutations strictly again
   );
 });
 
+test('verifyGatewaySharedSecret validates shared secret using constant-time comparison and rejects missing/wrong values', () => {
+  const secret = 'super-strong-gateway-shared-secret-32chars';
+  assert.equal(verifyGatewaySharedSecret(undefined, secret), false);
+  assert.equal(verifyGatewaySharedSecret('', secret), false);
+  assert.equal(verifyGatewaySharedSecret('wrong-secret', secret), false);
+  assert.equal(verifyGatewaySharedSecret(secret, undefined), false);
+  assert.equal(verifyGatewaySharedSecret(secret, ''), false);
+  assert.equal(verifyGatewaySharedSecret(secret, secret), true);
+  assert.equal(verifyGatewaySharedSecret(`  ${secret}  `, secret), true);
+});
 
+test('Phase 1 #1: production CSP supports per-response scriptNonce without unsafe-inline and matches renderOAuthCallbackHtml', () => {
+  const nonce = 'AbCdEf123456==';
+  const csp = buildContentSecurityPolicy({
+    nodeEnv: 'production',
+    isHttps: true,
+    scriptNonce: nonce,
+  });
+  const scriptSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('script-src'));
+  assert.equal(scriptSrc, `script-src 'self' 'nonce-${nonce}'`);
+  assert.equal(scriptSrc?.includes("'unsafe-inline'"), false);
+  assert.equal(scriptSrc?.includes("'unsafe-eval'"), false);
+
+  const html = renderOAuthCallbackHtml(true, undefined, nonce);
+  assert.ok(html.includes(`<script nonce="${nonce}">`));
+  const errHtml = renderOAuthCallbackHtml(false, 'Sign-in error', nonce);
+  assert.ok(errHtml.includes(`<script nonce="${nonce}">`));
+});
+
+test('Phase 2 #5: OidcJwtAuthProvider deduplicates concurrent JWKS fetches and enforces cooldown on unknown kid floods while allowing rotation after cooldown', async () => {
+  let fetchCount = 0;
+  let activeKeyId = 'kid-1';
+  const makeFakeJwt = (kid: string) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid })).toString('base64url');
+    const p = Buffer.from(JSON.stringify({ sub: 'u1', iss: 'https://idp.example', aud: 'api://test', exp: Math.floor(Date.now() / 1000) + 300 })).toString('base64url');
+    return `${h}.${p}.sig`;
+  };
+
+  const provider = new OidcJwtAuthProvider({
+    issuer: 'https://idp.example',
+    audience: 'api://test',
+    jwksUri: 'https://idp.example/keys',
+    jwksRefreshCooldownMs: 50,
+    fetchJwks: async () => {
+      fetchCount += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { keys: [{ kid: activeKeyId, kty: 'RSA', use: 'sig', alg: 'RS256', n: 'abc', e: 'AQAB' }] };
+    },
+  });
+
+  // Concurrent cold start shares one in-flight fetch
+  await Promise.all([
+    provider.verifyToken(makeFakeJwt('kid-unknown-1')),
+    provider.verifyToken(makeFakeJwt('kid-unknown-2')),
+    provider.verifyToken(makeFakeJwt('kid-unknown-3')),
+  ]);
+  assert.ok(fetchCount <= 2, `Expected coalesced JWKS fetches, got ${fetchCount}`);
+
+  // Burst of unknown kids during cooldown triggers zero extra fetches
+  const countAfterWarm = fetchCount;
+  for (let i = 0; i < 10; i += 1) {
+    await provider.verifyToken(makeFakeJwt(`attacker-kid-${i}`));
+  }
+  assert.equal(fetchCount, countAfterWarm);
+
+  // After cooldown passes, key rotation triggers exactly one refresh
+  activeKeyId = 'kid-rotated';
+  await new Promise((r) => setTimeout(r, 65));
+  await provider.verifyToken(makeFakeJwt('kid-rotated'));
+  assert.equal(fetchCount, countAfterWarm + 1);
+});
+
+test('Phase 2 #7: SlidingWindowRateLimiter prunes expired keys so memory stays bounded', () => {
+  const limiter = new SlidingWindowRateLimiter(3, 1000);
+  for (let i = 0; i < 50; i += 1) {
+    limiter.allow(`ip-${i}`, 10_000);
+  }
+  assert.equal(limiter.size(), 50);
+  // Advance past windowMs + cleanupIntervalMs -> expired keys are removed
+  limiter.allow('fresh-ip', 12_500);
+  assert.equal(limiter.size(), 1);
+});
+
+test('Phase 2 #8: parseOidcRoleMappingsJson and createOidcProviderFromEnv validate entries strictly in LIVE mode', () => {
+  const valid = parseOidcRoleMappingsJson(
+    JSON.stringify([
+      {
+        claimValue: 'Nexus.Admin',
+        role: 'Platform Administrator',
+        maxClassification: 'Restricted',
+        allowedDepartments: ['Information Technology'],
+      },
+    ]),
+  );
+  assert.equal(valid.length, 1);
+  assert.equal(valid[0].role, 'Platform Administrator');
+
+  const invalidCases = [
+    '{not-json',
+    '{}',
+    '[{}]',
+    '[{"claimValue":"","role":"Platform Administrator","maxClassification":"Restricted"}]',
+    '[{"claimValue":"x","role":"SuperGod","maxClassification":"Restricted"}]',
+    '[{"claimValue":"x","role":"Department User","maxClassification":"TopSecret"}]',
+    '[{"claimValue":"x","role":"Department User","maxClassification":"Internal","allowedDepartments":["Mars"]}]',
+  ];
+  for (const raw of invalidCases) {
+    assert.throws(() => parseOidcRoleMappingsJson(raw), /Invalid OIDC_ROLE_MAPPINGS_JSON/);
+  }
+
+  const prev = process.env.OIDC_ROLE_MAPPINGS_JSON;
+  process.env.OIDC_ROLE_MAPPINGS_JSON = '{bad-json';
+  try {
+    assert.throws(
+      () => createOidcProviderFromEnv(undefined, undefined, { strictRoleMappings: true }),
+      /Invalid OIDC_ROLE_MAPPINGS_JSON/,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.OIDC_ROLE_MAPPINGS_JSON;
+    else process.env.OIDC_ROLE_MAPPINGS_JSON = prev;
+  }
+});
 

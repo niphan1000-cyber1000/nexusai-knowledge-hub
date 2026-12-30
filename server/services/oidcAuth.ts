@@ -42,6 +42,8 @@ export interface OidcAuthProviderOptions {
   clockSkewSeconds?: number;
   /** Optional custom JWKS loader for isolated testing or custom caching */
   fetchJwks?: (uri: string) => Promise<{ keys: JwkKey[] }>;
+  /** Minimum interval between forced JWKS refreshes triggered by unknown kid values (default 60s) */
+  jwksRefreshCooldownMs?: number;
   /** Optional server-side identity resolver (e.g., PostgreSQL users table) */
   resolveUser?: (issuer: string, subject: string, claims: Record<string, unknown>) => Promise<User | null>;
   /** Optional server-side user upsert invoked after valid token verification so foreign keys always succeed */
@@ -95,6 +97,9 @@ export class OidcJwtAuthProvider implements AuthProvider {
   private readonly upsertUser?: OidcAuthProviderOptions['upsertUser'];
 
   private jwksCache: { keys: JwkKey[]; expiresAt: number } | null = null;
+  private jwksInFlight: Promise<JwkKey[]> | null = null;
+  private lastJwksForcedRefreshAt = 0;
+  private readonly jwksRefreshCooldownMs: number;
 
   constructor(options: OidcAuthProviderOptions = {}) {
     this.issuer = options.issuer?.trim() || undefined;
@@ -104,6 +109,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
     this.roleMappings = options.roleMappings ?? [];
     this.defaultDepartment = options.defaultDepartment ?? 'Operations';
     this.clockSkewSeconds = options.clockSkewSeconds ?? 30;
+    this.jwksRefreshCooldownMs = Math.max(0, options.jwksRefreshCooldownMs ?? 60_000);
     this.resolveUser = options.resolveUser;
     this.upsertUser = options.upsertUser;
     this.fetchJwks =
@@ -139,27 +145,52 @@ export class OidcJwtAuthProvider implements AuthProvider {
     };
   }
 
+  private async refreshJwks(force: boolean): Promise<JwkKey[]> {
+    if (!this.jwksUri) return [];
+    if (this.jwksInFlight) {
+      return this.jwksInFlight;
+    }
+    const now = Date.now();
+    if (force && this.jwksCache && now - this.lastJwksForcedRefreshAt < this.jwksRefreshCooldownMs) {
+      return this.jwksCache.keys;
+    }
+    if (force) {
+      this.lastJwksForcedRefreshAt = now;
+    }
+    const uri = this.jwksUri;
+    const promise = (async () => {
+      try {
+        const body = await this.fetchJwks(uri);
+        const keys = Array.isArray(body.keys) ? body.keys : [];
+        this.jwksCache = {
+          keys,
+          expiresAt: Date.now() + 10 * 60_000,
+        };
+        return keys;
+      } finally {
+        this.jwksInFlight = null;
+      }
+    })();
+    this.jwksInFlight = promise;
+    return promise;
+  }
+
   private async getJwksKey(kid: string | undefined, alg: string): Promise<JwkKey | null> {
     if (!this.jwksUri) return null;
     const now = Date.now();
+    let keys: JwkKey[];
     if (!this.jwksCache || this.jwksCache.expiresAt < now) {
-      const body = await this.fetchJwks(this.jwksUri);
-      this.jwksCache = {
-        keys: Array.isArray(body.keys) ? body.keys : [],
-        expiresAt: now + 10 * 60_000,
-      };
+      keys = await this.refreshJwks(false);
+    } else {
+      keys = this.jwksCache.keys;
     }
-    let key = this.jwksCache.keys.find(
+    let key = keys.find(
       (k) => (!kid || k.kid === kid) && (!k.use || k.use === 'sig') && (!k.alg || k.alg === alg),
     );
     if (!key && kid) {
-      // One cache refresh in case IdP rotated keys.
-      const body = await this.fetchJwks(this.jwksUri);
-      this.jwksCache = {
-        keys: Array.isArray(body.keys) ? body.keys : [],
-        expiresAt: now + 10 * 60_000,
-      };
-      key = this.jwksCache.keys.find(
+      // Allow at most one forced cache refresh per cooldown window to support rotation without DoS.
+      const refreshedKeys = await this.refreshJwks(true);
+      key = refreshedKeys.find(
         (k) => k.kid === kid && (!k.use || k.use === 'sig') && (!k.alg || k.alg === alg),
       );
     }
@@ -252,6 +283,10 @@ export class OidcJwtAuthProvider implements AuthProvider {
       email.split('@')[0] ||
       'Authenticated User';
 
+    const rawTid = typeof claims.tid === 'string' ? claims.tid.trim().toLowerCase() : '';
+    const tenantId =
+      rawTid && /^[a-z0-9._-]{1,128}$/.test(rawTid) ? rawTid : undefined;
+
     return {
       id: `oidc-${String(claims.sub)}`,
       name,
@@ -261,6 +296,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
       allowedDepartments,
       maxClassification,
       isSimulatedIdentity: false,
+      ...(tenantId ? { tenantId } : {}),
     };
   }
 
@@ -294,7 +330,11 @@ export class OidcJwtAuthProvider implements AuthProvider {
 
     if (this.upsertUser) {
       const persisted = await this.upsertUser(userToPersist, subject, this.issuer);
-      return { ...persisted, isSimulatedIdentity: false };
+      return {
+        ...persisted,
+        ...(mapped.tenantId ? { tenantId: mapped.tenantId } : {}),
+        isSimulatedIdentity: false,
+      };
     }
     return userToPersist;
   }
@@ -308,9 +348,83 @@ export class OidcJwtAuthProvider implements AuthProvider {
   }
 }
 
+const VALID_USER_ROLES: ReadonlySet<string> = new Set<UserRole>([
+  'Platform Administrator',
+  'Knowledge Manager',
+  'Security Auditor',
+  'AI Operator',
+  'Department User',
+]);
+
+const VALID_CLASSIFICATIONS: ReadonlySet<string> = new Set<DataClassification>([
+  'Public',
+  'Internal',
+  'Confidential',
+  'Restricted',
+]);
+
+const VALID_DEPARTMENTS: ReadonlySet<string> = new Set<Department>(DEPARTMENTS);
+
+export function parseOidcRoleMappingsJson(raw?: string): OidcRoleMappingRule[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(
+      `Invalid OIDC_ROLE_MAPPINGS_JSON: failed to parse JSON (${err instanceof Error ? err.message : 'syntax error'}).`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('Invalid OIDC_ROLE_MAPPINGS_JSON: expected a JSON array of role mapping rules.');
+  }
+  return parsed.map((entry, idx) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}]: expected an object.`);
+    }
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.claimValue !== 'string' || !obj.claimValue.trim()) {
+      throw new Error(`Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}].claimValue: expected a non-empty string.`);
+    }
+    if (typeof obj.role !== 'string' || !VALID_USER_ROLES.has(obj.role)) {
+      throw new Error(
+        `Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}].role: expected one of ${Array.from(VALID_USER_ROLES).join(', ')}.`,
+      );
+    }
+    if (typeof obj.maxClassification !== 'string' || !VALID_CLASSIFICATIONS.has(obj.maxClassification)) {
+      throw new Error(
+        `Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}].maxClassification: expected one of ${Array.from(VALID_CLASSIFICATIONS).join(', ')}.`,
+      );
+    }
+    let allowedDepartments: Department[] | undefined;
+    if (obj.allowedDepartments !== undefined) {
+      if (!Array.isArray(obj.allowedDepartments)) {
+        throw new Error(`Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}].allowedDepartments: expected an array of departments.`);
+      }
+      for (let dIdx = 0; dIdx < obj.allowedDepartments.length; dIdx += 1) {
+        const dept = obj.allowedDepartments[dIdx];
+        if (typeof dept !== 'string' || !VALID_DEPARTMENTS.has(dept)) {
+          throw new Error(
+            `Invalid OIDC_ROLE_MAPPINGS_JSON[${idx}].allowedDepartments[${dIdx}]: unknown department "${String(dept)}".`,
+          );
+        }
+      }
+      allowedDepartments = obj.allowedDepartments as Department[];
+    }
+    return {
+      claimValue: obj.claimValue.trim(),
+      role: obj.role as UserRole,
+      maxClassification: obj.maxClassification as DataClassification,
+      ...(allowedDepartments ? { allowedDepartments } : {}),
+    };
+  });
+}
+
 export function createOidcProviderFromEnv(
   resolveUser?: OidcAuthProviderOptions['resolveUser'],
   upsertUser?: OidcAuthProviderOptions['upsertUser'],
+  opts?: { strictRoleMappings?: boolean },
 ): OidcAuthProviderOptions & { provider: OidcJwtAuthProvider } {
   const issuer = process.env.OIDC_ISSUER?.trim() || undefined;
   const audience = process.env.OIDC_AUDIENCE?.trim() || undefined;
@@ -319,13 +433,15 @@ export function createOidcProviderFromEnv(
 
   let roleMappings: OidcRoleMappingRule[] = [];
   if (process.env.OIDC_ROLE_MAPPINGS_JSON?.trim()) {
-    try {
-      const parsed = JSON.parse(process.env.OIDC_ROLE_MAPPINGS_JSON);
-      if (Array.isArray(parsed)) {
-        roleMappings = parsed as OidcRoleMappingRule[];
+    if (opts?.strictRoleMappings) {
+      roleMappings = parseOidcRoleMappingsJson(process.env.OIDC_ROLE_MAPPINGS_JSON);
+    } else {
+      try {
+        roleMappings = parseOidcRoleMappingsJson(process.env.OIDC_ROLE_MAPPINGS_JSON);
+      } catch (err) {
+        console.warn('[OIDC]', err instanceof Error ? err.message : 'Invalid OIDC_ROLE_MAPPINGS_JSON');
+        roleMappings = [];
       }
-    } catch {
-      roleMappings = [];
     }
   }
 

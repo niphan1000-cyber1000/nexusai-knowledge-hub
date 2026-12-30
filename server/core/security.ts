@@ -478,14 +478,35 @@ export function sanitizeMetadataForLog(
 
 export class SlidingWindowRateLimiter {
   private buckets = new Map<string, number[]>();
+  private lastCleanupAt = 0;
+  private readonly cleanupIntervalMs: number;
 
   constructor(
     private readonly maxRequests: number,
     private readonly windowMs: number,
-  ) {}
+  ) {
+    this.cleanupIntervalMs = Math.max(1000, windowMs);
+  }
+
+  private pruneExpired(cutoff: number, nowMs: number): void {
+    for (const [key, timestamps] of this.buckets.entries()) {
+      const latest = timestamps[timestamps.length - 1];
+      if (latest === undefined || latest <= cutoff) {
+        this.buckets.delete(key);
+      }
+    }
+    this.lastCleanupAt = nowMs;
+  }
+
+  size(): number {
+    return this.buckets.size;
+  }
 
   allow(key: string, nowMs = Date.now()): { allowed: boolean; remaining: number; retryAfterMs: number } {
     const cutoff = nowMs - this.windowMs;
+    if (nowMs - this.lastCleanupAt >= this.cleanupIntervalMs || this.buckets.size > 10_000) {
+      this.pruneExpired(cutoff, nowMs);
+    }
     const recent = (this.buckets.get(key) ?? []).filter((t) => t > cutoff);
     if (recent.length >= this.maxRequests) {
       const oldest = recent[0];
@@ -510,11 +531,18 @@ export function buildContentSecurityPolicy(opts: {
   nodeEnv: string;
   cspFrameAncestors?: string;
   isHttps?: boolean;
+  scriptNonce?: string;
 }): string {
   const isProd = opts.nodeEnv === 'production';
   const frameAncestors =
     opts.cspFrameAncestors?.trim() ||
     (isProd ? "'self'" : "'self' https://*.google.com https://*.googleapis.com https://*.aistudio.google.com");
+  const safeNonce = opts.scriptNonce?.replace(/[^a-zA-Z0-9+/=_-]/g, '');
+  const scriptSrc = isProd
+    ? safeNonce
+      ? `script-src 'self' 'nonce-${safeNonce}'`
+      : "script-src 'self'"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
 
   const directives = [
     "default-src 'self'",
@@ -522,7 +550,7 @@ export function buildContentSecurityPolicy(opts: {
     "form-action 'self'",
     `frame-ancestors ${frameAncestors}`,
     "object-src 'none'",
-    isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    scriptSrc,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob:",
@@ -533,4 +561,5 @@ export function buildContentSecurityPolicy(opts: {
   }
   return directives.join('; ');
 }
+
 

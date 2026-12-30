@@ -7,12 +7,12 @@ The production container starts with `NODE_ENV=production` and defaults to `APP_
 | Requirement | Environment Variables / Preconditions | Notes |
 | --- | --- | --- |
 | Fixed HTTPS Origin & CSRF Trust | `APP_URL=https://your-host.example.com` | **Mandatory in `production`.** Cookie-authenticated CSRF origin checks (`POST`, `PUT`, `PATCH`, `DELETE`, `/api/auth/logout`) compare `Origin` **exclusively** against `APP_URL`. Requests without a matching `APP_URL` fail closed (`403 CSRF_ORIGIN_REJECTED`). Forged `Host`, `X-Forwarded-Host`, and `X-Forwarded-Proto` headers are never trusted for CSRF or OIDC redirects. |
-| Reverse Proxy & `TRUST_PROXY` | `TRUST_PROXY=1` (or exact hop count `N`) | Must equal the exact number of trusted reverse-proxy hops in front of Express (e.g., `1` for Cloud Run / single AWS ALB, `2` for Cloudflare -> ALB). Never set `TRUST_PROXY=true` in direct internet-facing deployments without an upstream proxy stripping untrusted headers. |
-| PostgreSQL 16 + `pgvector` + `pg_trgm` | `DATABASE_URL`, migrations `002`–`005` applied, `EMBEDDING_DIMENSIONS=768` | `/api/health/ready` reports `degraded` (`503`) unless `SELECT 1`, extensions (`vector`, `pg_trgm`), all 17 schema tables, required indexes (`pg_indexes`), migrations `004`/`005`, and matching `vector(768)` all pass. |
-| OIDC / Entra ID Verification | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ROLE_MAPPINGS_JSON` | Unmapped role claims fail closed (`401`). Duplicate email with new `sub` fails closed (`409 OIDC_EMAIL_CONFLICT`). |
+| Reverse Proxy & `TRUST_PROXY` | `TRUST_PROXY=1` (or exact hop count `N`) | **Defaults to `false`** to prevent `X-Forwarded-For` spoofing when no proxy is present. Production logs a startup warning if unset. Cloud Run or single load balancer deployments **must** set `TRUST_PROXY=1`, otherwise all users share one IP quota. Never set `TRUST_PROXY=true` in direct internet-facing deployments without an upstream proxy stripping untrusted headers. |
+| PostgreSQL 16 + `pgvector` + `pg_trgm` | `DATABASE_URL`, migrations `002`–`005` applied, `EMBEDDING_DIMENSIONS=768` | `/api/health/ready` returns `200`/`503` with minimal `{ status, mode, timestamp }` to anonymous callers and detailed diagnostics only to authenticated users with `settings:read`. |
+| OIDC / Entra ID Verification | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ROLE_MAPPINGS_JSON` | Invalid `OIDC_ROLE_MAPPINGS_JSON` fails startup in `LIVE` mode. Unmapped role claims fail closed (`401`). Duplicate email with new `sub` fails closed (`409 OIDC_EMAIL_CONFLICT`). |
 | OIDC SSO Session Encryption | `OIDC_CLIENT_ID`, `OIDC_SESSION_SECRET` (32+ chars) | Required when SSO is enabled in `LIVE` mode. Stores encrypted PKCE pending states (`oauth_pending_states`) and encrypted tokens (`oidc_sessions`) in PostgreSQL. |
-| Gemini API & Vector Compatibility | `GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` | Startup and API routes reject deprecated models (`gemini-1.5-*`, `gemini-2.0-*`, `gemini-pro`) and unapproved IDs (`400 UNSUPPORTED_MODEL`). Supported generation models: `gemini-helium`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`. Embeddings enforce exact `outputDimensionality` matching `vector(768)`. |
-| Distributed Rate Limiting | `RATE_LIMIT_BACKEND=redis` + `REDIS_URL` (or `RATE_LIMIT_BACKEND=gateway`) | Separate atomic quotas protect `general`, `chat`, `embeddings`, `upload`, and `agent` workloads across replicas (`RATE_LIMIT_*_MAX`). |
+| Gemini API & Vector Compatibility | `GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` | Startup and API routes enforce syntax checks, block deprecated/placeholder IDs (`gemini-1.5-*`, `gemini-2.0-*`, `gemini-pro`, `gemini-pending`, `gemini-test*`), and restrict requests to `GEMINI_ALLOWED_MODELS` (`400 UNSUPPORTED_MODEL`). Format checks do **not** prove upstream model existence—verify live model access and `vector(768)` compatibility via `npm run smoke:gemini`. |
+| Distributed Rate Limiting & Gateway | `RATE_LIMIT_BACKEND=redis` + `REDIS_URL` (or `RATE_LIMIT_BACKEND=gateway` + `GATEWAY_SHARED_SECRET` / `REDIS_URL`) | Atomic quotas separate `preauth_ip`, authenticated `user`, and verified `tenant` (`tid` claim) scopes. Client-sent `X-RateLimit-Remaining` and `RateLimit-Remaining` headers are never trusted. `LIVE`/production fails closed (`503`) on Redis failures or unauthenticated gateway requests. |
 
 ---
 
@@ -23,10 +23,10 @@ The production container starts with `NODE_ENV=production` and defaults to `APP_
 NexusAI relies on `APP_URL` as the **sole** authoritative origin in `production` for both CSRF checks and OIDC redirect URI resolution, and uses Express `trust proxy` solely for client IP rate-limit attribution (`req.ip`) and TLS termination detection (`req.secure`):
 
 1. **Overwrite/strip untrusted client headers at the edge proxy:** Configure NGINX / Envoy / ALB / Cloud Armor to **overwrite** (not append) `X-Forwarded-Proto`, `X-Forwarded-Host`, and set a canonical `X-Forwarded-For` containing only the true client IP + proxy chain.
-2. **Set `TRUST_PROXY` to an exact hop integer:**
-   - Single ingress / Cloud Run / direct ALB: `TRUST_PROXY=1`
+2. **Set `TRUST_PROXY` explicitly (defaults to `false`):**
+   - Direct/no proxy: leave unset or `TRUST_PROXY=false`
+   - Single ingress / Cloud Run / direct ALB: **must set `TRUST_PROXY=1`** (otherwise all users share one IP quota)
    - CDN (Cloudflare/CloudFront) -> L7 Load Balancer -> App: `TRUST_PROXY=2`
-   - Local loopback without proxy: `TRUST_PROXY=false`
    - Do **not** set `TRUST_PROXY=true` unless an upstream WAF/proxy network enforces spoofing-proof header replacement; otherwise attackers can spoof `X-Forwarded-For` rate-limit keys.
 3. **Never rely on `Host` or `X-Forwarded-Host` for CSRF:** Even if an attacker sends `X-Forwarded-Host: attacker.example` or `X-Forwarded-Proto: https`, cookie-authenticated mutations compare `Origin` exclusively against configured `APP_URL`.
 
@@ -61,21 +61,40 @@ If embedding NexusAI inside an authorized enterprise portal iframe, set `CSP_FRA
 
 ---
 
-## 3. Distributed Rate Limiting & Per-Workload Quotas
+## 3. Distributed Rate Limiting, Trusted Gateway & Fail-Closed Policy
 
-Multi-replica production deployments should set `RATE_LIMIT_BACKEND=redis` with `REDIS_URL=redis://...` (or `rediss://...` with TLS) — or set `RATE_LIMIT_BACKEND=gateway` when an API gateway (Cloud Armor, Kong, Envoy) enforces edge quotas.
+Multi-replica production deployments must choose one of two authoritative enforcement paths:
 
-Per-user (authenticated) / per-IP quotas share a configurable `RATE_LIMIT_WINDOW_MS` (`60000` default):
+1. **Redis enforcement (`RATE_LIMIT_BACKEND=redis`, recommended):**
+   - Configure `REDIS_URL=rediss://:<password>@redis-host:6379/0` with TLS enabled and ACL credentials (`AUTH` + `EVAL` only on `nexusai:rl:*`).
+   - Optional custom CA bundle: `REDIS_TLS_CA_PATH=/etc/ssl/certs/redis-ca.pem` (`rejectUnauthorized: true` is always enforced).
+   - Bound command latency with `REDIS_TIMEOUT_MS` (default `450`). Error messages scrub Redis credentials before logging or returning readiness diagnostics.
+   - **Production fail-closed policy:** When `APP_MODE=LIVE` or `NODE_ENV=production`, Redis outages, timeouts, TLS failures, or `WRONGPASS` auth errors return `503 RATE_LIMITER_UNAVAILABLE` on protected endpoints (including `chat`, `embeddings`, `upload`, and `agent`). In-memory fallback is permitted **strictly** when `APP_MODE=DEMO`, `NODE_ENV !== 'production'`, and `RATE_LIMIT_ALLOW_MEMORY_FALLBACK_IN_DEMO=true`.
 
-| Workload Bucket | Endpoints Covered | Default Env Var | Default Limit |
-| --- | --- | --- | --- |
-| `general` | All `/api/*` requests | `RATE_LIMIT_MAX` | `180` / window |
-| `chat` | `POST /api/chat/query`, `POST /api/chat/stream` | `RATE_LIMIT_CHAT_MAX` | `30` / window |
-| `embeddings` | `POST /api/search`, `POST /api/evaluations/run` | `RATE_LIMIT_EMBEDDINGS_MAX` | `40` / window |
-| `upload` | `POST /api/documents/upload`, `POST /api/documents/:id/reindex` | `RATE_LIMIT_UPLOAD_MAX` | `15` / window |
-| `agent` | `POST /api/agents/run` | `RATE_LIMIT_AGENT_MAX` | `10` / window |
+2. **Trusted API Gateway (`RATE_LIMIT_BACKEND=gateway`):**
+   - The backend **never** trusts client-controlled `X-RateLimit-Remaining` or `RateLimit-Remaining` headers.
+   - If `REDIS_URL` is configured alongside `RATE_LIMIT_BACKEND=gateway`, the backend performs defense-in-depth Redis enforcement itself.
+   - Otherwise, the edge gateway (Cloud Armor, Kong, Envoy) must enforce quotas itself **and** inject `GATEWAY_SHARED_SECRET` on the configured header (`GATEWAY_SECRET_HEADER`, default `x-nexus-gateway-secret`). Missing or invalid gateway secret headers fail closed with `503 GATEWAY_AUTH_REQUIRED`. If neither `REDIS_URL` nor `GATEWAY_SHARED_SECRET` is set in `LIVE`/production, requests fail closed with `503 RATE_LIMITER_UNAVAILABLE`.
+   - Strip any incoming client copy of `x-nexus-gateway-secret` at the edge gateway before forwarding upstream.
 
-Exceeding any bucket returns `429 RATE_LIMIT_EXCEEDED` with `Retry-After`, `X-RateLimit-Bucket`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Backend`.
+### Scope Separation (`preauth_ip`, `user`, `tenant`) & Health Probe Exclusions
+
+- **Health probes excluded:** `GET /api/health/live` and `GET /api/health/ready` run before auth and quota middleware and are never throttled by ordinary API quotas.
+- **Pre-auth endpoints (`/api/auth/*`, `/auth/callback`, `/api/session/users`):** Protected by a dedicated `preauth_ip` scope (`RATE_LIMIT_PREAUTH_IP_MAX`, default `60` / window) keyed by `req.ip` using `TRUST_PROXY`. Authenticated NAT users do not share `preauth_ip`.
+- **Authenticated API endpoints:** Protected by independent per-`user` and per-`tenant` scopes. Tenant keys come **exclusively** from the verified OIDC `tid` claim (or verified email domain fallback), never from a client-supplied `X-Tenant-Id` header.
+
+All scopes share `RATE_LIMIT_WINDOW_MS` (`60000` default):
+
+| Workload Bucket | Endpoints Covered | Scope(s) | Default Env Var | Default Limit |
+| --- | --- | --- | --- | --- |
+| `preauth_ip` | `/api/auth/*`, `/auth/callback`, `/api/session/users` | `ip` | `RATE_LIMIT_PREAUTH_IP_MAX` | `60` / window |
+| `general` | Authenticated `/api/*` requests | `user`, `tenant` | `RATE_LIMIT_MAX` / `RATE_LIMIT_TENANT_GENERAL_MAX` | `180` / window (user) |
+| `chat` | `POST /api/chat/query`, `POST /api/chat/stream` | `user`, `tenant` | `RATE_LIMIT_CHAT_MAX` / `RATE_LIMIT_TENANT_CHAT_MAX` | `30` / window (user) |
+| `embeddings` | `POST /api/search`, `POST /api/evaluations/run` | `user`, `tenant` | `RATE_LIMIT_EMBEDDINGS_MAX` / `RATE_LIMIT_TENANT_EMBEDDINGS_MAX` | `40` / window (user) |
+| `upload` | `POST /api/documents/upload`, `POST /api/documents/:id/reindex` | `user`, `tenant` | `RATE_LIMIT_UPLOAD_MAX` / `RATE_LIMIT_TENANT_UPLOAD_MAX` | `15` / window (user) |
+| `agent` | `POST /api/agents/run` | `user`, `tenant` | `RATE_LIMIT_AGENT_MAX` / `RATE_LIMIT_TENANT_AGENT_MAX` | `10` / window (user) |
+
+Exceeding any bucket returns `429 RATE_LIMIT_EXCEEDED` with `Retry-After`, `X-RateLimit-Bucket`, `X-RateLimit-Scope`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Backend`. Unknown authenticated `/api`, `/api/`, and `/api/*` routes always return JSON `404 ENDPOINT_NOT_FOUND` (never the SPA `index.html` fallback).
 
 ---
 
@@ -169,20 +188,22 @@ docker run -d \
 Complete every item below on Staging before promoting an image digest to Production:
 
 ### Pre-Deploy & CI Artifacts
-- [ ] CI `verify`, `postgres-integration` (`REQUIRE_LIVE_PG_TESTS=true`), `browser-e2e`, and `security-and-docker` jobs all passed.
+- [ ] CI `verify`, `postgres-integration` (`REQUIRE_LIVE_PG_TESTS=true`), `redis-integration` (`REQUIRE_LIVE_REDIS_TESTS=true`), `browser-e2e`, and `security-and-docker` jobs all passed.
 - [ ] Reviewed CI `gitleaks`, `npm audit --omit=dev --audit-level=high`, Trivy `CRITICAL,HIGH` container scan (`0` unmitigated findings), and downloaded `sbom-npm.cdx.json` + `sbom-container.cdx.json` release artifacts.
 - [ ] `APP_MODE=LIVE`, `NODE_ENV=production`, `APP_URL=https://staging.example.com`, and exact `TRUST_PROXY` hop count verified in staging secret/env config.
-- [ ] `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, and `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` contain only approved non-deprecated model IDs; `EMBEDDING_DIMENSIONS=768` matches `document_chunks.embedding vector(768)`.
+- [ ] Run live Gemini verification (`npm run smoke:gemini`) with `DATABASE_URL` and `GEMINI_API_KEY` set to prove configured models appear in `models.list()`, generation succeeds, and embeddings match PostgreSQL `vector(768)`.
 
-### Database, Redis & Auth Rollout
+### Database, Redis, Gateway & Auth Rollout
 - [ ] Migrations `002`–`005` applied cleanly with `ON_ERROR_STOP=1`.
-- [ ] Staging Redis reachable via TLS (`rediss://`) or external gateway throttling verified (`RATE_LIMIT_BACKEND=redis` or `gateway`).
-- [ ] `OIDC_SESSION_SECRET` >= 32 random chars provisioned in secrets manager; Entra ID / OIDC app registration includes exact `${APP_URL}/auth/callback` redirect URI.
+- [ ] Staging Redis reachable via TLS (`rediss://`, with `REDIS_TLS_CA_PATH` if private CA) and verified via `TEST_REDIS_URL="$REDIS_URL" TEST_REDIS_TLS_URL="$REDIS_URL" REQUIRE_LIVE_REDIS_TESTS=true npm run test:redis-live`.
+- [ ] If using `RATE_LIMIT_BACKEND=gateway` without Redis, verify edge gateway strips client `x-nexus-gateway-secret` and injects `GATEWAY_SHARED_SECRET`.
+- [ ] `OIDC_SESSION_SECRET` >= 32 random chars provisioned in secrets manager; Entra ID / OIDC app registration includes exact `${APP_URL}/auth/callback` redirect URI and emits `tid` claim for tenant quota isolation.
 
 ### Post-Deploy Staging Smoke Verification
-- [ ] `GET /api/health/ready` returns HTTP `200` with `database.status = connected`, `embeddings.status = configured`, `rateLimiter.status = connected`, and `auth.status = connected/configured`.
+- [ ] Run `STAGING_BASE_URL=https://staging.example.com npm run smoke:staging` (and with `STAGING_BEARER_TOKEN=... -- --exercise-ai` when verifying authenticated RAG + JSON `404` on `/api`, `/api/`, `/api/*`).
+- [ ] `GET /api/health/ready` returns HTTP `200` with `database.status = connected`, `embeddings.status = configured`, `rateLimiter.status = connected`, and `auth.status = connected/configured`, and neither health probe emits `X-RateLimit-Bucket`.
 - [ ] Browser security headers verified on `GET /`: `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors`), `Strict-Transport-Security`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, with zero CSP violations in Chromium DevTools.
 - [ ] CSRF smoke test: forged `X-Forwarded-Host: attacker.example` + cross-origin `Origin` on a cookie-authenticated `POST` returns `403 CSRF_ORIGIN_REJECTED`.
 - [ ] End-to-end SSO login popup (`PKCE` + `nonce`), Thai/English PDF+DOCX upload, `gemini-embedding-2` (`768d`) vector search, multi-turn SSE streaming chat, human-approved AI agent execution, and mid-flight revocation redaction verified.
-- [ ] Quota smoke test: rapid calls to `/api/chat/query`, `/api/search`, `/api/documents/upload`, `/api/agents/run` return `429 RATE_LIMIT_EXCEEDED` with `Retry-After` and distinct `X-RateLimit-Bucket` headers.
+- [ ] Quota smoke test: rapid calls to `/api/chat/query`, `/api/search`, `/api/documents/upload`, `/api/agents/run` return `429 RATE_LIMIT_EXCEEDED` with `Retry-After`, `X-RateLimit-Scope`, and distinct `X-RateLimit-Bucket` headers (spoofed `X-RateLimit-Remaining: 99999` has zero effect).
 - [ ] Monthly backup/restore drill executed on the latest migration baseline with verified `vector(768)` index health and rollback tag tested (`docker rollback` / previous immutable image digest).

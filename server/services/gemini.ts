@@ -8,59 +8,82 @@
 import { GoogleGenAI } from '@google/genai';
 
 export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
 export const REQUIRED_PGVECTOR_DIMENSIONS = 768;
 
-export const SUPPORTED_GEMINI_GENERATION_MODELS = [
+/**
+ * Default operator allowlist matching officially documented models in this runtime.
+ * NOTE: A static list never proves upstream availability on a given API key/region —
+ * always verify configured models against the live Gemini API via `npm run smoke:gemini`
+ * (`verifyGeminiModelsWithProvider`).
+ */
+export const DEFAULT_ALLOWLIST_GENERATION_MODELS = [
   'gemini-helium',
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-4-neon',
-  'gemini-4-argon',
-  'gemini-4-carbon',
 ] as const;
 
-export const SUPPORTED_GEMINI_EMBEDDING_MODELS = [GEMINI_EMBEDDING_MODEL] as const;
+const GEMINI_MODEL_ID_FORMAT = /^[a-z0-9][a-z0-9._-]{2,127}$/i;
 
-const DEPRECATED_GEMINI_MODEL_PATTERNS = [
+const DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS = [
   /^gemini-1\./i,
   /^gemini-pro$/i,
   /^gemini-pro-vision$/i,
   /^gemini-2\.0(?:$|-)/i,
+  /^gemini-pending$/i,
+  /^gemini-test(?:$|-)/i,
+  /^custom-gemini/i,
 ] as const;
 
+export function normalizeGeminiModelId(model: string): string {
+  return (model ?? '').trim().replace(/^models\//i, '');
+}
+
+export function isDeprecatedOrPlaceholderGeminiModel(model: string): boolean {
+  const clean = normalizeGeminiModelId(model);
+  if (!clean) return true;
+  return DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS.some((re) => re.test(clean));
+}
+
+/**
+ * Syntax + deprecation/placeholder guard ONLY. Does NOT prove the model exists upstream.
+ * Use `verifyGeminiModelsWithProvider()` (or `npm run smoke:gemini`) for live confirmation.
+ */
+export function isValidGeminiModelId(model: string): boolean {
+  const clean = normalizeGeminiModelId(model);
+  if (!clean || !GEMINI_MODEL_ID_FORMAT.test(clean)) return false;
+  if (isDeprecatedOrPlaceholderGeminiModel(clean)) return false;
+  return clean.toLowerCase().startsWith('gemini-');
+}
+
 export function isKnownSupportedGeminiGenerationModel(model: string): boolean {
-  const clean = model?.trim();
-  if (!clean) return false;
-  if (DEPRECATED_GEMINI_MODEL_PATTERNS.some((re) => re.test(clean))) {
-    return false;
-  }
-  return (SUPPORTED_GEMINI_GENERATION_MODELS as readonly string[]).includes(clean);
+  return isValidGeminiModelId(model) && !normalizeGeminiModelId(model).toLowerCase().includes('embedding');
 }
 
 export function isKnownSupportedGeminiEmbeddingModel(model: string): boolean {
-  const clean = model?.trim();
-  return Boolean(clean && (SUPPORTED_GEMINI_EMBEDDING_MODELS as readonly string[]).includes(clean));
+  const clean = normalizeGeminiModelId(model);
+  return isValidGeminiModelId(clean) && clean.toLowerCase().includes('embedding');
 }
 
 export function getDefaultGeminiModel(): string {
-  return process.env.GEMINI_DEFAULT_MODEL?.trim() || 'gemini-helium';
+  return normalizeGeminiModelId(process.env.GEMINI_DEFAULT_MODEL ?? '') || DEFAULT_GEMINI_MODEL;
 }
 
 export function getAllowedGeminiModels(): string[] {
   const defaultModel = getDefaultGeminiModel();
   const configured = (process.env.GEMINI_ALLOWED_MODELS ?? '')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => normalizeGeminiModelId(s))
     .filter(Boolean);
   const base =
     configured.length > 0
       ? configured
-      : ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'];
+      : [...DEFAULT_ALLOWLIST_GENERATION_MODELS];
   return Array.from(new Set([defaultModel, ...base]));
 }
 
 export function getConfiguredEmbeddingModel(): string {
-  return process.env.GEMINI_EMBEDDING_MODEL?.trim() || GEMINI_EMBEDDING_MODEL;
+  return normalizeGeminiModelId(process.env.GEMINI_EMBEDDING_MODEL ?? '') || GEMINI_EMBEDDING_MODEL;
 }
 
 export function getConfiguredEmbeddingDimensions(): number {
@@ -93,13 +116,13 @@ function makeGeminiError(message: string, code: string, status: number): Error &
 }
 
 export function assertSupportedGenerationModel(model: string, allowedOverride?: string[]): string {
-  const clean = model?.trim();
-  const allowed = (allowedOverride?.length ? allowedOverride : getAllowedGeminiModels()).filter((m) =>
-    isKnownSupportedGeminiGenerationModel(m),
-  );
+  const clean = normalizeGeminiModelId(model);
+  const allowed = (allowedOverride?.length ? allowedOverride : getAllowedGeminiModels())
+    .map((m) => normalizeGeminiModelId(m))
+    .filter((m) => isKnownSupportedGeminiGenerationModel(m));
   if (!clean || !isKnownSupportedGeminiGenerationModel(clean) || !allowed.includes(clean)) {
     throw makeGeminiError(
-      `Unsupported Gemini model "${clean || '(empty)'}". Supported allowlisted models: ${allowed.join(', ')}.`,
+      `Unsupported Gemini model "${clean || '(empty)'}". Allowed operator-configured models: ${allowed.join(', ')}.`,
       'UNSUPPORTED_MODEL',
       400,
     );
@@ -111,19 +134,63 @@ export function assertCompatibleEmbeddingModel(model?: string): string {
   const configured = getConfiguredEmbeddingModel();
   if (!isKnownSupportedGeminiEmbeddingModel(configured)) {
     throw makeGeminiError(
-      `Unsupported configured Gemini embedding model "${configured}". Supported models: ${SUPPORTED_GEMINI_EMBEDDING_MODELS.join(', ')}.`,
+      `Invalid or deprecated configured Gemini embedding model "${configured}". Expected an active embedding model such as "${GEMINI_EMBEDDING_MODEL}".`,
       'UNSUPPORTED_EMBEDDING_MODEL',
       400,
     );
   }
-  if (model && model.trim() !== configured) {
+  const requested = model ? normalizeGeminiModelId(model) : '';
+  if (requested && requested !== configured) {
     throw makeGeminiError(
-      `Incompatible embedding model "${model.trim()}". Server requires "${configured}".`,
+      `Incompatible embedding model "${requested}". Server requires "${configured}".`,
       'EMBEDDING_MODEL_MISMATCH',
       400,
     );
   }
   return configured;
+}
+
+export interface ProviderModelVerificationResult {
+  verified: boolean;
+  checkedModels: string[];
+  missingModels: string[];
+  availableCount: number;
+  availableModels: string[];
+}
+
+/**
+ * Queries the live Gemini API (`ai.models.list()`) to verify that configured generation
+ * and embedding models actually exist and are accessible to this server's API key.
+ */
+export async function verifyGeminiModelsWithProvider(opts: {
+  generationModels?: string[];
+  embeddingModel?: string;
+  client?: GoogleGenAI;
+} = {}): Promise<ProviderModelVerificationResult> {
+  const ai = opts.client ?? getClient();
+  const requested = Array.from(
+    new Set([
+      ...(opts.generationModels ?? getAllowedGeminiModels()).map((m) => normalizeGeminiModelId(m)),
+      normalizeGeminiModelId(opts.embeddingModel ?? getConfiguredEmbeddingModel()),
+    ]),
+  ).filter(Boolean);
+
+  const available = new Set<string>();
+  const pager = await ai.models.list();
+  for await (const item of pager) {
+    if (item?.name) {
+      available.add(normalizeGeminiModelId(item.name));
+    }
+  }
+
+  const missingModels = requested.filter((m) => !available.has(m));
+  return {
+    verified: missingModels.length === 0,
+    checkedModels: requested,
+    missingModels,
+    availableCount: available.size,
+    availableModels: Array.from(available).sort(),
+  };
 }
 
 function getClient(): GoogleGenAI {

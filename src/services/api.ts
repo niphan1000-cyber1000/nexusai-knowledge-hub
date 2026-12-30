@@ -124,7 +124,7 @@ export const api = {
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   getUsers: () => request<{ users: User[]; note: string; isSimulatedCatalog?: boolean }>('/api/session/users'),
   getSessionMe: () => request<SessionContext>('/api/session/me'),
-  getHealth: () => request<{ status: string; mode: string; missingRequirements?: string[]; integrations: IntegrationStatus }>('/api/health/ready'),
+  getHealth: () => request<{ status: string; mode: string; timestamp?: string; missingRequirements?: string[]; integrations?: IntegrationStatus }>('/api/health/ready'),
   getOverview: () => request<OverviewDashboardData>('/api/dashboard/overview'),
 
   getKnowledgeBases: () => request<{ knowledgeBases: KnowledgeBase[] }>('/api/knowledge-bases'),

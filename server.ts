@@ -23,6 +23,11 @@ import { createRepository } from './server/services/repository';
 
 async function start() {
   const config = loadRuntimeConfig();
+  if (config.nodeEnv === 'production' && !process.env.TRUST_PROXY?.trim()) {
+    console.warn(
+      '[NexusAI Config Warning] NODE_ENV=production without explicit TRUST_PROXY. Defaulting trustProxy=false to prevent X-Forwarded-For spoofing. On Cloud Run or behind a single load balancer, set TRUST_PROXY=1 so users do not share one IP quota.',
+    );
+  }
   assertLiveSsoStartup(config);
   if (config.mode === 'LIVE') {
     assertSupportedGeminiConfig(config);
@@ -40,6 +45,7 @@ async function start() {
     config.mode === 'LIVE' && repository.upsertUser
       ? async (user, externalSubject, issuer) => repository.upsertUser!(user, externalSubject, issuer)
       : undefined,
+    { strictRoleMappings: config.mode === 'LIVE' },
   );
 
   // Run actual database connectivity/pgvector/schema health check before deciding LIVE readiness.
@@ -78,7 +84,17 @@ async function start() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({
+          error: {
+            code: 'ENDPOINT_NOT_FOUND',
+            message: 'The requested API endpoint does not exist.',
+            requestId: 'unknown',
+          },
+        });
+        return;
+      }
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);

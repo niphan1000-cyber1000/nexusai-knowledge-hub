@@ -91,6 +91,7 @@ export interface User {
   allowedDepartments: Department[];
   maxClassification: DataClassification;
   isSimulatedIdentity: boolean;
+  tenantId?: string;
 }
 
 export interface KnowledgeBase {

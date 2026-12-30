@@ -10,9 +10,12 @@
     "preview": "vite preview",
     "clean": "node scripts/clean.mjs",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/core/core.test.ts server/tests/postgres.test.ts server/tests/postgres.live.test.ts server/tests/integration.test.ts",
+    "test": "tsx --test server/core/core.test.ts server/tests/postgres.test.ts server/tests/postgres.live.test.ts server/tests/redis.live.test.ts server/tests/integration.test.ts",
     "test:unit": "tsx --test server/core/core.test.ts server/tests/postgres.test.ts server/tests/integration.test.ts",
     "test:pg-live": "tsx --test server/tests/postgres.live.test.ts",
+    "test:redis-live": "tsx --test server/tests/redis.live.test.ts",
+    "smoke:gemini": "tsx scripts/smoke-gemini.ts",
+    "smoke:staging": "tsx scripts/smoke-staging.ts",
     "test:e2e": "node server/tests/e2e/app.e2e.mjs"
   },
   "dependencies": {

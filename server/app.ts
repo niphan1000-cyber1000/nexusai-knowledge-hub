@@ -139,11 +139,22 @@ export interface CreateAppOptions {
     clientSecret?: string;
   }) => Promise<{ access_token?: string; id_token?: string }>;
   rateLimitMax?: number;
+  rateLimitPreauthIpMax?: number;
   rateLimitChatMax?: number;
   rateLimitEmbeddingsMax?: number;
   rateLimitUploadMax?: number;
   rateLimitAgentMax?: number;
+  rateLimitTenantGeneralMax?: number;
+  rateLimitTenantChatMax?: number;
+  rateLimitTenantEmbeddingsMax?: number;
+  rateLimitTenantUploadMax?: number;
+  rateLimitTenantAgentMax?: number;
   rateLimitWindowMs?: number;
+  gatewaySharedSecret?: string;
+  gatewaySecretHeader?: string;
+  redisTlsCa?: string | Buffer;
+  rateLimitFailClosedOnRedisError?: boolean;
+  rateLimitAllowMemoryFallbackInDemo?: boolean;
   agentExecutionTimeoutMs?: number;
   agentMaxConcurrentRuns?: number;
   agentMaxStepsOverride?: number;
@@ -169,14 +180,27 @@ function sendError(res: Response, status: number, code: string, message: string,
   });
 }
 
+const GENERIC_SERVER_ERROR_MESSAGE = 'An internal server error occurred. Please reference the requestId when contacting support.';
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: string }).name;
+  const code = (err as { code?: string }).code;
+  return name === 'AbortError' || code === 'ABORT_ERR';
+}
+
 function handleRouteError(res: Response, err: unknown, fallbackCode = 'INTERNAL_ERROR', fallbackMessage = 'Request failed.') {
-  const status = (err as { status?: number }).status ?? 500;
+  const rawStatus = (err as { status?: number }).status;
+  const status = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
   const code = (err as { code?: string }).code ?? fallbackCode;
-  const message = err instanceof Error ? err.message : fallbackMessage;
+  const rawMessage = err instanceof Error ? err.message : fallbackMessage;
+  const requestId = res.locals.requestId ?? 'unknown';
   if (status >= 500) {
-    console.error(`[NexusAI API ${code}]`, message);
+    console.error(`[NexusAI API ${code}] requestId=${requestId} status=${status}`, rawMessage, err);
+    sendError(res, status, code, GENERIC_SERVER_ERROR_MESSAGE);
+    return;
   }
-  sendError(res, status, code, message);
+  sendError(res, status, code, rawMessage);
 }
 
 function asyncHandler(fn: (req: Request, res: Response, next: NextFunction) => Promise<void>) {
@@ -270,46 +294,122 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
   const app = express();
   app.set('trust proxy', config.trustProxy);
+  const effectiveGatewaySecret = options.gatewaySharedSecret ?? config.gatewaySharedSecret;
+  const effectiveGatewaySecretHeader = (options.gatewaySecretHeader ?? config.gatewaySecretHeader).toLowerCase();
+  const isProdOrLive = config.mode === 'LIVE' || config.nodeEnv === 'production';
+
   const rateLimiter = new DistributedRateLimiter({
     backend: config.rateLimitBackend,
     redisUrl: config.redisUrl,
+    redisTlsCa: options.redisTlsCa,
+    redisTlsCaPath: config.redisTlsCaPath,
+    redisTimeoutMs: config.redisTimeoutMs,
+    gatewaySharedSecret: effectiveGatewaySecret,
     windowMs: options.rateLimitWindowMs ?? config.rateLimitWindowMs,
     quotas: {
+      preauth_ip: options.rateLimitPreauthIpMax ?? config.rateLimitPreauthIpMax,
       general: options.rateLimitMax ?? config.rateLimitMax,
       chat: options.rateLimitChatMax ?? config.rateLimitChatMax,
       embeddings: options.rateLimitEmbeddingsMax ?? config.rateLimitEmbeddingsMax,
       upload: options.rateLimitUploadMax ?? config.rateLimitUploadMax,
       agent: options.rateLimitAgentMax ?? config.rateLimitAgentMax,
     },
+    tenantQuotas: {
+      general: options.rateLimitTenantGeneralMax ?? config.rateLimitTenantGeneralMax,
+      chat: options.rateLimitTenantChatMax ?? config.rateLimitTenantChatMax,
+      embeddings: options.rateLimitTenantEmbeddingsMax ?? config.rateLimitTenantEmbeddingsMax,
+      upload: options.rateLimitTenantUploadMax ?? config.rateLimitTenantUploadMax,
+      agent: options.rateLimitTenantAgentMax ?? config.rateLimitTenantAgentMax,
+    },
+    failClosedOnRedisError: options.rateLimitFailClosedOnRedisError ?? config.rateLimitFailClosedOnRedisError,
+    allowMemoryFallbackInDemo:
+      options.rateLimitAllowMemoryFallbackInDemo ?? config.rateLimitAllowMemoryFallbackInDemo,
+    isProductionOrLive: isProdOrLive,
   });
 
-  function enforceQuota(bucket: RateLimitBucket) {
-    return (req: Request, res: Response, next: NextFunction) => {
-      const authedUser = getAuthenticatedUser(res);
-      const subjectKey = authedUser
-        ? `user:${authedUser.id}`
-        : `ip:${req.ip || req.socket.remoteAddress || 'local'}`;
-      const gatewayRemaining =
-        req.headers['x-ratelimit-remaining'] ?? req.headers['ratelimit-remaining'];
-      void rateLimiter
-        .consume(bucket, subjectKey, gatewayRemaining)
-        .then((result) => {
-          res.setHeader('X-RateLimit-Bucket', result.bucket);
-          res.setHeader('X-RateLimit-Limit', String(result.limit));
-          res.setHeader('X-RateLimit-Remaining', String(result.remaining));
-          res.setHeader('X-RateLimit-Backend', result.backend);
-          if (!result.allowed) {
-            const retryAfterSec = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
-            res.setHeader('Retry-After', String(retryAfterSec));
-            sendError(
-              res,
-              429,
-              'RATE_LIMIT_EXCEEDED',
-              `Quota exceeded for "${bucket}" workload (${result.limit} requests per window). Retry after ${retryAfterSec}s.`,
-            );
-            return;
-          }
+  function isHealthProbePath(reqPath: string): boolean {
+    const normalized = reqPath.replace(/\/+$/, '');
+    return normalized === '/api/health/live' || normalized === '/api/health/ready';
+  }
+
+  function resolveTrustedTenantKey(user: User): string {
+    if (user.tenantId && user.tenantId.trim()) {
+      return user.tenantId.trim().toLowerCase();
+    }
+    const emailDomain = user.email?.includes('@') ? user.email.split('@')[1]?.trim().toLowerCase() : '';
+    return emailDomain || 'default';
+  }
+
+  function applyQuotaHeadersAndRespond(
+    res: Response,
+    result: Awaited<ReturnType<DistributedRateLimiter['consume']>>,
+  ): boolean {
+    res.setHeader('X-RateLimit-Bucket', result.bucket);
+    res.setHeader('X-RateLimit-Scope', result.scope);
+    res.setHeader('X-RateLimit-Limit', String(result.limit));
+    res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+    res.setHeader('X-RateLimit-Backend', result.backend);
+    if (!result.allowed) {
+      const retryAfterSec = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      if (result.unavailable) {
+        sendError(
+          res,
+          result.status ?? 503,
+          result.code ?? 'RATE_LIMITER_UNAVAILABLE',
+          result.errorMessage ?? 'Rate limiting service is temporarily unavailable.',
+        );
+      } else {
+        sendError(
+          res,
+          429,
+          'RATE_LIMIT_EXCEEDED',
+          `Quota exceeded for "${result.bucket}" (${result.scope} scope: ${result.limit} requests per window). Retry after ${retryAfterSec}s.`,
+        );
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function enforcePreAuthIpQuota(req: Request, res: Response, next: NextFunction): void {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    const gatewayProof = req.headers[effectiveGatewaySecretHeader];
+    void rateLimiter
+      .consume('preauth_ip', ipKey, {
+        scope: 'ip',
+        gatewaySecretHeaderValue: gatewayProof,
+      })
+      .then((result) => {
+        if (applyQuotaHeadersAndRespond(res, result)) {
           next();
+        }
+      })
+      .catch(next);
+  }
+
+  function enforceQuota(bucket: Exclude<RateLimitBucket, 'preauth_ip'>) {
+    return (req: Request, res: Response, next: NextFunction) => {
+      if (isHealthProbePath(req.originalUrl.split('?')[0] || req.path)) {
+        next();
+        return;
+      }
+      const authedUser = getAuthenticatedUser(res);
+      const gatewayProof = req.headers[effectiveGatewaySecretHeader];
+      // Authenticated routes enforce independent USER quota + TENANT quota.
+      // Client-controlled X-RateLimit-Remaining / RateLimit-Remaining headers are never read.
+      const checks = authedUser
+        ? [
+            { bucket, scope: 'user' as const, subjectKey: authedUser.id },
+            { bucket, scope: 'tenant' as const, subjectKey: resolveTrustedTenantKey(authedUser) },
+          ]
+        : [{ bucket: 'preauth_ip' as const, scope: 'ip' as const, subjectKey: req.ip || req.socket.remoteAddress || 'local' }];
+      void rateLimiter
+        .consumeMulti(checks, gatewayProof)
+        .then((result) => {
+          if (applyQuotaHeadersAndRespond(res, result)) {
+            next();
+          }
         })
         .catch(next);
     };
@@ -384,8 +484,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     next();
   });
 
-  // Distributed sliding/fixed-window rate limiting on all /api routes (general bucket)
-  app.use('/api', enforceQuota('general'));
+  // Pre-auth IP quotas apply ONLY to unauthenticated public routes (never to health probes).
+  // Authenticated user & tenant quotas run after authentication middleware below.
+  app.use(['/api/auth', '/auth/callback', '/api/session/users'], enforcePreAuthIpQuota);
 
   async function getIntegrationStatus(): Promise<IntegrationStatus> {
     const geminiOk = isGeminiAvailable();
@@ -489,11 +590,50 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     res.json({ status: 'ok', timestamp: new Date().toISOString(), mode: config.mode });
   });
 
-  app.get('/api/health/ready', asyncHandler(async (_req, res) => {
-    const [integrations, rlHealth] = await Promise.all([
-      getIntegrationStatus(),
-      rateLimiter.checkHealth(),
-    ]);
+  async function resolveOptionalUserForHealthDetails(req: Request): Promise<User | null> {
+    try {
+      if (config.mode === 'LIVE') {
+        if (!liveAuthProvider.isConfigured()) return null;
+        const hasBearer =
+          typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+        if (hasBearer) {
+          return await liveAuthProvider.verifyRequest(req);
+        }
+        if (liveAuthProvider.verifyBearerToken) {
+          const cookies = parseCookieHeader(req.headers.cookie);
+          const sessionId = cookies[SESSION_COOKIE_NAME];
+          if (!sessionId) return null;
+          const settings = await repository.getSettings();
+          const sessionToken = await getPersistedOidcSessionToken(
+            sessionId,
+            settings.security.sessionTimeoutMinutes,
+            repository,
+            {
+              secretOverride: config.oidcSessionSecret,
+              requireExplicitSecret: Boolean(config.oidcClientId),
+            },
+          );
+          if (!sessionToken) return null;
+          return await liveAuthProvider.verifyBearerToken(sessionToken);
+        }
+        return null;
+      }
+      if (!config.allowDemoIdentity) return null;
+      const rawUserId = req.headers['x-nexus-user-id'];
+      const userId = typeof rawUserId === 'string' ? rawUserId.trim() : '';
+      if (!userId) return null;
+      return await repository.getUserById(userId);
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/health/ready', asyncHandler(async (req, res) => {
+    const timestamp = new Date().toISOString();
+    const viewer = await resolveOptionalUserForHealthDetails(req);
+    const includeDetails = Boolean(viewer && hasPermission(viewer, 'settings:read'));
+
+    const rlHealth = await rateLimiter.checkHealth();
     const geminiModelValidation = validateConfiguredGeminiModels(config);
     if (config.mode === 'LIVE') {
       const check = checkLiveModeRequirements({
@@ -507,20 +647,32 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         geminiModelIssues: geminiModelValidation.issues,
         rateLimiterIssues: rlHealth.issues,
       });
-      res.status(check.ready ? 200 : 503).json({
-        status: check.ready ? 'ready' : 'not-ready',
+      const statusCode = check.ready ? 200 : 503;
+      const status = check.ready ? 'ready' : 'not-ready';
+      if (!includeDetails) {
+        res.status(statusCode).json({ status, mode: config.mode, timestamp });
+        return;
+      }
+      const integrations = await getIntegrationStatus();
+      res.status(statusCode).json({
+        status,
         mode: config.mode,
-        timestamp: new Date().toISOString(),
+        timestamp,
         missingRequirements: check.missing,
         integrations,
       });
       return;
     }
 
+    if (!includeDetails) {
+      res.json({ status: 'ready', mode: config.mode, timestamp });
+      return;
+    }
+    const integrations = await getIntegrationStatus();
     res.json({
       status: 'ready',
       mode: config.mode,
-      timestamp: new Date().toISOString(),
+      timestamp,
       integrations,
     });
   }));
@@ -673,6 +825,29 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     res.json({ url: authUrl.toString() });
   }));
 
+  function sendCallbackHtml(
+    req: Request,
+    res: Response,
+    status: number,
+    success: boolean,
+    errorMessage?: string,
+  ): void {
+    const scriptNonce = crypto.randomBytes(16).toString('base64');
+    if (config.nodeEnv === 'production') {
+      const httpsReq = isHttpsRequest(req, { appUrl: config.appUrl });
+      res.setHeader(
+        'Content-Security-Policy',
+        buildContentSecurityPolicy({
+          nodeEnv: config.nodeEnv,
+          cspFrameAncestors: config.cspFrameAncestors,
+          isHttps: httpsReq,
+          scriptNonce,
+        }),
+      );
+    }
+    res.status(status).type('html').send(renderOAuthCallbackHtml(success, errorMessage, scriptNonce));
+  }
+
   app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const cookieNonce = cookies[STATE_COOKIE_NAME];
@@ -680,25 +855,25 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
     const providerErr = typeof req.query.error === 'string' ? req.query.error : '';
     if (providerErr) {
+      const requestId = res.locals.requestId ?? 'unknown';
       const desc = typeof req.query.error_description === 'string' ? req.query.error_description : providerErr;
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, `Identity provider error: ${desc}`));
+      console.error(`[NexusAI OIDC Callback] requestId=${requestId} provider_error=${providerErr}`, desc);
+      sendCallbackHtml(req, res, 400, false, 'Identity provider returned an authentication error.');
       return;
     }
 
     if (config.mode !== 'LIVE' || !liveAuthProvider.isConfigured() || !config.oidcClientId) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Enterprise OIDC SSO is not configured on this server.'));
+      sendCallbackHtml(req, res, 400, false, 'Enterprise OIDC SSO is not configured on this server.');
       return;
     }
     if (!isOidcSessionSecretValid(config.oidcSessionSecret)) {
-      res
-        .status(503)
-        .type('html')
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            `OIDC_SESSION_SECRET must be configured with at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters.`,
-          ),
-        );
+      sendCallbackHtml(
+        req,
+        res,
+        503,
+        false,
+        `OIDC_SESSION_SECRET must be configured with at least ${MIN_OIDC_SESSION_SECRET_LENGTH} characters.`,
+      );
       return;
     }
 
@@ -714,7 +889,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       repository,
     );
     if (!pending || !code) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Invalid or expired OAuth sign-in state.'));
+      sendCallbackHtml(req, res, 400, false, 'Invalid or expired OAuth sign-in state.');
       return;
     }
     if (
@@ -724,7 +899,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         callbackPath: '/auth/callback',
       })
     ) {
-      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Untrusted OAuth redirect origin.'));
+      sendCallbackHtml(req, res, 400, false, 'Untrusted OAuth redirect origin.');
       return;
     }
 
@@ -746,7 +921,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       });
 
       if (!liveAuthProvider.verifyBearerToken) {
-        res.status(500).type('html').send(renderOAuthCallbackHtml(false, 'Configured auth provider does not support token verification.'));
+        sendCallbackHtml(req, res, 500, false, 'Authentication could not be completed. Please contact your administrator.');
         return;
       }
 
@@ -763,7 +938,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           allowedAudiences: allowedIdAudiences,
         });
         if (!verifiedUser) {
-          res.status(401).type('html').send(renderOAuthCallbackHtml(false, 'OIDC ID token verification or role mapping failed.'));
+          sendCallbackHtml(req, res, 401, false, 'OIDC ID token verification or role mapping failed.');
           return;
         }
         // Store access_token when it is also a valid JWT for OIDC_AUDIENCE, otherwise store id_token if valid for OIDC_AUDIENCE.
@@ -788,7 +963,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       }
 
       if (!verifiedUser || !sessionToken) {
-        res.status(401).type('html').send(renderOAuthCallbackHtml(false, 'No valid API token matching server OIDC_AUDIENCE and role mapping was issued.'));
+        sendCallbackHtml(req, res, 401, false, 'No valid API token matching server OIDC_AUDIENCE and role mapping was issued.');
         return;
       }
 
@@ -822,16 +997,16 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         metadata: { provider: liveAuthProvider.name, method: 'oidc-pkce-popup' },
       }).catch(() => undefined);
 
-      res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+      sendCallbackHtml(req, res, 200, true);
     } catch (err) {
       const codeErr = (err as { code?: string }).code;
+      const requestId = res.locals.requestId ?? 'unknown';
+      console.error(`[NexusAI OIDC Callback] requestId=${requestId} code=${codeErr ?? 'OIDC_ERROR'}`, err);
       const msg =
         codeErr === 'OIDC_EMAIL_CONFLICT'
           ? 'This email belongs to a different identity subject. Contact your administrator.'
-          : err instanceof Error
-            ? err.message
-            : 'OIDC authentication failed.';
-      res.status(codeErr === 'OIDC_EMAIL_CONFLICT' ? 409 : 400).type('html').send(renderOAuthCallbackHtml(false, msg));
+          : 'OIDC authentication failed. Please try again or contact your administrator.';
+      sendCallbackHtml(req, res, codeErr === 'OIDC_EMAIL_CONFLICT' ? 409 : 400, false, msg);
     }
   });
 
@@ -878,6 +1053,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   });
 
   app.use('/api', authMiddleware);
+  app.use('/api', enforceQuota('general'));
 
   app.get('/api/session/me', asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
@@ -1781,6 +1957,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     body: unknown;
     streamDelta?: (chunk: string) => void;
     onStreamMeta?: (meta: { conversationId: string; streaming: boolean }) => void;
+    signal?: AbortSignal;
   }): Promise<{ status: number; error?: { code: string; message: string; details?: unknown }; conversation?: Conversation; assistantMessage?: Conversation['messages'][number] }> {
     const parsed = ChatQuerySchema.safeParse(params.body);
     if (!parsed.success) {
@@ -1971,6 +2148,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
           conversationHistory,
           model,
           timeoutMs: 8_000,
+          signal: params.signal,
         });
         const cleanRewritten = rewritten.standaloneQuery?.trim();
         if (cleanRewritten) {
@@ -1983,6 +2161,9 @@ Please rephrase your request as a factual question about authorized Apex Global 
           status: 'ok',
         };
       } catch (err) {
+        if (params.signal?.aborted || isAbortLikeError(err)) {
+          throw err;
+        }
         if ((err as { code?: string }).code === 'GEMINI_KEY_MISSING') {
           return {
             status: 503,
@@ -2098,6 +2279,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         timeoutMs: mode === 'DEMO' ? 6000 : 45_000,
         noRetry: mode === 'DEMO',
         allowedModels: config.geminiAllowedModels,
+        signal: params.signal,
       };
       if (params.streamDelta && settings.aiModel.streamingEnabled) {
         if (streamFn) {
@@ -2334,8 +2516,18 @@ Please rephrase your request as a factual question about authorized Apex Global 
 
   app.post('/api/chat/stream', requireAuth, enforceQuota('chat'), async (req, res) => {
     const user = getAuthenticatedUser(res)!;
+    const requestId = res.locals.requestId ?? 'unknown';
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
     let sseStarted = false;
     const startSse = (meta?: { conversationId: string; streaming: boolean }) => {
+      if (abortController.signal.aborted || res.writableEnded) return;
       if (!sseStarted) {
         sseStarted = true;
         res.status(200);
@@ -2345,7 +2537,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         res.setHeader('X-Accel-Buffering', 'no');
         res.flushHeaders?.();
       }
-      if (meta) {
+      if (meta && !res.writableEnded) {
         res.write(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`);
       }
     };
@@ -2354,36 +2546,67 @@ Please rephrase your request as a factual question about authorized Apex Global 
       const outcome = await executeChatQuery({
         user,
         body: req.body,
+        signal: abortController.signal,
         onStreamMeta: (meta) => startSse(meta),
         streamDelta: (delta) => {
+          if (abortController.signal.aborted || res.writableEnded) return;
           startSse();
-          res.write(`event: delta\ndata: ${JSON.stringify({ text: delta })}\n\n`);
+          if (!res.writableEnded) {
+            res.write(`event: delta\ndata: ${JSON.stringify({ text: delta })}\n\n`);
+          }
         },
       });
 
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
       if (outcome.error) {
         if (!sseStarted) {
+          if (outcome.status >= 500) {
+            console.error(`[NexusAI Chat Stream ${outcome.error.code}] requestId=${requestId}`, outcome.error.message);
+            sendError(res, outcome.status, outcome.error.code, GENERIC_SERVER_ERROR_MESSAGE);
+            return;
+          }
           sendError(res, outcome.status, outcome.error.code, outcome.error.message, outcome.error.details);
           return;
         }
-        res.write(`event: error\ndata: ${JSON.stringify(outcome.error)}\n\n`);
+        const safeError =
+          outcome.status >= 500
+            ? { code: outcome.error.code, message: GENERIC_SERVER_ERROR_MESSAGE, requestId }
+            : { ...outcome.error, requestId };
+        res.write(`event: error\ndata: ${JSON.stringify(safeError)}\n\n`);
         res.end();
         return;
       }
 
       startSse();
-      res.write(
-        `event: done\ndata: ${JSON.stringify({ conversation: outcome.conversation, assistantMessage: outcome.assistantMessage })}\n\n`,
-      );
-      res.end();
+      if (!res.writableEnded) {
+        res.write(
+          `event: done\ndata: ${JSON.stringify({ conversation: outcome.conversation, assistantMessage: outcome.assistantMessage })}\n\n`,
+        );
+        res.end();
+      }
     } catch (err) {
+      if (abortController.signal.aborted || isAbortLikeError(err) || res.writableEnded) {
+        return;
+      }
       if (!sseStarted) {
         handleRouteError(res, err);
         return;
       }
-      const message = err instanceof Error ? err.message : 'Streaming failed.';
-      res.write(`event: error\ndata: ${JSON.stringify({ code: 'STREAM_ERROR', message })}\n\n`);
+      const rawStatus = (err as { status?: number }).status;
+      const status = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+      const code = (err as { code?: string }).code ?? 'STREAM_ERROR';
+      const rawMessage = err instanceof Error ? err.message : 'Streaming failed.';
+      if (status >= 500) {
+        console.error(`[NexusAI SSE ${code}] requestId=${requestId}`, rawMessage, err);
+      }
+      const safeMessage = status >= 500 ? GENERIC_SERVER_ERROR_MESSAGE : rawMessage;
+      res.write(`event: error\ndata: ${JSON.stringify({ code, message: safeMessage, requestId })}\n\n`);
       res.end();
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 
@@ -3021,8 +3244,8 @@ Please rephrase your request as a factual question about authorized Apex Global 
     });
   }));
 
-  // Catch-all for unknown /api routes
-  app.all('/api/*', (_req, res) => {
+  // Catch-all JSON 404 for unknown /api, /api/, and /api/* routes (before SPA fallback)
+  app.use('/api', (_req, res) => {
     sendError(res, 404, 'ENDPOINT_NOT_FOUND', 'The requested API endpoint does not exist.');
   });
 
