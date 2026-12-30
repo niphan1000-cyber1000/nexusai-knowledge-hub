@@ -245,6 +245,9 @@ export const api = {
     }>('/api/search', { method: 'POST', body: JSON.stringify(body) }),
 
   getConversations: () => request<{ conversations: Conversation[] }>('/api/conversations'),
+  getConversation: (id: string) => request<{ conversation: Conversation }>(`/api/conversations/${id}`),
+  exportConversation: (id: string) =>
+    request<{ exportedAt: string; conversation: Conversation }>(`/api/conversations/${id}/export`),
   createConversation: (title?: string, knowledgeBaseId?: string) =>
     request<{ conversation: Conversation }>('/api/conversations', { method: 'POST', body: JSON.stringify({ title, knowledgeBaseId }) }),
   renameConversation: (id: string, title: string) =>

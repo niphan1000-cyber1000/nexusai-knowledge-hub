@@ -63,8 +63,11 @@ import {
   buildConversationalRetrievalQuery,
   buildDemoRagSynthesis,
   formatConversationHistoryForPrompt,
+  reauthorizeConversation,
+  reauthorizeMessage,
 } from './core/conversation';
 import {
+  assertSupportedGenerationModel,
   embedTextsWithGemini,
   generateGroundedResponse,
   isGeminiConfigured,
@@ -72,7 +75,8 @@ import {
   streamGroundedResponse,
 } from './services/gemini';
 import { ingestDocument, reindexDocument } from './services/ingestion';
-import { runAgentExecution } from './services/agents';
+import { AgentExecutionCoordinator, runAgentExecution } from './services/agents';
+import { shutdownDocumentWorkers } from './services/documentExtractor';
 import {
   UnconfiguredLiveAuthProvider,
   createAuthMiddleware,
@@ -86,23 +90,25 @@ import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
   clearCookieAttributeHeader,
-  consumeOAuthState,
-  createOAuthState,
+  consumePersistedOAuthState,
+  createPersistedOAuthState,
   deletePersistedOidcSession,
   getPersistedOidcSessionToken,
-  getRedirectUri,
   isAllowedCookieMutationOrigin,
   isSafePublicHttpsUrl,
   parseCookieHeader,
   renderOAuthCallbackHtml,
   resolveOidcEndpoints,
+  resolveTrustedRedirectUri,
   savePersistedOidcSession,
   setCookieAttributeHeader,
+  validateOAuthRedirectUri,
 } from './services/oidcSession';
 import {
   MIN_OIDC_SESSION_SECRET_LENGTH,
   checkLiveModeRequirements,
   isOidcSessionSecretValid,
+  isTrustedAppUrlValid,
   loadRuntimeConfig,
   type RuntimeConfig,
 } from './services/config';
@@ -128,13 +134,18 @@ export interface CreateAppOptions {
     clientSecret?: string;
   }) => Promise<{ access_token?: string; id_token?: string }>;
   rateLimitMax?: number;
+  agentExecutionTimeoutMs?: number;
+  agentMaxConcurrentRuns?: number;
+  agentMaxStepsOverride?: number;
 }
 
 export interface NexusAppInstance {
   app: express.Express;
   config: RuntimeConfig;
   repository: KnowledgeRepository;
+  agentCoordinator: AgentExecutionCoordinator;
   getIntegrationStatus: () => Promise<IntegrationStatus>;
+  shutdownResources: () => Promise<void>;
 }
 
 function sendError(res: Response, status: number, code: string, message: string, details?: unknown) {
@@ -181,8 +192,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     getMode,
     repository,
     expectedEmbeddingDimensions: config.embeddingDimensions,
+    embeddingModel: config.geminiEmbeddingModel,
     isGeminiAvailable,
-    embedQuery: async (text, expectedDims) => {
+    embedQuery: async (text, expectedDims, _signal) => {
       const [vec] = await embedTexts([text], expectedDims);
       if (!vec || vec.length === 0) {
         const err = new Error('Empty query embedding returned.');
@@ -199,9 +211,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     repository,
     getMode,
     expectedEmbeddingDimensions: config.mode === 'LIVE' ? config.embeddingDimensions : undefined,
+    embeddingModel: config.geminiEmbeddingModel,
     isGeminiAvailable,
     embedTexts,
   };
+
+  const agentCoordinator = new AgentExecutionCoordinator({
+    maxConcurrentRuns: options.agentMaxConcurrentRuns ?? config.agentMaxConcurrentRuns,
+  });
 
   const agentDeps = {
     repository,
@@ -209,7 +226,21 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     getMode,
     isGeminiAvailable,
     generateResponse: generateFn,
+    coordinator: agentCoordinator,
+    executionTimeoutMs: options.agentExecutionTimeoutMs ?? config.agentExecutionTimeoutMs,
+    maxStepsOverride: options.agentMaxStepsOverride,
   };
+
+  async function loadAuthorizationMaps() {
+    const [allKbs, allDocs] = await Promise.all([
+      repository.listKnowledgeBases(),
+      repository.listDocuments(),
+    ]);
+    return {
+      kbMap: new Map(allKbs.map((kb) => [kb.id, kb])),
+      docMap: new Map(allDocs.map((d) => [d.id, d])),
+    };
+  }
 
   const app = express();
   app.set('trust proxy', config.trustProxy);
@@ -333,11 +364,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
     const ssoEnabled = config.mode === 'LIVE' && Boolean(config.oidcClientId);
     const ssoSecretOk = isOidcSessionSecretValid(config.oidcSessionSecret);
+    const trustedAppUrlOk =
+      config.nodeEnv === 'production' ? isTrustedAppUrlValid(config.appUrl, config.nodeEnv) : true;
 
     const liveReqs = checkLiveModeRequirements({
       authProviderConfigured: liveAuthProvider.isConfigured(),
       ssoConfigured: ssoEnabled,
       oidcSessionSecretConfigured: ssoSecretOk,
+      trustedAppUrlValid: trustedAppUrlOk,
       databaseConnected: repository.isConnected(),
       geminiConfigured: geminiOk,
     });
@@ -378,6 +412,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         authProviderConfigured: liveAuthProvider.isConfigured(),
         ssoConfigured: Boolean(config.oidcClientId),
         oidcSessionSecretConfigured: isOidcSessionSecretValid(config.oidcSessionSecret),
+        trustedAppUrlValid:
+          config.nodeEnv === 'production' ? isTrustedAppUrlValid(config.appUrl, config.nodeEnv) : true,
         databaseConnected: repository.isConnected(),
         geminiConfigured: isGeminiAvailable(),
       });
@@ -460,11 +496,22 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   app.get('/api/auth/config', (req, res) => {
     const ssoEnabled = config.mode === 'LIVE' && liveAuthProvider.isConfigured() && Boolean(config.oidcClientId);
     const ssoSecretOk = isOidcSessionSecretValid(config.oidcSessionSecret);
+    let redirectUri = '';
+    let trustedOriginOk = true;
+    try {
+      redirectUri = resolveTrustedRedirectUri(req, '/auth/callback', {
+        appUrl: config.appUrl ?? '',
+        mode: config.mode,
+        nodeEnv: config.nodeEnv,
+      });
+    } catch {
+      trustedOriginOk = false;
+    }
     res.json({
       mode: config.mode,
-      ssoConfigured: Boolean(ssoEnabled && ssoSecretOk),
+      ssoConfigured: Boolean(ssoEnabled && ssoSecretOk && trustedOriginOk),
       providerName: liveAuthProvider.name,
-      redirectUri: getRedirectUri(req, '/auth/callback'),
+      redirectUri,
     });
   });
 
@@ -491,14 +538,30 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       );
       return;
     }
+    const redirectUri = resolveTrustedRedirectUri(req, '/auth/callback', {
+      appUrl: config.appUrl ?? '',
+      mode: config.mode,
+      nodeEnv: config.nodeEnv,
+    });
+    if (!validateOAuthRedirectUri(redirectUri, { appUrl: config.appUrl, nodeEnv: config.nodeEnv, callbackPath: '/auth/callback' })) {
+      sendError(res, 400, 'UNTRUSTED_REDIRECT_ORIGIN', 'OIDC redirect URI failed origin validation.');
+      return;
+    }
+
     const { authorizeUrl } = await resolveOidcEndpoints({
       issuer: config.oidcIssuer,
       authorizeUrl: config.oidcAuthorizeUrl,
       tokenUrl: config.oidcTokenUrl,
       fetchDiscovery: options.fetchOidcDiscovery,
     });
-    const redirectUri = getRedirectUri(req, '/auth/callback');
-    const { state, nonce, codeChallenge, oidcNonce } = createOAuthState(redirectUri);
+    const { state, nonce, codeChallenge, oidcNonce } = await createPersistedOAuthState(
+      {
+        redirectUri,
+        secretOverride: config.oidcSessionSecret,
+        requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
+      },
+      repository,
+    );
 
     setCookieAttributeHeader(res, STATE_COOKIE_NAME, nonce, {
       req,
@@ -550,9 +613,27 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
     const incomingState = typeof req.query.state === 'string' ? req.query.state : undefined;
     const code = typeof req.query.code === 'string' ? req.query.code : undefined;
-    const pending = consumeOAuthState(incomingState, cookieNonce);
+    const pending = await consumePersistedOAuthState(
+      {
+        incomingState,
+        cookieNonce,
+        secretOverride: config.oidcSessionSecret,
+        requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
+      },
+      repository,
+    );
     if (!pending || !code) {
       res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Invalid or expired OAuth sign-in state.'));
+      return;
+    }
+    if (
+      !validateOAuthRedirectUri(pending.redirectUri, {
+        appUrl: config.appUrl,
+        nodeEnv: config.nodeEnv,
+        callbackPath: '/auth/callback',
+      })
+    ) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Untrusted OAuth redirect origin.'));
       return;
     }
 
@@ -1439,12 +1520,82 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   }));
 
   // ---------------------------------------------------------------------------
-  // Conversations & Enterprise RAG Chat (owner or Platform Admin only)
+  // Conversations & Enterprise RAG Chat (owner or Platform Admin; citation evidence reauthorized on every read/export/prompt)
   // ---------------------------------------------------------------------------
   app.get('/api/conversations', requireAuth, asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const conversations = (await repository.listConversations()).filter((c) => canAccessConversation(user, c));
+    const [rawConversations, { kbMap, docMap }] = await Promise.all([
+      repository.listConversations(),
+      loadAuthorizationMaps(),
+    ]);
+    const conversations = rawConversations
+      .filter((c) => canAccessConversation(user, c))
+      .map((c) => reauthorizeConversation(c, user, kbMap, docMap));
     res.json({ conversations });
+  }));
+
+  app.get('/api/conversations/:id', requireAuth, asyncHandler(async (req, res) => {
+    const user = getAuthenticatedUser(res)!;
+    const conv = await repository.getConversationById(req.params.id);
+    if (!conv) {
+      sendError(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+      return;
+    }
+    if (!canAccessConversation(user, conv)) {
+      sendError(res, 403, 'FORBIDDEN', 'You do not have permission to access this conversation.');
+      return;
+    }
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ conversation: reauthorizeConversation(conv, user, kbMap, docMap) });
+  }));
+
+  app.get('/api/conversations/:id/messages/:messageId', requireAuth, asyncHandler(async (req, res) => {
+    const user = getAuthenticatedUser(res)!;
+    const conv = await repository.getConversationById(req.params.id);
+    if (!conv) {
+      sendError(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+      return;
+    }
+    if (!canAccessConversation(user, conv)) {
+      sendError(res, 403, 'FORBIDDEN', 'You do not have permission to access this conversation.');
+      return;
+    }
+    const msg = conv.messages.find((m) => m.id === req.params.messageId);
+    if (!msg) {
+      sendError(res, 404, 'MESSAGE_NOT_FOUND', 'Message not found.');
+      return;
+    }
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ message: reauthorizeMessage(msg, user, kbMap, docMap) });
+  }));
+
+  app.get('/api/conversations/:id/export', requireAuth, asyncHandler(async (req, res) => {
+    const user = getAuthenticatedUser(res)!;
+    const conv = await repository.getConversationById(req.params.id);
+    if (!conv) {
+      sendError(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+      return;
+    }
+    if (!canAccessConversation(user, conv)) {
+      sendError(res, 403, 'FORBIDDEN', 'You do not have permission to export this conversation.');
+      return;
+    }
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    const sanitizedConv = reauthorizeConversation(conv, user, kbMap, docMap);
+    await repository.recordAudit({
+      actor: user.email,
+      actorRole: user.role,
+      action: 'conversation.exported',
+      resourceType: 'Conversation',
+      resourceId: conv.id,
+      severity: 'Informational',
+      outcome: 'Success',
+      metadata: {
+        redactedMessages: sanitizedConv.messages.filter((m) => m.evidenceRedacted).length,
+      },
+    }).catch(() => undefined);
+    res.setHeader('Content-Disposition', `attachment; filename="conversation-${conv.id}.json"`);
+    res.json({ exportedAt: new Date().toISOString(), conversation: sanitizedConv });
   }));
 
   app.post('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
@@ -1484,7 +1635,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       conv.updatedAt = new Date().toISOString();
       await repository.saveConversation(conv);
     }
-    res.json({ conversation: conv });
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ conversation: reauthorizeConversation(conv, user, kbMap, docMap) });
   }));
 
   app.delete('/api/conversations/:id', requireAuth, asyncHandler(async (req, res) => {
@@ -1521,7 +1673,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     const fb = req.body?.feedback === 'up' || req.body?.feedback === 'down' ? req.body.feedback : null;
     msg.feedback = fb;
     await repository.saveConversation(conv);
-    res.json({ message: msg });
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ message: reauthorizeMessage(msg, user, kbMap, docMap) });
   }));
 
   async function executeChatQuery(params: {
@@ -1543,6 +1696,17 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     const settings = await repository.getSettings();
     const { query, knowledgeBaseId, departmentFilter, searchMode, allowLexicalFallback } = parsed.data;
     const model = parsed.data.model ?? settings.aiModel.defaultModel;
+    try {
+      assertSupportedGenerationModel(model, config.geminiAllowedModels);
+    } catch (err) {
+      return {
+        status: (err as { status?: number }).status ?? 400,
+        error: {
+          code: (err as { code?: string }).code ?? 'UNSUPPORTED_MODEL',
+          message: err instanceof Error ? err.message : 'Unsupported Gemini model.',
+        },
+      };
+    }
     const topK = parsed.data.topK ?? settings.retrieval.topK;
 
     let conv = parsed.data.conversationId
@@ -1556,7 +1720,10 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       };
     }
 
-    const priorMessages = conv ? [...conv.messages] : [];
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    const priorMessages = conv
+      ? conv.messages.map((m) => reauthorizeMessage(m, params.user, kbMap, docMap))
+      : [];
     if (!conv) {
       const now = new Date().toISOString();
       conv = {
@@ -1790,6 +1957,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
     let inputTokens = estimateTokens(fullPrompt);
     let outputTokens = 0;
     let isSimulatedResponse = true;
+    let usageType: 'actual-recorded' | 'estimated' | 'demo-metric' = 'demo-metric';
     let groundingStatus: 'grounded-live' | 'grounded-demo' | 'insufficient-evidence' = 'grounded-demo';
     const genStart = Date.now();
 
@@ -1814,6 +1982,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         maxOutputTokens: settings.aiModel.maxOutputTokens,
         timeoutMs: mode === 'DEMO' ? 6000 : 45_000,
         noRetry: mode === 'DEMO',
+        allowedModels: config.geminiAllowedModels,
       };
       if (params.streamDelta && settings.aiModel.streamingEnabled) {
         if (streamFn) {
@@ -1836,6 +2005,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         'I could not find enough relevant evidence in your **authorized** knowledge bases to answer this question. Try broadening your department or knowledge base filter, switching to Hybrid search, or uploading the missing policy document.';
       groundingStatus = 'insufficient-evidence';
       isSimulatedResponse = false;
+      usageType = mode === 'DEMO' ? 'demo-metric' : 'estimated';
       outputTokens = estimateTokens(answerText);
       generationLatencyMs = 8;
       emitChunkedText(answerText);
@@ -1852,6 +2022,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       outputTokens = gen.outputTokens;
       generationLatencyMs = gen.latencyMs;
       isSimulatedResponse = false;
+      usageType = gen.usageType ?? 'estimated';
       groundingStatus = 'grounded-live';
     } else if (isGeminiAvailable()) {
       try {
@@ -1861,12 +2032,14 @@ Please rephrase your request as a factual question about authorized Apex Global 
         outputTokens = gen.outputTokens;
         generationLatencyMs = gen.latencyMs;
         isSimulatedResponse = false;
+        usageType = gen.usageType ?? 'estimated';
         groundingStatus = 'grounded-live';
       } catch {
         answerText = buildDemoRagSynthesis(query, retrievedResults, activeHistory, settings.general.defaultLanguage);
         outputTokens = estimateTokens(answerText);
         generationLatencyMs = Date.now() - genStart;
         isSimulatedResponse = true;
+        usageType = 'demo-metric';
         groundingStatus = 'grounded-demo';
         emitChunkedText(answerText);
       }
@@ -1875,6 +2048,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       outputTokens = estimateTokens(answerText);
       generationLatencyMs = Date.now() - genStart;
       isSimulatedResponse = true;
+      usageType = 'demo-metric';
       groundingStatus = 'grounded-demo';
       emitChunkedText(answerText);
     }
@@ -1911,6 +2085,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
         securityFlags: injection.flagged ? injection.matches.map((m) => m.label) : [],
         inputTokensEstimated: inputTokens,
         outputTokensEstimated: outputTokens,
+        usageType,
         estimatedCostUsd,
         isSimulatedResponse,
         pipelineStages: [
@@ -1975,7 +2150,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       outputTokens,
       totalTokens: inputTokens + outputTokens,
       estimatedCostUsd,
-      usageType: isSimulatedResponse ? 'demo-metric' : 'estimated',
+      usageType,
       stages: assistantMsg.retrievalDetails.pipelineStages.map((s) => ({
         name: s.name,
         durationMs: s.durationMs,
@@ -1984,7 +2159,8 @@ Please rephrase your request as a factual question about authorized Apex Global 
       isDemoData: mode === 'DEMO',
     }).catch(() => undefined);
 
-    return { status: 200, conversation: conv, assistantMessage: assistantMsg };
+    const sanitizedConv = reauthorizeConversation(conv, params.user, kbMap, docMap);
+    return { status: 200, conversation: sanitizedConv, assistantMessage: assistantMsg };
   }
 
   app.post('/api/chat/query', requireAuth, asyncHandler(async (req, res) => {
@@ -2123,6 +2299,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       sendError(res, 403, 'FORBIDDEN', 'You are not authorized to cancel this agent execution.');
       return;
     }
+    agentCoordinator.abortRun(req.params.id, `Cancelled by ${user.email}`);
     const run = await repository.cancelAgentExecution(req.params.id);
     await repository.recordAudit({
       actor: user.email,
@@ -2232,7 +2409,10 @@ Please rephrase your request as a factual question about authorized Apex Global 
     }
 
     const settings = await repository.getSettings();
-    const evalModel = parsed.data.model ?? settings.aiModel.defaultModel;
+    const evalModel = assertSupportedGenerationModel(
+      parsed.data.model ?? settings.aiModel.defaultModel,
+      config.geminiAllowedModels,
+    );
     const startedAt = new Date().toISOString();
     const results: EvaluationCaseResult[] = [];
     let usedLlmForAnyCase = false;
@@ -2549,6 +2729,10 @@ Please rephrase your request as a factual question about authorized Apex Global 
       return;
     }
 
+    if (parsed.data.aiModel?.defaultModel) {
+      assertSupportedGenerationModel(parsed.data.aiModel.defaultModel, config.geminiAllowedModels);
+    }
+
     const existingSettings = await repository.getSettings();
     const safePatch: Partial<ApplicationSettings> = {
       ...(parsed.data.aiModel ? { aiModel: parsed.data.aiModel } : {}),
@@ -2662,5 +2846,15 @@ Please rephrase your request as a factual question about authorized Apex Global 
     sendError(res, 500, 'INTERNAL_ERROR', 'An unexpected server error occurred.');
   });
 
-  return { app, config, repository, getIntegrationStatus };
+  return {
+    app,
+    config,
+    repository,
+    agentCoordinator,
+    getIntegrationStatus,
+    shutdownResources: async () => {
+      agentCoordinator.abortAll('Server shutting down.');
+      await shutdownDocumentWorkers().catch(() => undefined);
+    },
+  };
 }

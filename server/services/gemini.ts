@@ -1,11 +1,34 @@
 /**
  * Server-side Google Gemini integration via @google/genai Interactions API.
  * Strictly reads process.env.GEMINI_API_KEY on the server only.
- * Never fabricates live results if the upstream API fails or the key is missing.
+ * Enforces explicit model allowlist validation (no silent substitution),
+ * AbortController cancellation, bounded retries & timeouts, and
+ * separation of provider-reported vs estimated token usage.
  */
 import { GoogleGenAI } from '@google/genai';
 
 export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
+
+export function getDefaultGeminiModel(): string {
+  return process.env.GEMINI_DEFAULT_MODEL?.trim() || 'gemini-helium';
+}
+
+export function getAllowedGeminiModels(): string[] {
+  const defaultModel = getDefaultGeminiModel();
+  const configured = (process.env.GEMINI_ALLOWED_MODELS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const base =
+    configured.length > 0
+      ? configured
+      : ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'];
+  return Array.from(new Set([defaultModel, ...base]));
+}
+
+export function getConfiguredEmbeddingModel(): string {
+  return process.env.GEMINI_EMBEDDING_MODEL?.trim() || GEMINI_EMBEDDING_MODEL;
+}
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedKey: string | undefined;
@@ -15,11 +38,45 @@ export function isGeminiConfigured(): boolean {
   return Boolean(key && key.length > 10 && key !== 'MY_GEMINI_API_KEY');
 }
 
+function scrubCredentialText(text: string): string {
+  let out = text.replace(/AIza[0-9A-Za-z\-_]{12,}/g, '[redacted-key]');
+  const activeKey = process.env.GEMINI_API_KEY?.trim();
+  if (activeKey && activeKey.length > 6) {
+    out = out.split(activeKey).join('[redacted-key]');
+  }
+  return out;
+}
+
 function makeGeminiError(message: string, code: string, status: number): Error & { code: string; status: number } {
-  const err = new Error(message) as Error & { code: string; status: number };
+  const err = new Error(scrubCredentialText(message)) as Error & { code: string; status: number };
   err.code = code;
   err.status = status;
   return err;
+}
+
+export function assertSupportedGenerationModel(model: string, allowedOverride?: string[]): string {
+  const clean = model?.trim();
+  const allowed = allowedOverride?.length ? allowedOverride : getAllowedGeminiModels();
+  if (!clean || !allowed.includes(clean)) {
+    throw makeGeminiError(
+      `Unsupported Gemini model "${clean || '(empty)'}". Allowed models: ${allowed.join(', ')}.`,
+      'UNSUPPORTED_MODEL',
+      400,
+    );
+  }
+  return clean;
+}
+
+export function assertCompatibleEmbeddingModel(model?: string): string {
+  const configured = getConfiguredEmbeddingModel();
+  if (model && model.trim() !== configured) {
+    throw makeGeminiError(
+      `Incompatible embedding model "${model.trim()}". Server requires "${configured}".`,
+      'EMBEDDING_MODEL_MISMATCH',
+      400,
+    );
+  }
+  return configured;
 }
 
 function getClient(): GoogleGenAI {
@@ -42,6 +99,7 @@ export interface GeminiGenerationResult {
   model: string;
   inputTokens: number;
   outputTokens: number;
+  usageType?: 'actual-recorded' | 'estimated';
   latencyMs: number;
 }
 
@@ -65,6 +123,117 @@ function extractTextFromInteractionSteps(steps: unknown): string {
   return parts.join('').trim();
 }
 
+export function extractUsageFromProviderPayload(
+  usage: unknown,
+  fallbackInputTextLength: number,
+  fallbackOutputTextLength: number,
+): { inputTokens: number; outputTokens: number; usageType: 'actual-recorded' | 'estimated' } {
+  if (usage && typeof usage === 'object') {
+    const u = usage as Record<string, unknown>;
+    const rawIn = u.total_input_tokens ?? u.input_tokens ?? u.prompt_token_count;
+    const rawOut = u.total_output_tokens ?? u.output_tokens ?? u.candidates_token_count;
+    const validIn = typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn >= 0 ? Math.floor(rawIn) : null;
+    const validOut = typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut >= 0 ? Math.floor(rawOut) : null;
+    if (validIn !== null && validOut !== null) {
+      return {
+        inputTokens: validIn,
+        outputTokens: validOut,
+        usageType: 'actual-recorded',
+      };
+    }
+  }
+  return {
+    inputTokens: Math.ceil(fallbackInputTextLength / 4),
+    outputTokens: Math.ceil(fallbackOutputTextLength / 4),
+    usageType: 'estimated',
+  };
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw makeGeminiError('Gemini request was cancelled.', 'ABORT_ERR', 499);
+  }
+}
+
+export async function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeGeminiError('Gemini request was cancelled.', 'ABORT_ERR', 499));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function isTransientRetryableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number; code?: string; name?: string; message?: string };
+  if (
+    e.name === 'AbortError' ||
+    e.code === 'ABORT_ERR' ||
+    e.code === 'UNSUPPORTED_MODEL' ||
+    e.code === 'GEMINI_KEY_MISSING' ||
+    e.code === 'EMBEDDING_MODEL_MISMATCH' ||
+    e.code === 'EMBEDDING_DIMENSION_MISMATCH'
+  ) {
+    return false;
+  }
+  if (typeof e.status === 'number') {
+    return e.status === 429 || e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504;
+  }
+  const msg = (e.message || '').toLowerCase();
+  return (
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('temporarily unavailable') ||
+    msg.includes('rate limit')
+  );
+}
+
+export async function runWithBoundedRetry<T>(
+  operation: (signal?: AbortSignal) => Promise<T>,
+  opts: {
+    maxRetries?: number;
+    baseDelayMs?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<T> {
+  const maxRetries = Math.max(0, Math.min(4, opts.maxRetries ?? 2));
+  const baseDelayMs = Math.max(10, opts.baseDelayMs ?? 150);
+
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    throwIfAborted(opts.signal);
+    try {
+      return await raceWithAbortSignal(operation(opts.signal), opts.signal);
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientRetryableError(err)) {
+        if (err instanceof Error) {
+          err.message = scrubCredentialText(err.message);
+        }
+        throw err;
+      }
+      const backoffMs = baseDelayMs * Math.pow(2, attempt);
+      attempt += 1;
+      await raceWithAbortSignal(new Promise<void>((r) => setTimeout(r, backoffMs)), opts.signal);
+    }
+  }
+}
+
 export async function generateGroundedResponse(params: {
   model: string;
   systemInstruction: string;
@@ -73,32 +242,47 @@ export async function generateGroundedResponse(params: {
   maxOutputTokens?: number;
   timeoutMs?: number;
   noRetry?: boolean;
+  maxRetries?: number;
+  allowedModels?: string[];
+  signal?: AbortSignal;
 }): Promise<GeminiGenerationResult> {
+  throwIfAborted(params.signal);
+  const model = assertSupportedGenerationModel(params.model, params.allowedModels);
   const ai = getClient();
   const started = Date.now();
-  const allowedModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon']);
-  const model = allowedModels.has(params.model) ? params.model : 'gemini-helium';
 
   let thinkingLevel = params.thinkingLevel ?? 'low';
   if (model === 'gemini-4-neon' && thinkingLevel === 'minimal') {
     thinkingLevel = 'low';
   }
 
-  const interaction = await ai.interactions.create(
-    {
-      model,
-      input: params.prompt,
-      system_instruction: params.systemInstruction,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
-      },
-      store: false,
+  const timeoutMs = params.timeoutMs ?? 30_000;
+  const maxRetries = params.noRetry ? 0 : (params.maxRetries ?? 2);
+
+  const interaction = await runWithBoundedRetry(
+    async (signal) => {
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+      return ai.interactions.create(
+        {
+          model,
+          input: params.prompt,
+          system_instruction: params.systemInstruction,
+          generation_config: {
+            thinking_level: thinkingLevel,
+            ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+          },
+          store: false,
+        },
+        {
+          timeout_ms: timeoutMs,
+          retries: { strategy: 'none' as const },
+          fetchOptions: { signal: requestSignal },
+        },
+      );
     },
-    {
-      timeout_ms: params.timeoutMs ?? 30_000,
-      ...(params.noRetry ? { retries: { strategy: 'none' as const } } : {}),
-    },
+    { maxRetries, signal: params.signal },
   );
 
   const text = interaction.output_text?.trim() || extractTextFromInteractionSteps(interaction.steps);
@@ -106,12 +290,18 @@ export async function generateGroundedResponse(params: {
     throw makeGeminiError('Gemini returned an empty response.', 'GEMINI_EMPTY_RESPONSE', 502);
   }
   const latencyMs = Date.now() - started;
+  const usage = extractUsageFromProviderPayload(
+    (interaction as { usage?: unknown }).usage,
+    params.prompt.length + params.systemInstruction.length,
+    text.length,
+  );
 
   return {
     text,
     model,
-    inputTokens: Math.ceil((params.prompt.length + params.systemInstruction.length) / 4),
-    outputTokens: Math.ceil(text.length / 4),
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    usageType: usage.usageType,
     latencyMs,
   };
 }
@@ -125,51 +315,76 @@ export async function streamGroundedResponse(
     maxOutputTokens?: number;
     timeoutMs?: number;
     noRetry?: boolean;
+    maxRetries?: number;
+    allowedModels?: string[];
+    signal?: AbortSignal;
   },
   onChunk: (delta: string) => void,
 ): Promise<GeminiGenerationResult> {
+  throwIfAborted(params.signal);
+  const model = assertSupportedGenerationModel(params.model, params.allowedModels);
   const ai = getClient();
   const started = Date.now();
-  const allowedModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon']);
-  const model = allowedModels.has(params.model) ? params.model : 'gemini-helium';
 
   let thinkingLevel = params.thinkingLevel ?? 'low';
   if (model === 'gemini-4-neon' && thinkingLevel === 'minimal') {
     thinkingLevel = 'low';
   }
 
-  const stream = await ai.interactions.create(
-    {
-      model,
-      input: params.prompt,
-      system_instruction: params.systemInstruction,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
-      },
-      store: false,
-      stream: true,
+  const timeoutMs = params.timeoutMs ?? 30_000;
+  const maxRetries = params.noRetry ? 0 : (params.maxRetries ?? 1);
+
+  const stream = await runWithBoundedRetry(
+    async (signal) => {
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+      return ai.interactions.create(
+        {
+          model,
+          input: params.prompt,
+          system_instruction: params.systemInstruction,
+          generation_config: {
+            thinking_level: thinkingLevel,
+            ...(params.maxOutputTokens ? { max_output_tokens: params.maxOutputTokens } : {}),
+          },
+          store: false,
+          stream: true,
+        },
+        {
+          timeout_ms: timeoutMs,
+          retries: { strategy: 'none' as const },
+          fetchOptions: { signal: requestSignal },
+        },
+      );
     },
-    {
-      timeout_ms: params.timeoutMs ?? 30_000,
-      ...(params.noRetry ? { retries: { strategy: 'none' as const } } : {}),
-    },
+    { maxRetries, signal: params.signal },
   );
 
   let fullText = '';
+  let recordedUsage: unknown = undefined;
+
   for await (const chunk of stream as AsyncIterable<{
     event_type?: string;
     error?: { message?: string; code?: string };
     delta?: { type?: string; text?: string };
-    interaction?: { steps?: unknown };
+    interaction?: { steps?: unknown; usage?: unknown };
+    usage?: unknown;
     text?: string;
   }>) {
+    throwIfAborted(params.signal);
     if (chunk.event_type === 'error') {
       throw makeGeminiError(
         chunk.error?.message || 'Gemini streaming service unavailable.',
         chunk.error?.code || 'GEMINI_STREAM_ERROR',
         503,
       );
+    }
+
+    if (chunk.interaction?.usage) {
+      recordedUsage = chunk.interaction.usage;
+    } else if (chunk.usage) {
+      recordedUsage = chunk.usage;
     }
 
     const deltaText =
@@ -196,11 +411,17 @@ export async function streamGroundedResponse(
     throw makeGeminiError('Gemini stream completed with empty text output.', 'GEMINI_EMPTY_RESPONSE', 502);
   }
   const latencyMs = Date.now() - started;
+  const usage = extractUsageFromProviderPayload(
+    recordedUsage,
+    params.prompt.length + params.systemInstruction.length,
+    text.length,
+  );
   return {
     text,
     model,
-    inputTokens: Math.ceil((params.prompt.length + params.systemInstruction.length) / 4),
-    outputTokens: Math.ceil(text.length / 4),
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    usageType: usage.usageType,
     latencyMs,
   };
 }
@@ -213,22 +434,41 @@ export async function streamGroundedResponse(
 export async function embedTextsWithGemini(
   texts: string[],
   expectedDimensions?: number,
+  opts?: { embeddingModel?: string; timeoutMs?: number; maxRetries?: number; signal?: AbortSignal },
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
+  throwIfAborted(opts?.signal);
+  const embeddingModel = assertCompatibleEmbeddingModel(opts?.embeddingModel);
   const ai = getClient();
   const vectors: number[][] = new Array(texts.length);
   const concurrency = Math.min(4, texts.length);
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
   let cursor = 0;
 
   const worker = async () => {
     while (cursor < texts.length) {
+      throwIfAborted(opts?.signal);
       const idx = cursor;
       cursor += 1;
-      const result = await ai.models.embedContent({
-        model: GEMINI_EMBEDDING_MODEL,
-        contents: texts[idx],
-        ...(expectedDimensions ? { config: { outputDimensionality: expectedDimensions } } : {}),
-      });
+      const result = await runWithBoundedRetry(
+        async (signal) => {
+          const requestSignal = signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+            : AbortSignal.timeout(timeoutMs);
+          return ai.models.embedContent({
+            model: embeddingModel,
+            contents: texts[idx],
+            config: {
+              ...(expectedDimensions ? { outputDimensionality: expectedDimensions } : {}),
+              httpOptions: {
+                timeout: timeoutMs,
+                fetchOptions: { signal: requestSignal },
+              },
+            } as Record<string, unknown>,
+          });
+        },
+        { maxRetries: opts?.maxRetries ?? 2, signal: opts?.signal },
+      );
       const vals = result.embeddings?.[0]?.values ?? [];
       if (vals.length === 0) {
         throw makeGeminiError(
@@ -271,8 +511,11 @@ export async function rewriteConversationalQueryWithGemini(params: {
   query: string;
   conversationHistory: string;
   model?: string;
+  allowedModels?: string[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<QueryRewriteResult> {
+  throwIfAborted(params.signal);
   const cleanQuery = params.query.trim();
   const cleanHistory = params.conversationHistory.trim();
   if (!cleanHistory) {
@@ -281,8 +524,9 @@ export async function rewriteConversationalQueryWithGemini(params: {
 
   const ai = getClient();
   const started = Date.now();
-  const allowedRewriteModels = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
-  const model = params.model && allowedRewriteModels.has(params.model) ? params.model : 'gemini-helium';
+  const rewriteModelCandidate = params.model?.trim() || getDefaultGeminiModel();
+  const model = assertSupportedGenerationModel(rewriteModelCandidate, params.allowedModels);
+  const timeoutMs = params.timeoutMs ?? 8_000;
 
   const systemInstruction = `You are a bilingual (Thai and English) search query rewriter for an enterprise RAG knowledge base.
 Given prior conversation turns and the user's latest message, rewrite the latest message into a concise standalone search query.
@@ -298,33 +542,42 @@ ${cleanHistory}
 
 Latest User Message: ${cleanQuery}`;
 
-  const interaction = await ai.interactions.create(
-    {
-      model,
-      input: prompt,
-      system_instruction: systemInstruction,
-      generation_config: {
-        thinking_level: 'minimal',
-        max_output_tokens: 180,
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            standaloneQuery: { type: 'string' },
-            isFollowUp: { type: 'boolean' },
+  const interaction = await runWithBoundedRetry(
+    async (signal) => {
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+      return ai.interactions.create(
+        {
+          model,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: model === 'gemini-4-neon' ? 'low' : 'minimal',
+            max_output_tokens: 180,
           },
-          required: ['standaloneQuery', 'isFollowUp'],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                standaloneQuery: { type: 'string' },
+                isFollowUp: { type: 'boolean' },
+              },
+              required: ['standaloneQuery', 'isFollowUp'],
+            },
+          },
+          store: false,
         },
-      },
-      store: false,
+        {
+          timeout_ms: timeoutMs,
+          retries: { strategy: 'none' as const },
+          fetchOptions: { signal: requestSignal },
+        },
+      );
     },
-    {
-      timeout_ms: params.timeoutMs ?? 8_000,
-      retries: { strategy: 'none' as const },
-    },
+    { maxRetries: 1, signal: params.signal },
   );
 
   const rawText = (interaction.output_text?.trim() || extractTextFromInteractionSteps(interaction.steps))
@@ -352,4 +605,3 @@ Latest User Message: ${cleanQuery}`;
     return { standaloneQuery: cleanQuery, isFollowUp: false, latencyMs };
   }
 }
-

@@ -37,7 +37,7 @@ import {
   buildSeedDocumentsAndChunks,
 } from '../data/seed';
 import { sanitizeMetadataForLog } from '../core/security';
-import { applyAgentCancellation, applyApprovalDecision } from '../core/agentStateMachine';
+import { applyAgentCancellation, applyApprovalDecision, isTerminalAgentStatus } from '../core/agentStateMachine';
 import { PostgresRepository, type PostgresRepositoryOptions } from './postgresRepository';
 
 export interface AuditEventInput extends Omit<AuditEvent, 'id' | 'timestamp' | 'correlationId' | 'sanitizedMetadata' | 'isDemoData'> {
@@ -87,6 +87,16 @@ export interface OidcSessionRecord {
   createdAt: string;
   lastActiveAt: string;
   maxExpiresAt: string;
+}
+
+export interface OAuthPendingStateRecord {
+  stateHash: string;
+  nonceHash: string;
+  codeVerifierCiphertext: string;
+  oidcNonce: string;
+  redirectUri: string;
+  expiresAt: string;
+  createdAt: string;
 }
 
 export function normalizeRetentionPolicy(
@@ -195,12 +205,16 @@ export interface KnowledgeRepository {
   previewExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgePreview>;
   purgeExpiredRecords(policy: RetentionPolicyDays | number): Promise<RetentionPurgeResult>;
 
-  // Persistent OIDC sessions (PostgreSQL encrypted storage)
+  // Persistent OIDC sessions & distributed PKCE OAuth state (PostgreSQL encrypted storage)
   saveOidcSessionRecord?(record: OidcSessionRecord): Promise<void>;
   getOidcSessionRecord?(sessionIdHash: string): Promise<OidcSessionRecord | null>;
   touchOidcSessionRecord?(sessionIdHash: string, lastActiveAt: string): Promise<void>;
   deleteOidcSessionRecord?(sessionIdHash: string): Promise<void>;
   purgeExpiredOidcSessions?(idleCutoffIso: string): Promise<number>;
+
+  saveOAuthStateRecord?(record: OAuthPendingStateRecord): Promise<void>;
+  consumeOAuthStateRecord?(stateHash: string): Promise<OAuthPendingStateRecord | null>;
+  purgeExpiredOAuthStates?(): Promise<number>;
 }
 
 export class DemoRepository implements KnowledgeRepository {
@@ -417,11 +431,18 @@ export class DemoRepository implements KnowledgeRepository {
   async saveAgentExecution(execution: AgentExecution): Promise<AgentExecution> {
     const idx = this.agentExecutions.findIndex((r) => r.id === execution.id);
     if (idx === -1) {
-      this.agentExecutions.unshift(execution);
-    } else {
-      this.agentExecutions[idx] = execution;
+      const copy = structuredClone(execution);
+      this.agentExecutions.unshift(copy);
+      return copy;
     }
-    return execution;
+    const existing = this.agentExecutions[idx];
+    if (isTerminalAgentStatus(existing.status)) {
+      // Never allow an out-of-order completion/step save to overwrite a Cancelled, Failed, or Completed run.
+      return existing;
+    }
+    const copy = structuredClone(execution);
+    this.agentExecutions[idx] = copy;
+    return copy;
   }
 
   async decideAgentApproval(

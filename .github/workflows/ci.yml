@@ -14,13 +14,81 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
+          cache: npm
+      - name: Install dependencies (strict lockfile)
+        run: npm ci
       - run: npm run lint
-      - run: npm test
+      - run: npm run test:unit
       - run: npm run build
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: nexus_test
+          POSTGRES_PASSWORD: nexus_test_password
+          POSTGRES_DB: nexus_hub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U nexus_test -d nexus_hub_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      TEST_DATABASE_URL: postgresql://nexus_test:nexus_test_password@127.0.0.1:5432/nexus_hub_test
+      REQUIRE_LIVE_PG_TESTS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Apply ordered migrations 002-005
+        run: |
+          PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_full_enterprise_schema.sql
+          PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_thai_pg_trgm_and_english_fts.sql
+          PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/004_oidc_sessions_and_retention.sql
+          PGPASSWORD=nexus_test_password psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql
+      - name: Run mandatory live PostgreSQL + pgvector integration tests
+        run: npm run test:pg-live
+
+  browser-e2e:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install Playwright & Chromium transiently
+        run: npm install --no-save playwright && npx playwright install chromium
+      - name: Run browser E2E suite
+        run: npm run test:e2e
+
+  security-and-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Dependency vulnerability check (high+)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Secret leak check
+        run: |
+          if grep -rnE "AIza[0-9A-Za-z_-]{20,}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----" \
+            --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.git .; then
+            echo "Potential unredacted secret found in repository!"
+            exit 1
+          fi
+      - name: Build multi-stage non-root Docker image
+        run: docker build -t nexusai-knowledge-hub:ci .

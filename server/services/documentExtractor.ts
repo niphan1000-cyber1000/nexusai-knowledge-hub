@@ -1,11 +1,13 @@
 /**
  * Server-side binary document text extractors for PDF (via MuPDF with real per-page numbers
  * and Thai Unicode accuracy) and DOCX (via pre-extraction ZIP decompressed size enforcement + mammoth).
+ * Runs untrusted binary parsing inside an isolated bounded worker_threads pool with memory
+ * and wall-clock execution limits. Scanned/image-only PDFs without text streams are rejected (no OCR).
  */
+import fs from 'node:fs';
+import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import zlib from 'node:zlib';
-import mammoth from 'mammoth';
-import type * as MupdfTypes from 'mupdf';
-import { normalizeText } from '../core/retrieval';
 
 export interface ExtractedPdfPage {
   pageNumber: number;
@@ -19,9 +21,19 @@ export interface PdfExtractionResult {
   previewText: string;
 }
 
+export interface PdfExtractionOptions {
+  timeoutMs?: number;
+  maxPages?: number;
+  maxChars?: number;
+  simulateHangMs?: number;
+}
+
 export interface DocxExtractionOptions {
   maxUncompressedBytes?: number;
   maxEntries?: number;
+  timeoutMs?: number;
+  maxChars?: number;
+  simulateHangMs?: number;
 }
 
 export interface DocxZipInspectionResult {
@@ -31,9 +43,10 @@ export interface DocxZipInspectionResult {
   hasWordDocumentXml: boolean;
 }
 
-const MAX_EXTRACTED_CHARS = 4_000_000;
 export const DEFAULT_DOCX_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
 const DEFAULT_DOCX_MAX_ENTRIES = 2_000;
+const DEFAULT_WORKER_TIMEOUT_MS = 25_000;
+const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
 
 /**
  * Matches abnormal C0/C1 control characters (excluding tab \t, LF \n, CR \r),
@@ -59,70 +72,6 @@ export function assertNoAbnormalControlCharacters(text: string, sourceLabel: str
     throw new Error(
       `Extracted ${sourceLabel} text contains abnormal control or corrupted characters (${codes.join(', ')}) and cannot be indexed.`,
     );
-  }
-}
-
-export async function extractPdfPages(buffer: Buffer): Promise<PdfExtractionResult> {
-  if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-    throw new Error('Invalid PDF file: missing %PDF- header signature.');
-  }
-
-  const mupdf = await import('mupdf');
-  let doc: MupdfTypes.Document | null = null;
-  try {
-    doc = mupdf.Document.openDocument(buffer, 'application/pdf');
-    const totalPages = doc.countPages();
-    if (totalPages <= 0) {
-      throw new Error('PDF contains no pages.');
-    }
-
-    const pages: ExtractedPdfPage[] = [];
-    let totalChars = 0;
-
-    for (let i = 0; i < totalPages; i += 1) {
-      let page: MupdfTypes.Page | null = null;
-      let st: MupdfTypes.StructuredText | null = null;
-      let rawText = '';
-      try {
-        page = doc.loadPage(i);
-        st = page.toStructuredText('preserve-whitespace');
-        rawText = st.asText().normalize('NFC');
-      } finally {
-        st?.destroy();
-        page?.destroy();
-      }
-
-      assertNoAbnormalControlCharacters(rawText, `PDF page ${i + 1}`);
-
-      const cleaned = normalizeText(rawText);
-      if (!cleaned) continue;
-
-      totalChars += cleaned.length;
-      if (totalChars > MAX_EXTRACTED_CHARS) {
-        throw new Error('Extracted PDF text exceeds maximum processing character limit.');
-      }
-
-      pages.push({
-        pageNumber: i + 1,
-        text: cleaned,
-      });
-    }
-
-    const combinedText = pages.map((p) => p.text).join('\n\n').trim();
-    if (combinedText.length < 8) {
-      throw new Error(
-        'PDF contains no extractable text (scanned/image-only PDFs require OCR before indexing).',
-      );
-    }
-
-    return {
-      totalPages,
-      pages,
-      combinedTextWithPageBreaks: pages.map((p) => p.text).join('\n\f\n'),
-      previewText: combinedText.slice(0, 420),
-    };
-  } finally {
-    doc?.destroy();
   }
 }
 
@@ -251,6 +200,9 @@ export async function inspectDocxZipBeforeExtract(
     }
 
     const entryName = buffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+    if (entryName.includes('..') || entryName.startsWith('/')) {
+      throw new Error('Rejected DOCX file: unsafe path traversal ZIP entry detected.');
+    }
     if (entryName === 'word/document.xml') {
       hasWordDocumentXml = true;
     }
@@ -311,22 +263,144 @@ export async function inspectDocxZipBeforeExtract(
   };
 }
 
+function resolveDocumentWorkerScriptPath(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'server/services/documentWorker.mjs'),
+    path.resolve(process.cwd(), 'dist-server/documentWorker.mjs'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+class BoundedDocumentWorkerRunner {
+  private activeCount = 0;
+  private readonly waitQueue: Array<() => void> = [];
+  private readonly activeWorkers = new Set<Worker>();
+  private readonly maxConcurrent: number;
+
+  constructor(maxConcurrent = DEFAULT_MAX_CONCURRENT_WORKERS) {
+    this.maxConcurrent = Math.max(1, maxConcurrent);
+  }
+
+  private acquireSlot(): Promise<void> {
+    if (this.activeCount < this.maxConcurrent) {
+      this.activeCount += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.waitQueue.push(() => {
+        this.activeCount += 1;
+        resolve();
+      });
+    });
+  }
+
+  private releaseSlot(): void {
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    const next = this.waitQueue.shift();
+    if (next) next();
+  }
+
+  async runTask<T>(
+    task: 'pdf' | 'docx',
+    buffer: Buffer,
+    options: PdfExtractionOptions | DocxExtractionOptions = {},
+  ): Promise<T> {
+    await this.acquireSlot();
+    const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS);
+    const workerPath = resolveDocumentWorkerScriptPath();
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const copiedBytes = new Uint8Array(buffer);
+      const worker = new Worker(workerPath, {
+        workerData: {
+          task,
+          bytes: copiedBytes,
+          options,
+        },
+        resourceLimits: {
+          maxOldGenerationSizeMb: 256,
+          maxYoungGenerationSizeMb: 64,
+        },
+      });
+      this.activeWorkers.add(worker);
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.activeWorkers.delete(worker);
+        this.releaseSlot();
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        void worker.terminate();
+        fail(new Error(`${task.toUpperCase()} extraction worker timed out after ${timeoutMs}ms and was terminated.`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      worker.on('message', (msg: { ok: boolean; result?: T; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (msg.ok) {
+          resolve(msg.result as T);
+        } else {
+          reject(new Error(msg.error || `${task.toUpperCase()} text extraction failed.`));
+        }
+      });
+
+      worker.on('error', (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
+
+      worker.on('exit', (code) => {
+        if (!settled && code !== 0) {
+          fail(new Error(`${task.toUpperCase()} extraction worker terminated unexpectedly (exit code ${code}).`));
+        }
+      });
+    });
+  }
+
+  async shutdown(): Promise<void> {
+    const terminations = Array.from(this.activeWorkers).map((w) => w.terminate().catch(() => 0));
+    this.activeWorkers.clear();
+    await Promise.all(terminations);
+  }
+}
+
+const sharedWorkerRunner = new BoundedDocumentWorkerRunner();
+
+export async function shutdownDocumentWorkers(): Promise<void> {
+  await sharedWorkerRunner.shutdown();
+}
+
+export async function extractPdfPages(
+  buffer: Buffer,
+  options: PdfExtractionOptions = {},
+): Promise<PdfExtractionResult> {
+  if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+    throw new Error('Invalid PDF file: missing %PDF- header signature.');
+  }
+  return sharedWorkerRunner.runTask<PdfExtractionResult>('pdf', buffer, options);
+}
+
 export async function extractDocxText(
   buffer: Buffer,
   options: DocxExtractionOptions = {},
 ): Promise<string> {
-  await inspectDocxZipBeforeExtract(buffer, options);
-
-  const result = await mammoth.extractRawText({ buffer });
-  const rawText = (result.value ?? '').normalize('NFC');
-  assertNoAbnormalControlCharacters(rawText, 'DOCX');
-
-  const normalized = normalizeText(rawText);
-  if (normalized.length > MAX_EXTRACTED_CHARS) {
-    throw new Error('Extracted DOCX text exceeds maximum processing character limit.');
+  if (!buffer || buffer.length < 22 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+    throw new Error('Invalid DOCX file: missing ZIP/OOXML container signature.');
   }
-  if (normalized.length < 8) {
-    throw new Error('DOCX file contains no extractable text (minimum 8 characters required).');
-  }
-  return normalized;
+  return sharedWorkerRunner.runTask<string>('docx', buffer, options);
 }

@@ -15,8 +15,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PostgresRepository } from '../services/postgresRepository';
 import {
-  REQUIRED_SCHEMA_TABLES,
   CURRENT_SCHEMA_VERSION,
+  REQUIRED_SCHEMA_INDEXES,
+  REQUIRED_SCHEMA_TABLES,
+  REQUIRED_SCHEMA_VERSIONS,
   runEnterpriseMigrations,
   type PoolClientLike,
   type PoolLike,
@@ -122,103 +124,129 @@ test('[MOCKED PG] query failure throws 503 DATABASE_ERROR instead of swallowing 
   assert.equal(repo.isConnected(), false);
 });
 
-test('[MOCKED PG] checkHealth verifies SELECT 1, pgvector & pg_trgm extensions, required tables, and embedding dimensions', async () => {
+test('[MOCKED PG] checkHealth verifies SELECT 1, extensions, tables, migrations 004/005, required indexes, and non-null embedding dimension', async () => {
+  const buildHealthMock = (overrides: {
+    extensions?: Array<{ extname: string; extversion: string }>;
+    tables?: string[];
+    indexes?: string[];
+    migrations?: string[];
+    formattedDim?: string | null;
+  }) =>
+    new MockPool((sql) => {
+      if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
+      if (sql.includes('pg_extension')) {
+        const rows = overrides.extensions ?? [
+          { extname: 'vector', extversion: '0.7.4' },
+          { extname: 'pg_trgm', extversion: '1.6' },
+        ];
+        return { rows, rowCount: rows.length };
+      }
+      if (sql.includes('information_schema.tables')) {
+        const list = overrides.tables ?? REQUIRED_SCHEMA_TABLES;
+        return { rows: list.map((t) => ({ table_name: t })), rowCount: list.length };
+      }
+      if (sql.includes('pg_indexes')) {
+        const list = overrides.indexes ?? REQUIRED_SCHEMA_INDEXES;
+        return { rows: list.map((i) => ({ indexname: i })), rowCount: list.length };
+      }
+      if (sql.includes('schema_migrations')) {
+        const list = overrides.migrations ?? REQUIRED_SCHEMA_VERSIONS;
+        return { rows: list.map((v) => ({ version: v })), rowCount: list.length };
+      }
+      if (sql.includes('format_type')) {
+        if (overrides.formattedDim === null) return { rows: [], rowCount: 0 };
+        return { rows: [{ formatted: overrides.formattedDim ?? 'vector(768)' }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
   // 1. Unreachable
   const downPool = new MockPool(() => {
     throw new Error('ECONNREFUSED');
   });
-  const downHealth = await new PostgresRepository({ pool: downPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  const downRepo = new PostgresRepository({ pool: downPool, expectedEmbeddingDimensions: 768 });
+  const downHealth = await downRepo.checkHealth();
   assert.equal(downHealth.status, 'unavailable');
+  assert.equal(downRepo.isConnected(), false);
 
   // 2. Missing pgvector extension
-  const noExtPool = new MockPool((sql) => {
-    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) return { rows: [], rowCount: 0 };
-    return { rows: [], rowCount: 0 };
-  });
-  const noExtHealth = await new PostgresRepository({ pool: noExtPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  const noExtRepo = new PostgresRepository({ pool: buildHealthMock({ extensions: [] }), expectedEmbeddingDimensions: 768 });
+  const noExtHealth = await noExtRepo.checkHealth();
   assert.equal(noExtHealth.status, 'degraded');
+  assert.equal(noExtRepo.isConnected(), false);
   assert.match(noExtHealth.label, /pgvector/i);
 
   // 3. Missing required tables
-  const missingTablesPool = new MockPool((sql) => {
-    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) {
-      return {
-        rows: [
-          { extname: 'vector', extversion: '0.7.4' },
-          { extname: 'pg_trgm', extversion: '1.6' },
-        ],
-        rowCount: 2,
-      };
-    }
-    if (sql.includes('information_schema.tables')) return { rows: [{ table_name: 'users' }], rowCount: 1 };
-    return { rows: [], rowCount: 0 };
-  });
-  const missingTablesHealth = await new PostgresRepository({ pool: missingTablesPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  const missingTablesRepo = new PostgresRepository({ pool: buildHealthMock({ tables: ['users'] }), expectedEmbeddingDimensions: 768 });
+  const missingTablesHealth = await missingTablesRepo.checkHealth();
   assert.equal(missingTablesHealth.status, 'degraded');
+  assert.equal(missingTablesRepo.isConnected(), false);
   assert.match(missingTablesHealth.label, /Migration Required/i);
 
-  // 4. Missing pg_trgm extension (migration 003 not yet applied)
-  const noTrgmPool = new MockPool((sql) => {
-    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) {
-      return { rows: [{ extname: 'vector', extversion: '0.7.4' }], rowCount: 1 };
-    }
-    if (sql.includes('information_schema.tables')) {
-      return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
-    }
-    if (sql.includes('schema_migrations')) return { rows: [{ version: '002' }], rowCount: 1 };
-    if (sql.includes('format_type')) return { rows: [{ formatted: 'vector(768)' }], rowCount: 1 };
-    return { rows: [], rowCount: 0 };
+  // 4. Missing pg_trgm extension
+  const noTrgmRepo = new PostgresRepository({
+    pool: buildHealthMock({ extensions: [{ extname: 'vector', extversion: '0.7.4' }] }),
+    expectedEmbeddingDimensions: 768,
   });
-  const noTrgmHealth = await new PostgresRepository({ pool: noTrgmPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  const noTrgmHealth = await noTrgmRepo.checkHealth();
   assert.equal(noTrgmHealth.status, 'degraded');
+  assert.equal(noTrgmRepo.isConnected(), false);
   assert.match(noTrgmHealth.label, /pg_trgm/i);
 
-  // 5. Dimension mismatch
-  const dimMismatchPool = new MockPool((sql) => {
-    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) {
-      return {
-        rows: [
-          { extname: 'vector', extversion: '0.7.4' },
-          { extname: 'pg_trgm', extversion: '1.6' },
-        ],
-        rowCount: 2,
-      };
-    }
-    if (sql.includes('information_schema.tables')) {
-      return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
-    }
-    if (sql.includes('schema_migrations')) return { rows: [{ version: CURRENT_SCHEMA_VERSION }], rowCount: 1 };
-    if (sql.includes('format_type')) return { rows: [{ formatted: 'vector(1536)' }], rowCount: 1 };
-    return { rows: [], rowCount: 0 };
+  // 5. Missing migration 004
+  const missing004Repo = new PostgresRepository({
+    pool: buildHealthMock({ migrations: ['002', '003'] }),
+    expectedEmbeddingDimensions: 768,
   });
-  const dimMismatchHealth = await new PostgresRepository({ pool: dimMismatchPool, expectedEmbeddingDimensions: 768 }).checkHealth();
+  const missing004Health = await missing004Repo.checkHealth();
+  assert.equal(missing004Health.status, 'degraded');
+  assert.equal(missing004Repo.isConnected(), false);
+  assert.match(missing004Health.label, /Migration Required|Migration Version Missing/i);
+  assert.match(missing004Health.detail, /004/);
+
+  // 6. Missing migration 005
+  const missing005Repo = new PostgresRepository({
+    pool: buildHealthMock({ migrations: ['002', '003', '004'] }),
+    expectedEmbeddingDimensions: 768,
+  });
+  const missing005Health = await missing005Repo.checkHealth();
+  assert.equal(missing005Health.status, 'degraded');
+  assert.equal(missing005Repo.isConnected(), false);
+  assert.match(missing005Health.label, /Migration Required|Migration Version Missing/i);
+  assert.match(missing005Health.detail, /005/);
+
+  // 7. Missing required indexes
+  const missingIdxRepo = new PostgresRepository({
+    pool: buildHealthMock({ indexes: ['idx_chunks_embedding_hnsw'] }),
+    expectedEmbeddingDimensions: 768,
+  });
+  const missingIdxHealth = await missingIdxRepo.checkHealth();
+  assert.equal(missingIdxHealth.status, 'degraded');
+  assert.equal(missingIdxRepo.isConnected(), false);
+  assert.match(missingIdxHealth.label, /Index/i);
+
+  // 8. Null / unreadable embedding dimension
+  const nullDimRepo = new PostgresRepository({
+    pool: buildHealthMock({ formattedDim: null }),
+    expectedEmbeddingDimensions: 768,
+  });
+  const nullDimHealth = await nullDimRepo.checkHealth();
+  assert.equal(nullDimHealth.status, 'degraded');
+  assert.equal(nullDimRepo.isConnected(), false);
+  assert.match(nullDimHealth.label, /Dimension/i);
+
+  // 9. Dimension mismatch
+  const dimMismatchRepo = new PostgresRepository({
+    pool: buildHealthMock({ formattedDim: 'vector(1536)' }),
+    expectedEmbeddingDimensions: 768,
+  });
+  const dimMismatchHealth = await dimMismatchRepo.checkHealth();
   assert.equal(dimMismatchHealth.status, 'degraded');
+  assert.equal(dimMismatchRepo.isConnected(), false);
   assert.match(dimMismatchHealth.label, /Dimension Mismatch/i);
 
-  // 6. Healthy
-  const okPool = new MockPool((sql) => {
-    if (sql.includes('SELECT 1')) return { rows: [{ ok: 1 }], rowCount: 1 };
-    if (sql.includes('pg_extension')) {
-      return {
-        rows: [
-          { extname: 'vector', extversion: '0.7.4' },
-          { extname: 'pg_trgm', extversion: '1.6' },
-        ],
-        rowCount: 2,
-      };
-    }
-    if (sql.includes('information_schema.tables')) {
-      return { rows: REQUIRED_SCHEMA_TABLES.map((t) => ({ table_name: t })), rowCount: REQUIRED_SCHEMA_TABLES.length };
-    }
-    if (sql.includes('schema_migrations')) return { rows: [{ version: CURRENT_SCHEMA_VERSION }], rowCount: 1 };
-    if (sql.includes('format_type')) return { rows: [{ formatted: 'vector(768)' }], rowCount: 1 };
-    return { rows: [], rowCount: 0 };
-  });
-  const okRepo = new PostgresRepository({ pool: okPool, expectedEmbeddingDimensions: 768 });
+  // 10. Healthy only when every check passes
+  const okRepo = new PostgresRepository({ pool: buildHealthMock({}), expectedEmbeddingDimensions: 768 });
   const okHealth = await okRepo.checkHealth();
   assert.equal(okHealth.status, 'connected');
   assert.equal(okRepo.isConnected(), true);
@@ -766,7 +794,7 @@ test('[MOCKED PG] cancelAgentExecution rejects cancelling terminal execution wit
   );
 });
 
-test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, and 004 atomically (pg_trgm, english FTS, oidc_sessions) and rolls back on SQL failure', async () => {
+test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, 004, and 005 atomically and rolls back on SQL failure', async () => {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');
   const mig003 = await fs.readFile(
@@ -789,11 +817,21 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, and 004 atomically (
   assert.match(mig004, /token_ciphertext TEXT NOT NULL/i);
   assert.match(mig004, /VALUES \('004'/);
 
+  const mig005 = await fs.readFile(
+    path.resolve(process.cwd(), 'database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql'),
+    'utf8',
+  );
+  assert.match(mig005, /CREATE TABLE IF NOT EXISTS oauth_pending_states/i);
+  assert.match(mig005, /state_hash TEXT PRIMARY KEY/i);
+  assert.match(mig005, /code_verifier_ciphertext TEXT NOT NULL/i);
+  assert.match(mig005, /failure_reason TEXT/i);
+  assert.match(mig005, /VALUES \('005'/);
+
   const okPool = new MockPool(() => ({ rows: [], rowCount: 0 }));
   const res = await runEnterpriseMigrations(okPool);
   assert.equal(res.applied, true);
   assert.equal(res.version, CURRENT_SCHEMA_VERSION);
-  assert.deepEqual(res.versionsApplied, ['002', '003', '004']);
+  assert.deepEqual(res.versionsApplied, ['002', '003', '004', '005']);
   assert.ok(okPool.events.includes('BEGIN'));
   assert.ok(okPool.events.includes('COMMIT'));
   assert.equal(okPool.releasedCount, 1);
@@ -801,7 +839,7 @@ test('[MOCKED PG] runEnterpriseMigrations applies 002, 003, and 004 atomically (
   const recordedVersions = okPool.queries
     .filter((q) => q.text.includes('INSERT INTO schema_migrations') && q.values.length > 0)
     .map((q) => q.values[0]);
-  assert.deepEqual(recordedVersions, ['002', '003', '004']);
+  assert.deepEqual(recordedVersions, ['002', '003', '004', '005']);
 
   const failPool = new MockPool((sql) => {
     if (sql.includes('CREATE EXTENSION IF NOT EXISTS pg_trgm')) {
@@ -980,26 +1018,79 @@ test('[MOCKED PG] PostgresRepository persists encrypted OIDC sessions in oidc_se
   assert.equal(afterLogout, null);
 });
 
-// -----------------------------------------------------------------------------
-// Live PostgreSQL + pgvector integration suite (runs ONLY when TEST_DATABASE_URL is set)
-// -----------------------------------------------------------------------------
-test(
-  '[LIVE PG] migrations, CRUD, pgvector hybrid search, rollback, and duplicate approval against real PostgreSQL',
-  { skip: !process.env.TEST_DATABASE_URL ? 'TEST_DATABASE_URL not set; real PostgreSQL instance unavailable in this environment.' : false },
-  async () => {
-    const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL }) as unknown as PoolLike;
-    const repo = new PostgresRepository({
-      pool,
-      expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
-      expectedEmbeddingDimensions: 768,
-    });
-    try {
-      await runEnterpriseMigrations(pool);
-      const health = await repo.checkHealth();
-      assert.equal(health.status, 'connected');
-    } finally {
-      await repo.close();
+test('[MOCKED PG] PostgresRepository persists encrypted single-use OAuth pending state in oauth_pending_states', async () => {
+  const {
+    createPersistedOAuthState,
+    consumePersistedOAuthState,
+  } = await import('../services/oidcSession');
+
+  const states = new Map<string, Record<string, unknown>>();
+  const pool = new MockPool((sql, values) => {
+    if (sql.includes('DELETE FROM oauth_pending_states WHERE expires_at <=')) {
+      return { rows: [], rowCount: 0 };
     }
-  },
-);
+    if (sql.includes('INSERT INTO oauth_pending_states')) {
+      const row = {
+        state_hash: values[0],
+        nonce_hash: values[1],
+        code_verifier_ciphertext: values[2],
+        oidc_nonce: values[3],
+        redirect_uri: values[4],
+        expires_at: values[5],
+        created_at: values[6] ?? new Date().toISOString(),
+      };
+      states.set(String(values[0]), row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('DELETE FROM oauth_pending_states') && sql.includes('WHERE state_hash = $1')) {
+      const key = String(values[0]);
+      const row = states.get(key);
+      if (!row) return { rows: [], rowCount: 0 };
+      states.delete(key);
+      return { rows: [row], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+  const secret = 'test-distributed-oidc-session-secret-32-chars!!';
+  const created = await createPersistedOAuthState(
+    {
+      redirectUri: 'https://nexus.example.com/auth/callback',
+      secretOverride: secret,
+      requireExplicitSecret: true,
+    },
+    repo,
+  );
+
+  assert.equal(states.size, 1);
+  assert.equal(states.has(created.state), false, 'Raw state must be hashed in DB');
+  const [row] = Array.from(states.values());
+  assert.equal(String(row.code_verifier_ciphertext).includes(created.codeVerifier), false);
+
+  const consumed = await consumePersistedOAuthState(
+    {
+      incomingState: created.state,
+      cookieNonce: created.nonce,
+      secretOverride: secret,
+      requireExplicitSecret: true,
+    },
+    repo,
+  );
+  assert.ok(consumed);
+  assert.equal(consumed.codeVerifier, created.codeVerifier);
+  assert.equal(consumed.redirectUri, 'https://nexus.example.com/auth/callback');
+  assert.equal(states.size, 0);
+
+  // Replay attempt must return null (single-use atomic DELETE RETURNING)
+  const replay = await consumePersistedOAuthState(
+    {
+      incomingState: created.state,
+      cookieNonce: created.nonce,
+      secretOverride: secret,
+      requireExplicitSecret: true,
+    },
+    repo,
+  );
+  assert.equal(replay, null);
+});

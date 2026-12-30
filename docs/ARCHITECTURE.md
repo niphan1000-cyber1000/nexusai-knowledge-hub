@@ -1,67 +1,51 @@
-# NexusAI Knowledge Hub — Architecture & Readiness
+# NexusAI Knowledge Hub — Architecture & Verification Matrix
 
 ## System Overview
 
 ```mermaid
 flowchart LR
-  UI[React + TypeScript + Vite SPA] -->|REST JSON| API[Express App Factory: server/app.ts]
-  API --> AUTH[Auth Middleware: DEMO Identity vs OIDC/Entra ID RS*/ES* JWKS]
-  AUTH --> AUTHZ[Dual KB + Document Authorization & RBAC: server/core/security.ts]
+  UI[React + TypeScript + Vite SPA] -->|REST JSON / SSE| API[Express App Factory: server/app.ts]
+  API --> AUTH[Auth Middleware: DEMO Identity vs OIDC/Entra ID RS*/ES* JWKS + PostgreSQL Sessions]
+  AUTH --> AUTHZ[Dual KB + Document Authorization & Per-Message Evidence Reauthorization]
   AUTHZ --> RET[CentralizedRetrievalService]
   RET --> REPO[(KnowledgeRepository: DemoRepository / PostgresRepository)]
-  REPO --> PG[(PostgreSQL + pgvector HNSW + FTS GIN)]
-  AUTHZ --> ING[Strict Upload Validation & Atomic Ingestion Pipeline]
+  REPO --> PG[(PostgreSQL + pgvector HNSW + pg_trgm + FTS GIN)]
+  AUTHZ --> ING[Upload Security + worker_threads MuPDF/mammoth Extractor]
   ING --> REPO
-  AUTHZ --> AG[Bounded AI Agent Orchestrator + Atomic Approval State Machine]
+  AUTHZ --> AG[Bounded Agent Lifecycle Coordinator + AbortController + Atomic Approvals]
   AG --> RET
-  RET --> GEM[Server-Side @google/genai Client]
-  API --> OBS[Sanitized Traces & Audit Log]
+  RET --> GEM[Server-Side @google/genai SDK + Explicit Model Allowlist & Usage Accounting]
+  API --> OBS[Sanitized Traces, Governance Findings & Audit Log]
 ```
 
-## Implemented vs Mocked vs Pending Live Verification
+## Verification Matrix (Implemented / Simulated / Mock-Tested / Live-Verified / Unsupported / Blockers)
 
-| Capability | Status | Verification Scope & Limitations |
+| Capability | Classification | Evidence & Exact Verification Scope |
 | --- | --- | --- |
-| 10-page Dark Enterprise UI & `HashRouter` | **Implemented** | Existing UI preserved; Settings Application Mode selector locked (`disabled`) with immutable runtime notice |
-| Immutable Runtime Mode (`DEMO` / `LIVE`) | **Implemented & Tested** | `Object.freeze` config; `PUT /api/settings` rejects mode changes with `403 RUNTIME_MODE_IMMUTABLE` |
-| Express REST API + Zod validation + Rate limit | **Implemented & Tested** | Verified via real HTTP tests in `server/tests/integration.test.ts` |
-| Dual KB + Document Authorization & RBAC | **Implemented & Tested** | Enforced in both API routes and PostgreSQL SQL (`c.*` AND `kb.*`), preventing policy bypass and count leakage |
-| Configurable OIDC / Microsoft Entra ID `AuthProvider` | **Implemented (Locally Verified with Ephemeral RSA Key)** | `OidcJwtAuthProvider` verifies RS*/ES* JWKS signatures, `iss`, `aud`, `exp`, `nbf`, `sub`, rejects `alg: none`/`HS*`, maps trusted server-side roles (default `Department User`). **Pending live IdP tenant test.** |
-| `PostgresRepository` (`node-postgres` + `pgvector`) | **Implemented (Mocked Driver Tested)** | Full async CRUD for 15 tables, parameterized SQL, explicit transactions, `is_demo_data = FALSE` isolation, real `<=>` cosine + `ts_rank_cd`/`plainto_tsquery` hybrid SQL, HNSW index, conditional atomic approvals. **No live PostgreSQL server in this build container — pending live DB test via `TEST_DATABASE_URL`.** |
-| Database Migrations (`002_full_enterprise_schema.sql`) | **Implemented (Mocked Runner Tested)** | Canonical fresh-DB schema with `TEXT` PKs, `vector(768)`, HNSW cosine index, GIN `tsv`, rollback `.down.sql`, and `schema_migrations` tracking |
-| Honest DB Readiness Checks | **Implemented & Tested** | Executes `SELECT 1`, checks `pg_extension` (`vector`), required tables, migration `002`, and `vector(N)` dimension compatibility |
-| Agent Approval State Machine | **Implemented & Tested** | Atomic conditional `UPDATE` prevents duplicate approvals (`409 APPROVAL_ALREADY_DECIDED`), post-cancel approvals, and terminal cancellations |
-| Strict Server-Side Upload Validation | **Implemented & Tested** | Measures real UTF-8 `Buffer.byteLength`, enforces MIME `contentType` allowlist, rejects null bytes, and rejects binary `.pdf`/`.docx` |
-| Centralized RAG Retrieval & Model Compatibility | **Implemented & Tested** | Shared across Assistant, Search, Agents, and Evaluation; enforces `embedding_model` + `embedding_dimensions`; reports honest `retrievalBackend` (`postgres-pgvector-hybrid`, `postgres-pgvector-cosine`, `postgres-fts-lexical`, `in-memory-demo`, etc.) |
-| Binary `.pdf` / `.docx` Extraction | **Not Implemented** | Honestly rejected with `Failed` status and explanation |
-| Backup, Retention & Compliance Certification | **Operational / Advisory Only** | Requires customer-managed PG backups/PITR, retention policies, SIEM export, and formal compliance audits |
+| 10-page Dark Enterprise UI & `HashRouter` | **Implemented & Browser-Tested** | Preserved existing UI; Settings runtime mode toggle locked (`disabled`). Verified in headless Chromium via `playwright-cli` and CI E2E suite (`npm run test:e2e`). |
+| Immutable Runtime Mode (`DEMO` / `LIVE`) | **Implemented & Unit/HTTP-Tested** | `Object.freeze` server config; `PUT /api/settings` rejects mode mutation with `403 RUNTIME_MODE_IMMUTABLE`. |
+| Dual KB + Document Authorization & History Reauthorization | **Implemented & Unit/HTTP-Tested** | Reauthorizes retrieved evidence citations against current KB + Document permissions before conversation list, message detail, export, prompt formatting, and follow-up rewriting (`[Redacted: ...]`). Tested across all 7 revocation/escalation/deletion regressions. |
+| Agent Execution Lifecycle (`Pending` -> `Running` -> `Waiting`/`Completed`/`Cancelled`/`Failed`) | **Implemented & Unit/HTTP-Tested** | Persists `Pending`, transitions to `Running` before retrieval/LLM calls, saves incremental steps, enforces `maxSteps` and concurrency limits (`429`), propagates `AbortController` across retrieval & Gemini, blocks `Cancelled` -> `Completed`, and persists sanitized `failureReason`. |
+| OIDC / Entra ID JWT Verification & Distributed State | **Implemented & Mock/Restart-Tested** | Verifies RS*/ES* JWKS signatures, `iss`, `aud`, `exp`, `nbf`, `sub`, PKCE + `nonce`, fixed trusted HTTPS `APP_URL` in production `LIVE` SSO, `OIDC_SESSION_SECRET` >= 32 chars, encrypted `oidc_sessions`, single-use PostgreSQL `oauth_pending_states`, and atomic replay protection across restarts. Caches JWKS for 10 min and refreshes once on unknown `kid` rotation; **not yet exercised against a live enterprise IdP tenant.** |
+| PostgreSQL + `pgvector` + `pg_trgm` Repository & Migrations (`002`–`005`) | **Implemented & Mock-Tested (CI Live Job Ready)** | 17 schema tables, `vector(768)` HNSW cosine index, `pg_trgm` GIN Thai substring + English FTS, dual KB+Document SQL authorization, strict `is_demo_data = FALSE` filtering, and fail-closed readiness checks (`004`+`005`, `pg_indexes`, non-null `vector(N)`, `vector`, `pg_trgm`). **Sandbox has no PostgreSQL daemon; CI runs `pgvector/pgvector:pg16` with `REQUIRE_LIVE_PG_TESTS=true`.** |
+| Server-Side `@google/genai` Generation & Embeddings | **Implemented & Mock-Tested** | Configurable `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL`, explicit `400 UNSUPPORTED_MODEL` rejection (no silent fallback), bounded retries + timeouts, `AbortSignal`, credential scrubbing, and provider `usageType` separation (`actual-recorded` vs `estimated`). **Sandbox has no live Gemini API call.** |
+| PDF & DOCX Upload Security (`worker_threads`) | **Implemented & Unit/HTTP-Tested** | Enforces MIME/extension match, file size cap, ZIP Central Directory & streaming inflate budget inspection (pre-`mammoth`), ZIP path-traversal rejection, and MuPDF 1-based PDF extraction + Thai Unicode / control-character (`U+FFFD` / `U+F700`–`U+F71F`) rejection inside bounded `worker_threads` (256 MB heap, wall-clock timeout termination). |
+| Scanned / Image-Only PDF OCR | **Unsupported** | Scanned PDFs with no embedded text stream fail closed cleanly with `processingStatus: 'Failed'`. No OCR engine is integrated. |
+| Automated CI / Docker Packaging | **Implemented (Docker Engine Absent in Sandbox)** | Multi-stage non-root `Dockerfile`, `.dockerignore`, graceful shutdown, and 4 GitHub Actions jobs (`verify`, `postgres-integration`, `browser-e2e`, `security-and-docker`). |
 
-## PostgreSQL + pgvector Setup & Dimension Alignment
-1. Apply `database/migrations/002_full_enterprise_schema.sql` to a PostgreSQL 15+ database with `pgvector` installed. (Do **not** run legacy `001_init_pgvector.sql` on a fresh database — `002` supersedes it using `TEXT` primary keys compatible with app IDs.)
-2. Keep `EMBEDDING_DIMENSIONS` (default `768`) strictly equal to the `embedding vector(N)` column definition and the Gemini `outputDimensionality` parameter. Health checks mark the database `degraded` if the column dimension does not match `EMBEDDING_DIMENSIONS`.
-3. `PostgresRepository` enforces `is_demo_data = FALSE` on every query so DEMO data can never leak into LIVE reads, counts, or vector search results.
+## JWKS Key Rotation Behavior
 
-## OIDC / Microsoft Entra ID Configuration
-Configure these server-side environment variables in `LIVE` mode:
-- `OIDC_ISSUER` (exact issuer URL)
-- `OIDC_AUDIENCE` (expected API audience / App ID URI)
-- `OIDC_JWKS_URI` (HTTPS JWKS discovery endpoint)
-- `OIDC_ROLE_CLAIM` (claim key, default `roles`)
-- `OIDC_ROLE_MAPPINGS_JSON` (JSON array mapping trusted claim values to `UserRole`, `maxClassification`, and optional `allowedDepartments`)
+`OidcJwtAuthProvider` caches fetched JWKS keys in memory for 10 minutes (`jwksTtlMs`). When an incoming JWT specifies a `kid` not found in the current cached keyset, the provider forces one immediate out-of-band JWKS refresh (`fetchJwks(true)`) before rejecting the token with `401`. Duplicate email logins with a new `sub` always fail closed with `409 OIDC_EMAIL_CONFLICT` rather than linking accounts by email.
 
-Unmapped or unknown role claims are rejected with HTTP `401` (fail closed — no default role/department access is granted). Verified users are automatically provisioned/updated via `repository.upsertUser` so foreign keys succeed on first login. Any signature, algorithm (`alg: none`, `HS*`), issuer, audience, expiration, or `nbf` error fails closed (`401`).
+## PostgreSQL + `pgvector` Setup & Readiness Checks
 
-## Operational Considerations (Backups, Retention, Recovery)
-- **PostgreSQL Backups:** Enable automated daily snapshots and Point-in-Time Recovery (PITR) on managed PostgreSQL (e.g., Cloud SQL / RDS / Azure Database for PostgreSQL).
-- **Retention:** Define retention schedules for `audit_events`, `ai_traces`, and `conversations` before production go-live. Export `audit_events` to an immutable SIEM / log sink if regulatory retention applies.
-- **No Silent Fallback:** In `LIVE` mode, database outages return HTTP `503 DATABASE_UNAVAILABLE` / `DATABASE_ERROR`, and missing Gemini embeddings return `503`/`502` unless explicit lexical fallback is enabled by both server config and caller request.
-- **Multilingual / Thai Support:** Uses `Intl.Segmenter('th', { granularity: 'word' })` in `tokenize()`, preserves Unicode filenames in `sanitizeFileName()`, includes Thai prompt-injection rules, and configures PostgreSQL FTS with `'simple'` instead of `'english'`.
+1. Apply migrations `002` -> `003` -> `004` -> `005` in strict numerical order (`database/migrations/README.md`).
+2. Keep `EMBEDDING_DIMENSIONS` (default `768`) aligned with `document_chunks.embedding vector(N)`.
+3. `/api/health/ready` treats missing `vector`/`pg_trgm` extensions, missing tables, missing migration `004` or `005`, missing required indexes (`pg_indexes`), `null`/unreadable column dimension, or dimension mismatch as `degraded` (`503`).
 
-## Remaining Production Blockers & Optional Refactors
-Before declaring production readiness in a target environment, complete the following external checks:
-1. Run `database/migrations/002_full_enterprise_schema.sql` and `TEST_DATABASE_URL=... npm test` against a real PostgreSQL + `pgvector` server to validate live SQL, HNSW indexing, `'simple'` FTS ranking, transaction rollback, and concurrent duplicate-approval/self-approval locking.
-2. Validate `OidcJwtAuthProvider` + LIVE Bearer sign-in UI against a real Microsoft Entra ID / OIDC tenant (token issuance, key rotation via JWKS, claim mapping, and DB user upsert).
-3. Verify live `GEMINI_API_KEY` calls with per-item `gemini-embedding-2` (`outputDimensionality=768`) and `gemini-helium` in the target deployment region.
-4. Implement binary `.pdf`/`.docx` parsing if required for user uploads.
-5. Configure automated backups, log retention, TLS termination, `TRUST_PROXY`, CORS allowlist (`ALLOWED_ORIGINS`), and external SIEM/APM export.
-6. Optional non-blocking improvements: multi-turn chat history context, SQL-level pagination (replacing full-table reads for large corpora), Vite route-level code-splitting, and modularizing `server/app.ts`.
+## Remaining External Verification Blockers
+
+Before signing off for a production customer rollout:
+1. Observe the GitHub Actions `postgres-integration` and `security-and-docker` jobs pass against live `pgvector/pgvector:pg16` and Docker buildx (no Postgres or Docker daemon exists in this sandbox).
+2. Smoke-test `LIVE` mode against the customer OIDC/Entra ID tenant (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, `APP_URL=https://...`) including live JWKS key rotation and `GEMINI_API_KEY` generation/embedding quota.
+3. Configure external log shipping (`audit_events`), managed PostgreSQL automated backups/PITR, and retention purge schedules (`POST /api/retention/preview` & `/api/retention/purge`).

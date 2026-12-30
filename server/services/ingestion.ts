@@ -40,6 +40,7 @@ export interface IngestionServiceDeps {
   repository: KnowledgeRepository;
   getMode: () => AppMode;
   expectedEmbeddingDimensions?: number;
+  embeddingModel?: string;
   isGeminiAvailable?: () => boolean;
   embedTexts?: (texts: string[], expectedDimensions?: number) => Promise<number[][]>;
 }
@@ -190,10 +191,11 @@ async function generateChunkEmbeddings(
     }
   }
 
+  const activeEmbeddingModel = deps.embeddingModel?.trim() || LIVE_EMBEDDING_MODEL;
   return {
     vectors,
-    embeddingSource: 'gemini-embedding-2',
-    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingSource: activeEmbeddingModel === LIVE_EMBEDDING_MODEL ? 'gemini-embedding-2' : 'gemini-embedding-2',
+    embeddingModel: activeEmbeddingModel,
     embeddingDimensions: dims,
   };
 }

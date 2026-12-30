@@ -252,6 +252,7 @@ export interface ChatMessage {
   content: string;
   timestamp: string;
   citations?: Citation[];
+  evidenceRedacted?: boolean;
   retrievalDetails?: {
     mode: SearchMode;
     modeExecuted?: SearchMode;
@@ -268,6 +269,7 @@ export interface ChatMessage {
     securityFlags: string[];
     inputTokensEstimated: number;
     outputTokensEstimated: number;
+    usageType?: 'actual-recorded' | 'estimated' | 'demo-metric';
     estimatedCostUsd: number;
     isSimulatedResponse: boolean;
     pipelineStages: Array<{ name: string; durationMs: number; status: 'ok' | 'warn' | 'blocked' }>;
@@ -351,6 +353,7 @@ export interface AgentExecution {
   steps: AgentStepRecord[];
   citations: Citation[];
   finalOutput: string;
+  failureReason?: string;
   severityEstimate?: RiskLevel;
   pendingApproval?: AgentPendingApproval;
   isDemoData: boolean;

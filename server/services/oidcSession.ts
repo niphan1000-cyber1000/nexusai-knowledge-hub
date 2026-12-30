@@ -161,6 +161,28 @@ export interface OidcSessionStoreAdapter {
   touchOidcSessionRecord?(sessionIdHash: string, lastActiveAt: string): Promise<void>;
   deleteOidcSessionRecord?(sessionIdHash: string): Promise<void>;
   purgeExpiredOidcSessions?(idleCutoffIso: string): Promise<number>;
+  saveOAuthStateRecord?(record: {
+    stateHash: string;
+    nonceHash: string;
+    codeVerifierCiphertext: string;
+    oidcNonce: string;
+    redirectUri: string;
+    expiresAt: string;
+  }): Promise<void>;
+  consumeOAuthStateRecord?(stateHash: string): Promise<{
+    stateHash: string;
+    nonceHash: string;
+    codeVerifierCiphertext: string;
+    oidcNonce: string;
+    redirectUri: string;
+    expiresAt: string;
+  } | null>;
+  purgeExpiredOAuthStates?(nowIso?: string): Promise<number>;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
 }
 
 export function getRequestOrigin(req: Request): string {
@@ -174,7 +196,11 @@ export function getRequestOrigin(req: Request): string {
   return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
-export function getAppUrl(req?: Request): string {
+export function getAppUrl(req?: Request, configuredAppUrl?: string): string {
+  const explicit = configuredAppUrl?.trim();
+  if (explicit && explicit !== 'MY_APP_URL') {
+    return explicit.replace(/\/+$/, '');
+  }
   const envUrl = process.env['APP_URL']?.trim();
   if (envUrl && envUrl !== 'MY_APP_URL') {
     return envUrl.replace(/\/+$/, '');
@@ -183,6 +209,109 @@ export function getAppUrl(req?: Request): string {
     return getRequestOrigin(req);
   }
   return `http://localhost:${process.env['PORT'] || 3000}`;
+}
+
+export function validateOAuthRedirectUri(
+  redirectUri: string,
+  opts?: { appUrl?: string; nodeEnv?: string; callbackPath?: string },
+): boolean {
+  try {
+    const parsed = new URL(redirectUri);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    if (opts?.callbackPath && parsed.pathname !== opts.callbackPath) return false;
+    if (opts?.nodeEnv === 'production' && parsed.protocol !== 'https:') return false;
+    if (opts?.appUrl) {
+      const trustedOrigin = new URL(opts.appUrl).origin;
+      if (parsed.origin !== trustedOrigin) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTrustedRedirectUri(
+  req: Request,
+  callbackPath = '/auth/callback',
+  opts?: { appUrl?: string; mode?: string; nodeEnv?: string },
+): string {
+  const envAppUrl =
+    opts && 'appUrl' in opts
+      ? (opts.appUrl?.trim() || '')
+      : (process.env['APP_URL']?.trim() || '');
+  const hasConfiguredAppUrl = Boolean(envAppUrl && envAppUrl !== 'MY_APP_URL');
+
+  if (hasConfiguredAppUrl && envAppUrl) {
+    let parsedAppUrl: URL;
+    try {
+      parsedAppUrl = new URL(envAppUrl);
+    } catch {
+      const err = new Error('Configured APP_URL is malformed.') as Error & { code?: string; status?: number };
+      err.code = 'UNTRUSTED_REDIRECT_ORIGIN';
+      err.status = 500;
+      throw err;
+    }
+    if (opts?.nodeEnv === 'production' && parsedAppUrl.protocol !== 'https:') {
+      const err = new Error('Configured APP_URL must use HTTPS in production.') as Error & {
+        code?: string;
+        status?: number;
+      };
+      err.code = 'UNTRUSTED_REDIRECT_ORIGIN';
+      err.status = 500;
+      throw err;
+    }
+    return `${parsedAppUrl.origin}${callbackPath}`;
+  }
+
+  if (opts?.mode === 'LIVE' && opts?.nodeEnv === 'production') {
+    const err = new Error(
+      'Fixed trusted HTTPS APP_URL must be configured for OIDC redirect URI resolution in LIVE production deployments.',
+    ) as Error & { code?: string; status?: number };
+    err.code = 'UNTRUSTED_REDIRECT_ORIGIN';
+    err.status = 503;
+    throw err;
+  }
+
+  // Without explicit APP_URL (dev/test harnesses), reject any non-loopback or spoofed forwarded host in LIVE mode.
+  const forwardedHostHeader =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : undefined;
+  const rawHostHeader = req.headers.host?.trim();
+  if (forwardedHostHeader) {
+    let fwdHost = '';
+    try {
+      fwdHost = new URL(`http://${forwardedHostHeader}`).hostname;
+    } catch {
+      fwdHost = '';
+    }
+    if (!fwdHost || !isLoopbackHostname(fwdHost)) {
+      const err = new Error(
+        `Untrusted forwarded redirect host "${forwardedHostHeader}". Configure a fixed APP_URL.`,
+      ) as Error & { code?: string; status?: number };
+      err.code = 'UNTRUSTED_REDIRECT_ORIGIN';
+      err.status = 400;
+      throw err;
+    }
+  }
+  const effectiveOrigin = getRequestOrigin(req);
+  let effectiveHostname = '';
+  try {
+    effectiveHostname = new URL(effectiveOrigin).hostname;
+  } catch {
+    effectiveHostname = '';
+  }
+  if (opts?.mode === 'LIVE' && (!effectiveHostname || !isLoopbackHostname(effectiveHostname))) {
+    const err = new Error(
+      `Untrusted OAuth redirect host "${rawHostHeader || effectiveOrigin}". Set APP_URL to a trusted origin.`,
+    ) as Error & { code?: string; status?: number };
+    err.code = 'UNTRUSTED_REDIRECT_ORIGIN';
+    err.status = 400;
+    throw err;
+  }
+
+  return `${effectiveOrigin}${callbackPath}`;
 }
 
 export function getRedirectUri(req?: Request, callbackPath = '/auth/callback'): string {
@@ -289,7 +418,10 @@ export function createPkcePair(): { codeVerifier: string; codeChallenge: string 
   return { codeVerifier, codeChallenge };
 }
 
-export function createOAuthState(redirectUri: string): {
+export function createOAuthState(
+  redirectUri: string,
+  ttlMs = STATE_TTL_MS,
+): {
   state: string;
   nonce: string;
   codeVerifier: string;
@@ -315,7 +447,7 @@ export function createOAuthState(redirectUri: string): {
     codeVerifier,
     oidcNonce,
     redirectUri,
-    expiresAt: now + STATE_TTL_MS,
+    expiresAt: now + Math.max(100, ttlMs),
   });
   return { state, nonce, codeVerifier, codeChallenge, oidcNonce };
 }
@@ -336,6 +468,93 @@ export function consumeOAuthState(
     expectedBuf.length === actualBuf.length &&
     crypto.timingSafeEqual(expectedBuf, actualBuf);
   return valid ? entry : null;
+}
+
+export async function createPersistedOAuthState(
+  params: {
+    redirectUri: string;
+    secretOverride?: string;
+    requireExplicitSecret?: boolean;
+    ttlMs?: number;
+  },
+  store?: OidcSessionStoreAdapter,
+): Promise<{
+  state: string;
+  nonce: string;
+  codeVerifier: string;
+  codeChallenge: string;
+  oidcNonce: string;
+}> {
+  const ttlMs = Math.max(100, params.ttlMs ?? STATE_TTL_MS);
+  if (store?.saveOAuthStateRecord) {
+    const now = Date.now();
+    const state = crypto.randomBytes(32).toString('hex');
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const oidcNonce = crypto.randomBytes(24).toString('base64url');
+    const { codeVerifier, codeChallenge } = createPkcePair();
+    const codeVerifierCiphertext = encryptOidcToken(
+      codeVerifier,
+      params.secretOverride,
+      Boolean(params.requireExplicitSecret),
+    );
+
+    await store.purgeExpiredOAuthStates?.(new Date(now).toISOString()).catch(() => undefined);
+    await store.saveOAuthStateRecord({
+      stateHash: sha256Hex(state),
+      nonceHash: sha256Hex(nonce),
+      codeVerifierCiphertext,
+      oidcNonce,
+      redirectUri: params.redirectUri,
+      expiresAt: new Date(now + ttlMs).toISOString(),
+    });
+    return { state, nonce, codeVerifier, codeChallenge, oidcNonce };
+  }
+
+  resolveMasterSecret(params.secretOverride, Boolean(params.requireExplicitSecret));
+  return createOAuthState(params.redirectUri, ttlMs);
+}
+
+export async function consumePersistedOAuthState(
+  params: {
+    incomingState: string | undefined;
+    cookieNonce: string | undefined;
+    secretOverride?: string;
+    requireExplicitSecret?: boolean;
+  },
+  store?: OidcSessionStoreAdapter,
+): Promise<PendingOAuthState | null> {
+  if (!params.incomingState || !params.cookieNonce) return null;
+  if (store?.consumeOAuthStateRecord) {
+    const stateHash = sha256Hex(params.incomingState);
+    const record = await store.consumeOAuthStateRecord(stateHash);
+    if (!record) return null;
+    const expiresAtMs = Date.parse(record.expiresAt);
+    if (Number.isNaN(expiresAtMs) || expiresAtMs <= Date.now()) return null;
+
+    const expectedBuf = Buffer.from(record.nonceHash, 'utf8');
+    const actualBuf = Buffer.from(sha256Hex(params.cookieNonce), 'utf8');
+    const nonceValid =
+      expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+    if (!nonceValid) return null;
+
+    const codeVerifier = decryptOidcToken(
+      record.codeVerifierCiphertext,
+      params.secretOverride,
+      Boolean(params.requireExplicitSecret),
+    );
+    if (!codeVerifier) return null;
+
+    return {
+      nonceHash: record.nonceHash,
+      codeVerifier,
+      oidcNonce: record.oidcNonce,
+      redirectUri: record.redirectUri,
+      expiresAt: expiresAtMs,
+    };
+  }
+
+  resolveMasterSecret(params.secretOverride, Boolean(params.requireExplicitSecret));
+  return consumeOAuthState(params.incomingState, params.cookieNonce);
 }
 
 export function saveOidcSession(

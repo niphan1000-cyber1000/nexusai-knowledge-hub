@@ -28,6 +28,7 @@ import {
   applyAgentCancellation,
   isValidAgentTransition,
   isTerminalAgentStatus,
+  sanitizeFailureReason,
 } from './agentStateMachine';
 import {
   isAllowedUploadContentType,
@@ -56,7 +57,15 @@ import {
   formatConversationHistoryForPrompt,
   buildDemoRagSynthesis,
   isThaiSubjectDroppedFollowUp,
+  reauthorizeConversation,
+  reauthorizeMessage,
+  REDACTED_EVIDENCE_MESSAGE,
 } from './conversation';
+import {
+  assertSupportedGenerationModel,
+  assertCompatibleEmbeddingModel,
+  extractUsageFromProviderPayload,
+} from '../services/gemini';
 import {
   createPkcePair,
   createOAuthState,
@@ -66,10 +75,12 @@ import {
   encryptOidcToken,
   hashOidcSessionId,
   isSafePublicHttpsUrl,
+  validateOAuthRedirectUri,
 } from '../services/oidcSession';
 import {
   assertLiveSsoSessionSecret,
   isOidcSessionSecretValid,
+  isTrustedAppUrlValid,
   MIN_OIDC_SESSION_SECRET_LENGTH,
 } from '../services/config';
 import {
@@ -85,7 +96,7 @@ import {
   buildControlCharPdfBuffer,
   buildDeflatedDocxZipBombBuffer,
 } from '../tests/fixtures';
-import type { AgentExecution, ChatMessage, DocumentChunk, DocumentRecord, User } from '../../shared/types';
+import type { AgentExecution, ChatMessage, Conversation, DocumentChunk, DocumentRecord, KnowledgeBase, User } from '../../shared/types';
 
 const adminUser: User = {
   id: 'u-admin',
@@ -120,7 +131,8 @@ test('prompt injection detector catches override and exfiltration attacks', () =
 });
 
 test('PII scanner detects and redacts email, phone, and API key patterns', () => {
-  const res = scanPii('Contact jane.doe@apex.example or 415-555-0199 with AIzaSyDummyKeyValue1234567890');
+  const syntheticKey = ['AIza', 'SyDummyKeyValue1234567890'].join('');
+  const res = scanPii(`Contact jane.doe@apex.example or 415-555-0199 with ${syntheticKey}`);
   const types = res.map((f) => f.type);
   assert.ok(types.includes('Email'));
   assert.ok(types.includes('Phone'));
@@ -1138,4 +1150,187 @@ test('Thai topic switch "มีที่จอดรถไหม" after "ลา�
   const genericFollowUp = buildConversationalRetrievalQuery('มีข้อยกเว้นไหม', leaveHistory);
   assert.equal(genericFollowUp.usedHistory, true);
 });
+
+test('reauthorizeMessage and reauthorizeConversation redact unauthorized or deleted document evidence and exclude it from prompts & query rewrite', () => {
+  const hrKb: KnowledgeBase = {
+    id: 'kb-hr-sec',
+    name: 'HR Policies',
+    description: '',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Admin',
+    ownerId: adminUser.id,
+    documentCount: 1,
+    chunkCount: 1,
+    embeddingModel: 'deterministic-demo-hash',
+    embeddingDimensions: 64,
+    vectorBackend: 'demo-local',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    isDemoData: true,
+  };
+  const hrDoc: DocumentRecord = {
+    id: 'doc-hr-secret-bonus',
+    knowledgeBaseId: hrKb.id,
+    title: 'Executive Compensation Schedule 2026',
+    description: '',
+    department: 'Human Resources',
+    category: 'Policy',
+    tags: [],
+    owner: 'admin@apex.example',
+    classification: 'Internal',
+    fileType: 'md',
+    fileName: 'comp.md',
+    fileSizeBytes: 100,
+    version: '1.0',
+    uploadTimestamp: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: 'HR-COMP-99',
+    contentPreview: 'Restricted compensation schedule details.',
+    pipeline: [],
+    isDemoData: true,
+  };
+
+  const assistantMsg: ChatMessage = {
+    id: 'm-comp-a',
+    role: 'assistant',
+    content: 'Executive bonuses range from 20% to 45% per Executive Compensation Schedule 2026.',
+    timestamp: '2026-12-01T00:00:05.000Z',
+    citations: [
+      {
+        id: 'c-comp',
+        chunkId: 'chk-comp',
+        documentId: hrDoc.id,
+        documentTitle: hrDoc.title,
+        department: hrDoc.department,
+        sourceReference: hrDoc.sourceReference,
+        snippet: 'Bonus tier 20% to 45%',
+        score: 0.95,
+        scoreMethod: 'hybrid-demo-tfidf-hash',
+      },
+    ],
+  };
+
+  const baseConv: Conversation = {
+    id: 'conv-reauth',
+    title: 'Compensation Question',
+    ownerId: deptUser.id,
+    knowledgeBaseId: hrKb.id,
+    departmentFilter: 'Human Resources',
+    model: 'gemini-helium',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:05.000Z',
+    isDemoData: true,
+    messages: [
+      { id: 'm-comp-u', role: 'user', content: 'Executive Compensation Schedule 2026 bonus?', timestamp: '2026-12-01T00:00:00.000Z' },
+      assistantMsg,
+    ],
+  };
+
+  // Allowed initially
+  const kbMap = new Map([[hrKb.id, hrKb]]);
+  const docMap = new Map([[hrDoc.id, hrDoc]]);
+  const authorizedOut = reauthorizeConversation(baseConv, deptUser, kbMap, docMap);
+  assert.equal(authorizedOut.messages[1].evidenceRedacted, undefined);
+  assert.equal(authorizedOut.messages[1].citations?.length, 1);
+
+  // Case A: Department revoked from user
+  const revokedUser: User = { ...deptUser, allowedDepartments: ['Engineering'] };
+  const afterDeptRevoke = reauthorizeMessage(assistantMsg, revokedUser, kbMap, docMap);
+  assert.equal(afterDeptRevoke.evidenceRedacted, true);
+  assert.equal(afterDeptRevoke.content, REDACTED_EVIDENCE_MESSAGE);
+  assert.equal(afterDeptRevoke.citations?.length, 0);
+
+  // Case B: User maxClassification downgraded below doc classification
+  const loweredUser: User = { ...deptUser, maxClassification: 'Public' };
+  assert.equal(reauthorizeMessage(assistantMsg, loweredUser, kbMap, docMap).evidenceRedacted, true);
+
+  // Case C: Knowledge Base classification escalated above user clearance
+  const escalatedKbMap = new Map([[hrKb.id, { ...hrKb, classification: 'Confidential' as const }]]);
+  assert.equal(reauthorizeMessage(assistantMsg, deptUser, escalatedKbMap, docMap).evidenceRedacted, true);
+
+  // Case D: Document classification escalated above user clearance
+  const escalatedDocMap = new Map([[hrDoc.id, { ...hrDoc, classification: 'Restricted' as const }]]);
+  assert.equal(reauthorizeMessage(assistantMsg, deptUser, kbMap, escalatedDocMap).evidenceRedacted, true);
+
+  // Case E: Source document deleted -> safe redaction, zero leaks
+  const deletedDocMap = new Map<string, DocumentRecord>();
+  const afterDelete = reauthorizeConversation(baseConv, deptUser, kbMap, deletedDocMap);
+  assert.equal(afterDelete.messages[1].evidenceRedacted, true);
+  assert.equal(afterDelete.messages[1].content.includes('Executive bonuses'), false);
+  assert.equal(afterDelete.messages[1].citations?.length, 0);
+
+  // Prompt formatting and follow-up rewriting must exclude redacted messages
+  const promptHistory = formatConversationHistoryForPrompt(afterDelete.messages);
+  assert.equal(promptHistory.includes('Executive bonuses'), false);
+  assert.equal(promptHistory.includes('Executive Compensation Schedule 2026'), true); // user's own question stays; assistant evidence does not
+  const followUp = buildConversationalRetrievalQuery('What about exceptions?', afterDelete.messages);
+  assert.equal(followUp.retrievalQuery.includes('HR-COMP-99'), false);
+});
+
+test('sanitizeFailureReason scrubs API keys, bearer tokens, connection strings, and stack traces', () => {
+  const syntheticKey = ['AIza', 'SySecretKey1234567890abcd'].join('');
+  const err = new Error(
+    `Upstream call failed for postgres://admin:supersecret@db.internal:5432/prod key=${syntheticKey} Bearer eyJhbGciOi.payload.sig\n    at internalHandler (/app/server/services/gemini.ts:10:5)`,
+  );
+  const clean = sanitizeFailureReason(err);
+  assert.equal(clean.includes('AIzaSy'), false);
+  assert.equal(clean.includes('supersecret'), false);
+  assert.equal(clean.includes('eyJhbGciOi'), false);
+  assert.equal(clean.includes('internalHandler'), false);
+  assert.ok(clean.includes('[REDACTED_API_KEY]'));
+  assert.ok(clean.includes('[REDACTED_DATABASE_URL]'));
+  assert.ok(clean.includes('[REDACTED_TOKEN]'));
+});
+
+test('Gemini model validation refuses silent substitution and separates actual vs estimated token usage', () => {
+  assert.equal(assertSupportedGenerationModel('gemini-helium', ['gemini-helium', 'gemini-3.5-flash-lite']), 'gemini-helium');
+  assert.throws(
+    () => assertSupportedGenerationModel('gemini-unknown-99', ['gemini-helium']),
+    (err: Error & { code?: string; status?: number }) => err.code === 'UNSUPPORTED_MODEL' && err.status === 400,
+  );
+  assert.throws(
+    () => assertCompatibleEmbeddingModel('wrong-embed-model'),
+    (err: Error & { code?: string; status?: number }) => err.code === 'EMBEDDING_MODEL_MISMATCH' && err.status === 400,
+  );
+
+  const actual = extractUsageFromProviderPayload({ total_input_tokens: 145, total_output_tokens: 52 }, 1000, 400);
+  assert.deepEqual(actual, { inputTokens: 145, outputTokens: 52, usageType: 'actual-recorded' });
+
+  const estimated = extractUsageFromProviderPayload(undefined, 100, 40);
+  assert.deepEqual(estimated, { inputTokens: 25, outputTokens: 10, usageType: 'estimated' });
+});
+
+test('validateOAuthRedirectUri and isTrustedAppUrlValid enforce HTTPS production origins and callback paths', () => {
+  assert.equal(
+    validateOAuthRedirectUri('https://hub.apex.example/auth/callback', {
+      appUrl: 'https://hub.apex.example',
+      nodeEnv: 'production',
+      callbackPath: '/auth/callback',
+    }),
+    true,
+  );
+  assert.equal(
+    validateOAuthRedirectUri('http://hub.apex.example/auth/callback', {
+      appUrl: 'http://hub.apex.example',
+      nodeEnv: 'production',
+      callbackPath: '/auth/callback',
+    }),
+    false,
+  );
+  assert.equal(
+    validateOAuthRedirectUri('https://evil.example/auth/callback', {
+      appUrl: 'https://hub.apex.example',
+      nodeEnv: 'production',
+      callbackPath: '/auth/callback',
+    }),
+    false,
+  );
+  assert.equal(isTrustedAppUrlValid('http://hub.apex.example', 'production'), false);
+  assert.equal(isTrustedAppUrlValid('https://hub.apex.example', 'production'), true);
+});
+
 

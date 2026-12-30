@@ -46,6 +46,7 @@ import {
   type AuditLogQuery,
   type HybridDbSearchResult,
   type KnowledgeRepository,
+  type OAuthPendingStateRecord,
   type OidcSessionRecord,
   type RetentionPolicyDays,
   type RetentionPurgeResult,
@@ -239,6 +240,7 @@ function mapAgentExecutionRow(row: Record<string, unknown>): AgentExecution {
     steps: Array.isArray(row.steps) ? (row.steps as AgentExecution['steps']) : [],
     citations: Array.isArray(row.citations) ? (row.citations as Citation[]) : [],
     finalOutput: String(row.final_output ?? ''),
+    failureReason: row.failure_reason ? String(row.failure_reason) : undefined,
     severityEstimate: row.severity_estimate ? (row.severity_estimate as AgentExecution['severityEstimate']) : undefined,
     pendingApproval,
     isDemoData: Boolean(row.is_demo_data),
@@ -447,14 +449,6 @@ export class PostgresRepository implements KnowledgeRepository {
           detail: 'Connected to PostgreSQL, but CREATE EXTENSION vector has not been applied.',
         };
       }
-      if (schema.missingTables.length > 0) {
-        this.lastVerifiedConnected = false;
-        return {
-          status: 'degraded',
-          label: 'Schema Migration Required',
-          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply migrations 002, 003, and 004.`,
-        };
-      }
       if (!schema.pgtrgmInstalled) {
         this.lastVerifiedConnected = false;
         return {
@@ -463,10 +457,39 @@ export class PostgresRepository implements KnowledgeRepository {
           detail: 'Connected to PostgreSQL, but pg_trgm has not been installed. Apply 003_thai_pg_trgm_and_english_fts.sql to enable Thai search.',
         };
       }
-      if (
-        schema.embeddingColumnDimension !== null &&
-        schema.embeddingColumnDimension !== this.expectedEmbeddingDimensions
-      ) {
+      if (schema.missingTables.length > 0) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Schema Migration Required',
+          detail: `Missing required tables: ${schema.missingTables.slice(0, 5).join(', ')}${schema.missingTables.length > 5 ? '...' : ''}. Apply migrations 002 through 005.`,
+        };
+      }
+      if (!schema.migrationVersionPresent) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Migration Version Missing',
+          detail: `Missing required schema_migrations version(s): ${schema.missingMigrationVersions.join(', ')}. Apply migrations 002 through 005.`,
+        };
+      }
+      if (schema.missingIndexes.length > 0) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Required Indexes Missing',
+          detail: `Missing required database index(es): ${schema.missingIndexes.slice(0, 5).join(', ')}${schema.missingIndexes.length > 5 ? '...' : ''}.`,
+        };
+      }
+      if (schema.embeddingColumnDimension === null) {
+        this.lastVerifiedConnected = false;
+        return {
+          status: 'degraded',
+          label: 'Embedding Dimension Unreadable',
+          detail: `Unable to determine vector dimension for document_chunks.embedding; expected vector(${this.expectedEmbeddingDimensions}).`,
+        };
+      }
+      if (schema.embeddingColumnDimension !== this.expectedEmbeddingDimensions) {
         this.lastVerifiedConnected = false;
         return {
           status: 'degraded',
@@ -478,7 +501,7 @@ export class PostgresRepository implements KnowledgeRepository {
       return {
         status: 'connected',
         label: `PostgreSQL + pgvector ${schema.pgvectorVersion ?? ''}`.trim(),
-        detail: `Verified connectivity, pgvector extension, pg_trgm Thai search, schema v004, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
+        detail: `Verified connectivity, pgvector + pg_trgm extensions, required tables & indexes, migrations 004/005, and vector(${this.expectedEmbeddingDimensions}) compatibility.`,
       };
     } catch (err) {
       this.lastVerifiedConnected = false;
@@ -1431,11 +1454,11 @@ export class PostgresRepository implements KnowledgeRepository {
       `INSERT INTO agent_executions (
          id, agent_id, agent_name, owner_id, department, objective, target_document_id,
          status, mode, is_simulated, started_at, completed_at, duration_ms, steps_used,
-         max_steps, steps, citations, final_output, severity_estimate, pending_approval,
+         max_steps, steps, citations, final_output, failure_reason, severity_estimate, pending_approval,
          approval_decision, approval_decided_by, approval_decided_at, approval_decision_note,
          is_demo_data, updated_at
        ) VALUES (
-         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20::jsonb,$21,$22,$23,$24,FALSE,NOW()
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21::jsonb,$22,$23,$24,$25,FALSE,NOW()
        )
        ON CONFLICT (id) DO UPDATE SET
          status = EXCLUDED.status,
@@ -1445,12 +1468,15 @@ export class PostgresRepository implements KnowledgeRepository {
          steps = EXCLUDED.steps,
          citations = EXCLUDED.citations,
          final_output = EXCLUDED.final_output,
+         failure_reason = EXCLUDED.failure_reason,
+         severity_estimate = EXCLUDED.severity_estimate,
          pending_approval = EXCLUDED.pending_approval,
          approval_decision = COALESCE(agent_executions.approval_decision, EXCLUDED.approval_decision),
          approval_decided_by = COALESCE(agent_executions.approval_decided_by, EXCLUDED.approval_decided_by),
          approval_decided_at = COALESCE(agent_executions.approval_decided_at, EXCLUDED.approval_decided_at),
          approval_decision_note = COALESCE(agent_executions.approval_decision_note, EXCLUDED.approval_decision_note),
          updated_at = NOW()
+       WHERE agent_executions.status NOT IN ('Cancelled', 'Failed', 'Completed')
        RETURNING *`,
       [
         execution.id,
@@ -1471,6 +1497,7 @@ export class PostgresRepository implements KnowledgeRepository {
         JSON.stringify(execution.steps),
         JSON.stringify(execution.citations),
         execution.finalOutput,
+        execution.failureReason ?? null,
         execution.severityEstimate ?? null,
         execution.pendingApproval ? JSON.stringify(execution.pendingApproval) : null,
         execution.pendingApproval?.decision ?? null,
@@ -1479,7 +1506,14 @@ export class PostgresRepository implements KnowledgeRepository {
         execution.pendingApproval?.decisionNote ?? null,
       ],
     );
-    return mapAgentExecutionRow(res.rows[0]);
+    if (res.rows[0]) {
+      return mapAgentExecutionRow(res.rows[0]);
+    }
+    const existing = await this.getAgentExecutionById(execution.id);
+    if (existing) {
+      return existing;
+    }
+    throw makeDbError('Failed to persist agent execution state.', 'DATABASE_ERROR', 503);
   }
 
   /**
@@ -1974,6 +2008,59 @@ export class PostgresRepository implements KnowledgeRepository {
         WHERE max_expires_at <= NOW()
            OR last_active_at <= $1::timestamptz`,
       [idleCutoffIso],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Distributed OAuth PKCE Pending States (PostgreSQL single-use atomic store)
+  // ---------------------------------------------------------------------------
+  async saveOAuthStateRecord(record: OAuthPendingStateRecord): Promise<void> {
+    await this.runQuery(
+      `INSERT INTO oauth_pending_states (
+         state_hash, nonce_hash, code_verifier_ciphertext, oidc_nonce, redirect_uri, expires_at, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz)
+       ON CONFLICT (state_hash) DO UPDATE SET
+         nonce_hash = EXCLUDED.nonce_hash,
+         code_verifier_ciphertext = EXCLUDED.code_verifier_ciphertext,
+         oidc_nonce = EXCLUDED.oidc_nonce,
+         redirect_uri = EXCLUDED.redirect_uri,
+         expires_at = EXCLUDED.expires_at`,
+      [
+        record.stateHash,
+        record.nonceHash,
+        record.codeVerifierCiphertext,
+        record.oidcNonce,
+        record.redirectUri,
+        record.expiresAt,
+        record.createdAt,
+      ],
+    );
+  }
+
+  async consumeOAuthStateRecord(stateHash: string): Promise<OAuthPendingStateRecord | null> {
+    const res = await this.runQuery(
+      `DELETE FROM oauth_pending_states
+        WHERE state_hash = $1
+        RETURNING state_hash, nonce_hash, code_verifier_ciphertext, oidc_nonce, redirect_uri, expires_at, created_at`,
+      [stateHash],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      stateHash: String(row.state_hash),
+      nonceHash: String(row.nonce_hash),
+      codeVerifierCiphertext: String(row.code_verifier_ciphertext),
+      oidcNonce: String(row.oidc_nonce),
+      redirectUri: String(row.redirect_uri),
+      expiresAt: new Date(row.expires_at as string | Date).toISOString(),
+      createdAt: row.created_at ? new Date(row.created_at as string | Date).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  async purgeExpiredOAuthStates(): Promise<number> {
+    const res = await this.runQuery(
+      'DELETE FROM oauth_pending_states WHERE expires_at <= NOW()',
     );
     return res.rowCount ?? 0;
   }

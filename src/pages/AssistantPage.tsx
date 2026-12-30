@@ -188,15 +188,20 @@ export function AssistantPage() {
     }
   };
 
-  const handleExport = () => {
+  const handleExport = async () => {
     if (!activeConv) return;
-    const blob = new Blob([JSON.stringify(activeConv, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeConv.id}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const exported = await api.exportConversation(activeConv.id);
+      const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeConv.id}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to export conversation.', 'error');
+    }
   };
 
   const lastUserPrompt = activeConv ? [...activeConv.messages].reverse().find((m) => m.role === 'user')?.content : undefined;
@@ -210,7 +215,7 @@ export function AssistantPage() {
           <>
             <button
               type="button"
-              onClick={handleExport}
+              onClick={() => void handleExport()}
               disabled={!activeConv}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0D1424] border border-slate-700 hover:border-slate-500 text-xs font-medium text-slate-200 disabled:opacity-40 whitespace-nowrap cursor-pointer"
             >
@@ -371,6 +376,9 @@ export function AssistantPage() {
                       {msg.role === 'user' ? currentUser?.name ?? 'You' : 'NexusAI Assistant'}
                     </span>
                     <div className="flex items-center gap-2">
+                      {msg.evidenceRedacted && (
+                        <StateLabel label="Evidence Redacted" tone="warning" />
+                      )}
                       {msg.retrievalDetails && (
                         <StateLabel
                           label={

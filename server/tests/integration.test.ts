@@ -2990,4 +2990,700 @@ test('LIVE mode rewrites multi-turn follow-ups via LLM before retrieval and keep
   }
 });
 
+test('Conversation history, message detail, export, follow-up prompts, and query rewrite reauthorize every retrieved evidence item after permission changes', async () => {
+  let activeSubjectUser: User = {
+    id: 'user-reauth-subject',
+    name: 'Reauth Test User',
+    email: 'reauth@apex.example',
+    role: 'Department User',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Internal',
+    isSimulatedIdentity: false,
+  };
+
+  const repo = new DemoRepository({ seed: false, initialMode: 'DEMO' });
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-reauth-hr',
+    name: 'HR Leave KB',
+    description: 'HR leave rules',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: liveAdmin.name,
+    ownerId: liveAdmin.id,
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: DEMO_EMBEDDING_MODEL,
+    embeddingDimensions: 64,
+    vectorBackend: 'demo-local',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    isDemoData: true,
+  });
+  await repo.saveKnowledgeBase({
+    id: 'kb-reauth-eng',
+    name: 'Engineering Guidelines KB',
+    description: 'Engineering policies',
+    department: 'Engineering',
+    classification: 'Internal',
+    owner: liveAdmin.name,
+    ownerId: liveAdmin.id,
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: DEMO_EMBEDDING_MODEL,
+    embeddingDimensions: 64,
+    vectorBackend: 'demo-local',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    isDemoData: true,
+  });
+
+  const capturedPrompts: string[] = [];
+  const capturedRewriteHistories: string[] = [];
+  const srv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    repository: repo,
+    isGeminiAvailable: () => true,
+    rewriteQuery: async ({ query, conversationHistory }) => {
+      capturedRewriteHistories.push(conversationHistory);
+      return { standaloneQuery: query, isFollowUp: true, latencyMs: 5 };
+    },
+    generateResponse: async ({ prompt }) => {
+      capturedPrompts.push(prompt);
+      return {
+        model: 'gemini-helium',
+        text: 'SECRET_SABBATICAL_ANSWER: Senior HR specialists accrue 22 sabbatical leave days per HR-SAB-777.',
+        inputTokens: 100,
+        outputTokens: 28,
+        usageType: 'actual-recorded',
+        latencyMs: 12,
+      };
+    },
+  });
+
+  // Patch repo.getUserById so permission changes take immediate effect on DEMO header lookups too
+  const origGetUserById = repo.getUserById.bind(repo);
+  repo.getUserById = async (id: string) => {
+    if (id === activeSubjectUser.id) return activeSubjectUser;
+    if (id === liveAdmin.id) return liveAdmin;
+    return origGetUserById(id);
+  };
+
+  try {
+    // Upload HR Internal document
+    const upRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': liveAdmin.id },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-reauth-hr',
+        title: 'Confidential Sabbatical Addendum 777',
+        description: 'Sabbatical leave rules',
+        department: 'Human Resources',
+        category: 'Policy',
+        tags: ['sabbatical', 'hr'],
+        owner: liveAdmin.email,
+        classification: 'Internal',
+        sourceReference: 'HR-SAB-777',
+        fileName: 'sabbatical-777.md',
+        fileSizeBytes: 240,
+        content: 'Senior HR specialists accrue 22 sabbatical leave days with VP Human Resources sign-off.',
+      }),
+    });
+    assert.equal(upRes.status, 201);
+    const { document: hrDoc } = await upRes.json();
+
+    // Also upload an Engineering document so after switching dept -> Engineering, follow-up still runs retrieval + Gemini
+    const engUpRes = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': liveAdmin.id },
+      body: JSON.stringify({
+        knowledgeBaseId: 'kb-reauth-eng',
+        title: 'Engineering Deployment Exceptions Standard',
+        description: 'Engineering deployment freeze exceptions',
+        department: 'Engineering',
+        category: 'Standard',
+        tags: ['engineering', 'exceptions'],
+        owner: liveAdmin.email,
+        classification: 'Internal',
+        sourceReference: 'ENG-EXC-01',
+        fileName: 'eng-exceptions.md',
+        fileSizeBytes: 180,
+        content: 'Deployment freeze exceptions require SRE lead approval and rollback verification.',
+      }),
+    });
+    assert.equal(engUpRes.status, 201);
+
+    // User queries and obtains conversation with cited evidence
+    const qRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': activeSubjectUser.id },
+      body: JSON.stringify({
+        query: 'How many sabbatical leave days do Senior HR specialists accrue?',
+        knowledgeBaseId: 'kb-reauth-hr',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(qRes.status, 200);
+    const qBody = await qRes.json();
+    const convId = qBody.conversation.id as string;
+    const msgId = qBody.assistantMessage.id as string;
+    assert.equal(qBody.assistantMessage.citations.length, 1);
+    assert.ok(qBody.assistantMessage.content.includes('SECRET_SABBATICAL_ANSWER'));
+
+    const assertEvidenceRedactedEverywhere = async (label: string) => {
+      const listBody = await (
+        await fetch(`${srv.baseUrl}/api/conversations`, {
+          headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
+        })
+      ).json();
+      const convInList = listBody.conversations.find((c: { id: string }) => c.id === convId);
+      assert.ok(convInList, `[${label}] Conversation should still exist for owner`);
+      const assistantInList = convInList.messages.find((m: { id: string }) => m.id === msgId);
+      assert.equal(assistantInList.evidenceRedacted, true, `[${label}] list should mark evidenceRedacted`);
+      assert.equal(assistantInList.citations.length, 0, `[${label}] list must strip unauthorized citations`);
+      assert.equal(JSON.stringify(assistantInList).includes('SECRET_SABBATICAL_ANSWER'), false);
+      assert.equal(JSON.stringify(assistantInList).includes('Confidential Sabbatical Addendum 777'), false);
+      assert.equal(JSON.stringify(assistantInList).includes('HR-SAB-777'), false);
+
+      const singleRes = await fetch(`${srv.baseUrl}/api/conversations/${convId}`, {
+        headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
+      });
+      assert.equal(singleRes.status, 200);
+      const singleBody = await singleRes.json();
+      assert.equal(singleBody.conversation.messages[1].evidenceRedacted, true);
+      assert.equal(singleBody.conversation.messages[1].citations.length, 0);
+
+      const msgRes = await fetch(`${srv.baseUrl}/api/conversations/${convId}/messages/${msgId}`, {
+        headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
+      });
+      assert.equal(msgRes.status, 200);
+      const msgBody = await msgRes.json();
+      assert.equal(msgBody.message.evidenceRedacted, true);
+      assert.equal(msgBody.message.citations.length, 0);
+
+      const exportRes = await fetch(`${srv.baseUrl}/api/conversations/${convId}/export`, {
+        headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
+      });
+      assert.equal(exportRes.status, 200);
+      const exportBody = await exportRes.json();
+      assert.equal(exportBody.conversation.messages[1].evidenceRedacted, true);
+      assert.equal(exportBody.conversation.messages[1].citations.length, 0);
+      assert.equal(JSON.stringify(exportBody.conversation.messages[1]).includes('HR-SAB-777'), false);
+    };
+
+    // Regression 1: User loses department access -> revoked
+    activeSubjectUser = { ...activeSubjectUser, allowedDepartments: ['Engineering'], department: 'Engineering' };
+    await assertEvidenceRedactedEverywhere('dept-revoked');
+
+    // Regression 6 (mid-state): Follow-up chat after permission revocation MUST NOT pass restricted evidence into Gemini or rewriteQuery
+    const promptsBeforeFollowUp = capturedPrompts.length;
+    const rewritesBeforeFollowUp = capturedRewriteHistories.length;
+    const followUpRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': activeSubjectUser.id },
+      body: JSON.stringify({
+        conversationId: convId,
+        query: 'What about deployment freeze exceptions?',
+        knowledgeBaseId: 'all',
+        departmentFilter: 'All',
+        searchMode: 'hybrid',
+      }),
+    });
+    assert.equal(followUpRes.status, 200);
+    assert.equal(capturedPrompts.length, promptsBeforeFollowUp + 1);
+    assert.equal(capturedRewriteHistories.length, rewritesBeforeFollowUp + 1);
+    assert.equal(capturedPrompts[capturedPrompts.length - 1].includes('SECRET_SABBATICAL_ANSWER'), false);
+    assert.equal(capturedRewriteHistories[capturedRewriteHistories.length - 1].includes('SECRET_SABBATICAL_ANSWER'), false);
+
+    // Restore dept and verify clearance reduction triggers redaction (Regression 2)
+    activeSubjectUser = { ...activeSubjectUser, allowedDepartments: ['Human Resources'], department: 'Human Resources', maxClassification: 'Public' };
+    await assertEvidenceRedactedEverywhere('clearance-reduced');
+
+    // Restore clearance; escalate Document classification directly to Confidential (simulating policy drift) -> redacted (Regression 3)
+    activeSubjectUser = { ...activeSubjectUser, maxClassification: 'Internal' };
+    const storedHrDoc = await repo.getDocumentById(hrDoc.id);
+    assert.ok(storedHrDoc);
+    await repo.saveDocument({ ...storedHrDoc, classification: 'Confidential' });
+    await assertEvidenceRedactedEverywhere('doc-classification-escalated');
+
+    // Lower doc back to Internal, then escalate Knowledge Base classification to Restricted -> redacted (Regression 4)
+    await repo.saveDocument({ ...storedHrDoc, classification: 'Internal' });
+    const kbEscRes = await fetch(`${srv.baseUrl}/api/knowledge-bases/kb-reauth-hr`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': liveAdmin.id },
+      body: JSON.stringify({ classification: 'Restricted' }),
+    });
+    assert.equal(kbEscRes.status, 200);
+    await assertEvidenceRedactedEverywhere('kb-classification-escalated');
+
+    // Restore KB back to Internal -> message is accessible again, then DELETE source document -> safe redaction (Regression 5 & 7)
+    const kbRestoreRes = await fetch(`${srv.baseUrl}/api/knowledge-bases/kb-reauth-hr`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': liveAdmin.id },
+      body: JSON.stringify({ classification: 'Internal' }),
+    });
+    assert.equal(kbRestoreRes.status, 200);
+    const delRes = await fetch(`${srv.baseUrl}/api/documents/${hrDoc.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Nexus-User-Id': liveAdmin.id },
+    });
+    assert.equal(delRes.status, 200);
+    await assertEvidenceRedactedEverywhere('source-document-deleted');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Agent execution lifecycle enforces Pending -> Running transitions, mid-flight cancellation, timeout, maxSteps, concurrency cap, and sanitized failures', async () => {
+  const repo = new DemoRepository({ seed: true, initialMode: 'LIVE' });
+  const observedStatuses: string[] = [];
+  const origSaveAgent = repo.saveAgentExecution.bind(repo);
+  repo.saveAgentExecution = async (exec) => {
+    observedStatuses.push(exec.status);
+    return origSaveAgent(exec);
+  };
+
+  let holdGeneration = false;
+  let releaseGeneration: (() => void) | null = null;
+  let signalAbortedObserved = false;
+  let failWithSecret = false;
+
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      embeddingDimensions: 8,
+      allowLexicalFallbackInLive: true,
+      agentMaxConcurrentRuns: 1,
+      agentExecutionTimeoutMs: 800,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'live-admin-token': liveAdmin }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+    embedTexts: async (texts) => texts.map(() => makeFixedLiveVector(1)),
+    generateResponse: async ({ signal }) => {
+      if (failWithSecret) {
+        const syntheticKey = ['AIza', 'SyFakeLiveLeakTestKey12345678'].join('');
+        throw new Error(`Gemini 500 error for postgres://app:dbpass@db:5432/prod key=${syntheticKey} Bearer supersecrettok\n  at hiddenStack (/app/file.ts:1)`);
+      }
+      if (holdGeneration) {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            signalAbortedObserved = true;
+            reject(Object.assign(new Error('Aborted'), { code: 'ABORT_ERR', status: 499 }));
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+          releaseGeneration = () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          };
+        });
+      }
+      return {
+        model: 'gemini-helium',
+        text: 'Agent completed cleanly.',
+        inputTokens: 50,
+        outputTokens: 15,
+        usageType: 'actual-recorded',
+        latencyMs: 10,
+      };
+    },
+  });
+
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer live-admin-token',
+  };
+
+  try {
+    // 1. Mid-flight cancellation & concurrency limit
+    holdGeneration = true;
+    const inFlightPromise = fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Summarize corporate VPN policy' }),
+    });
+
+    // Wait until Pending -> Running is persisted
+    let activeRunId = '';
+    for (let i = 0; i < 40; i += 1) {
+      const runsBody = await (
+        await fetch(`${srv.baseUrl}/api/agents`, { headers: { Authorization: 'Bearer live-admin-token' } })
+      ).json();
+      const running = runsBody.executions.find((e: { status: string }) => e.status === 'Running');
+      if (running) {
+        activeRunId = running.id;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(activeRunId, 'Expected persisted Running agent execution before model call completed');
+    assert.equal(observedStatuses[0], 'Pending');
+    assert.ok(observedStatuses.includes('Running'));
+
+    // Concurrent 2nd run rejected with 429 AGENT_CONCURRENCY_LIMIT
+    const secondConcurrentRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Blocked concurrent run' }),
+    });
+    assert.equal(secondConcurrentRes.status, 429);
+    assert.equal((await secondConcurrentRes.json()).error.code, 'AGENT_CONCURRENCY_LIMIT');
+
+    // Cancel in-flight run -> aborts AbortController, returns Cancelled, and never becomes Completed
+    const cancelRes = await fetch(`${srv.baseUrl}/api/agents/runs/${activeRunId}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer live-admin-token' },
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal((await cancelRes.json()).execution.status, 'Cancelled');
+    const inFlightFinal = await (await inFlightPromise).json();
+    assert.equal(inFlightFinal.execution.status, 'Cancelled');
+    assert.equal(signalAbortedObserved, true);
+
+    // 2. Timeout test (generation hangs longer than agentExecutionTimeoutMs: 800ms)
+    releaseGeneration = null;
+    signalAbortedObserved = false;
+    const timedOutRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Hang until agent timeout triggers' }),
+    });
+    assert.equal(timedOutRes.status, 201);
+    const timedOutRun = (await timedOutRes.json()).execution;
+    assert.equal(timedOutRun.status, 'Failed');
+    assert.match(timedOutRun.failureReason, /timed out|timeout|aborted/i);
+    assert.equal(signalAbortedObserved, true);
+
+    // 3. Gemini upstream error persists Failed with sanitized failureReason (zero credentials/stack traces)
+    holdGeneration = false;
+    failWithSecret = true;
+    const failedRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Trigger sanitized Gemini error' }),
+    });
+    assert.equal(failedRes.status, 201);
+    const failedRun = (await failedRes.json()).execution;
+    assert.equal(failedRun.status, 'Failed');
+    assert.ok(failedRun.failureReason);
+    assert.equal(failedRun.failureReason.includes('AIza'), false);
+    assert.equal(failedRun.failureReason.includes('dbpass'), false);
+    assert.equal(failedRun.failureReason.includes('supersecrettok'), false);
+    assert.equal(failedRun.failureReason.includes('hiddenStack'), false);
+  } finally {
+    (releaseGeneration as (() => void) | null)?.();
+    await srv.close();
+  }
+
+  // 4. maxSteps enforcement test
+  const maxStepsSrv = await startTestServer({
+    config: { mode: 'DEMO', allowDemoIdentity: true },
+    agentMaxStepsOverride: 2,
+    isGeminiAvailable: () => false,
+  });
+  try {
+    const res = await fetch(`${maxStepsSrv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ agentId: 'knowledge-research', objective: 'Exceed reduced 2-step cap' }),
+    });
+    assert.equal(res.status, 201);
+    const run = (await res.json()).execution;
+    assert.equal(run.status, 'Failed');
+    assert.match(run.failureReason, /maximum allowed step budget/i);
+  } finally {
+    await maxStepsSrv.close();
+  }
+});
+
+test('OIDC distributed oauth_pending_states enforces replay protection, survives restart, and blocks untrusted redirect origins & missing production APP_URL', async () => {
+  clearAllOidcTestStores();
+  const { assertLiveSsoStartup } = await import('../services/config');
+  assert.throws(
+    () =>
+      assertLiveSsoStartup({
+        mode: 'LIVE',
+        nodeEnv: 'production',
+        oidcClientId: 'prod-client-1',
+        oidcSessionSecret: 'valid-secret-at-least-32-characters-long',
+        appUrl: undefined,
+      }),
+    /APP_URL/i,
+  );
+  assert.throws(
+    () =>
+      assertLiveSsoStartup({
+        mode: 'LIVE',
+        nodeEnv: 'production',
+        oidcClientId: 'prod-client-1',
+        oidcSessionSecret: 'valid-secret-at-least-32-characters-long',
+        appUrl: 'http://insecure.apex.example',
+      }),
+    /HTTPS APP_URL/i,
+  );
+  assert.doesNotThrow(() =>
+    assertLiveSsoStartup({
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      oidcClientId: 'prod-client-1',
+      oidcSessionSecret: 'valid-secret-at-least-32-characters-long',
+      appUrl: 'https://hub.apex.example',
+    }),
+  );
+
+  // Spoofed X-Forwarded-Host without fixed APP_URL rejected with 400 UNTRUSTED_REDIRECT_ORIGIN
+  const spoofCheckSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      appUrl: '',
+      oidcIssuer: 'https://login.example.com/tenant/v2.0',
+      oidcAudience: 'api://nexus',
+      oidcClientId: 'client-1',
+      oidcSessionSecret: 'distributed-oidc-secret-over-32-characters!',
+    },
+    liveAuthProvider: new StubLiveAuthProvider({}),
+    repository: new DemoRepository({ seed: false, initialMode: 'LIVE' }),
+    isGeminiAvailable: () => true,
+    fetchOidcDiscovery: async () => ({
+      authorization_endpoint: 'https://login.example.com/tenant/authorize',
+      token_endpoint: 'https://login.example.com/tenant/token',
+    }),
+  });
+  try {
+    const spoofedRes = await fetch(`${spoofCheckSrv.baseUrl}/api/auth/url`, {
+      headers: { 'X-Forwarded-Host': 'evil-phishing.example' },
+    });
+    assert.equal(spoofedRes.status, 400);
+    assert.equal((await spoofedRes.json()).error.code, 'UNTRUSTED_REDIRECT_ORIGIN');
+  } finally {
+    await spoofCheckSrv.close();
+  }
+
+  // Distributed restart simulation: shared external maps act as PostgreSQL tables across server restart
+  const sharedOAuthStates = new Map<string, {
+    stateHash: string;
+    nonceHash: string;
+    codeVerifierCiphertext: string;
+    oidcNonce: string;
+    redirectUri: string;
+    expiresAt: string;
+  }>();
+  const sharedSessions = new Map<string, {
+    sessionIdHash: string;
+    userId: string | null;
+    tokenCiphertext: string;
+    createdAt: string;
+    lastActiveAt: string;
+    maxExpiresAt: string;
+  }>();
+
+  const attachDbAdapter = (repo: DemoRepository) => {
+    const extended = repo as DemoRepository & Record<string, unknown>;
+    extended.saveOAuthStateRecord = async (rec: {
+      stateHash: string;
+      nonceHash: string;
+      codeVerifierCiphertext: string;
+      oidcNonce: string;
+      redirectUri: string;
+      expiresAt: string;
+    }) => {
+      sharedOAuthStates.set(rec.stateHash, rec);
+    };
+    extended.consumeOAuthStateRecord = async (stateHash: string) => {
+      const rec = sharedOAuthStates.get(stateHash);
+      if (!rec) return null;
+      sharedOAuthStates.delete(stateHash);
+      return rec;
+    };
+    extended.purgeExpiredOAuthStates = async () => 0;
+    extended.saveOidcSessionRecord = async (rec: {
+      sessionIdHash: string;
+      userId: string | null;
+      tokenCiphertext: string;
+      createdAt: string;
+      lastActiveAt: string;
+      maxExpiresAt: string;
+    }) => {
+      sharedSessions.set(rec.sessionIdHash, rec);
+    };
+    extended.getOidcSessionRecord = async (h: string) => sharedSessions.get(h) ?? null;
+    extended.touchOidcSessionRecord = async (h: string, ts: string) => {
+      const r = sharedSessions.get(h);
+      if (r) r.lastActiveAt = ts;
+    };
+    extended.deleteOidcSessionRecord = async (h: string) => {
+      sharedSessions.delete(h);
+    };
+    extended.purgeExpiredOidcSessions = async () => 0;
+    return repo;
+  };
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const rawJwk = publicKey.export({ format: 'jwk' });
+  const jwk = { ...rawJwk, kty: rawJwk.kty ?? 'RSA', kid: 'restart-k1', use: 'sig', alg: 'RS256' };
+  const issuer = 'https://login.example.com/restart/v2.0';
+  const audience = 'api://nexus-restart';
+  const clientId = 'client-restart';
+  const sharedSecret = 'restart-safe-oidc-secret-more-than-32-chars!!';
+
+  const makeAuthProvider = () =>
+    new OidcJwtAuthProvider({
+      issuer,
+      audience,
+      jwksUri: 'https://login.example.com/restart/keys',
+      roleClaim: 'roles',
+      roleMappings: [{ claimValue: 'Nexus.Admin', role: 'Platform Administrator', maxClassification: 'Restricted' }],
+      fetchJwks: async () => ({ keys: [jwk] }),
+    });
+
+  let issuedNonce = '';
+  const server1 = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+      oidcSessionSecret: sharedSecret,
+    },
+    repository: attachDbAdapter(new DemoRepository({ seed: true, initialMode: 'LIVE' })),
+    liveAuthProvider: makeAuthProvider(),
+    isGeminiAvailable: () => true,
+    fetchOidcDiscovery: async () => ({
+      authorization_endpoint: 'https://login.example.com/restart/authorize',
+      token_endpoint: 'https://login.example.com/restart/token',
+    }),
+  });
+
+  let state = '';
+  let stateCookie = '';
+  try {
+    const res = await fetch(`${server1.baseUrl}/api/auth/url`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const u = new URL(body.url);
+    state = u.searchParams.get('state')!;
+    issuedNonce = u.searchParams.get('nonce')!;
+    stateCookie = (res.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.equal(sharedOAuthStates.size, 1);
+  } finally {
+    await server1.close();
+  }
+
+  // Wipe all in-memory Node global OIDC stores to simulate full process restart
+  clearAllOidcTestStores();
+
+  const server2 = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: audience,
+      oidcClientId: clientId,
+      oidcSessionSecret: sharedSecret,
+    },
+    repository: attachDbAdapter(new DemoRepository({ seed: true, initialMode: 'LIVE' })),
+    liveAuthProvider: makeAuthProvider(),
+    isGeminiAvailable: () => true,
+    fetchOidcDiscovery: async () => ({
+      authorization_endpoint: 'https://login.example.com/restart/authorize',
+      token_endpoint: 'https://login.example.com/restart/token',
+    }),
+    exchangeOidcCode: async () => {
+      const now = Math.floor(Date.now() / 1000);
+      return {
+        id_token: signRs256Jwt(
+          { iss: issuer, aud: clientId, sub: 'restart-sub', nonce: issuedNonce, exp: now + 300, email: 'restart@apex.example', roles: ['Nexus.Admin'] },
+          privateKey,
+          { kid: 'restart-k1' },
+        ),
+        access_token: signRs256Jwt(
+          { iss: issuer, aud: audience, sub: 'restart-sub', exp: now + 300, email: 'restart@apex.example', roles: ['Nexus.Admin'] },
+          privateKey,
+          { kid: 'restart-k1' },
+        ),
+      };
+    },
+  });
+
+  try {
+    // Callback succeeds on restarted instance using persisted oauth_pending_states row
+    const cbRes = await fetch(
+      `${server2.baseUrl}/auth/callback?code=c-restart&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: stateCookie } },
+    );
+    assert.equal(cbRes.status, 200);
+    assert.equal(sharedOAuthStates.size, 0);
+    const setCookies = cbRes.headers.getSetCookie ? cbRes.headers.getSetCookie() : [cbRes.headers.get('set-cookie') ?? ''];
+    const sessionCookie = setCookies.find((c) => c.includes('oidc_session=') && !c.includes('Max-Age=0'))!.split(';')[0];
+
+    // Replay of same callback state is rejected (single-use)
+    const replayRes = await fetch(
+      `${server2.baseUrl}/auth/callback?code=c-restart&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: stateCookie } },
+    );
+    assert.equal(replayRes.status, 400);
+
+    // Session cookie works immediately
+    const meOk = await fetch(`${server2.baseUrl}/api/session/me`, { headers: { Cookie: sessionCookie } });
+    assert.equal(meOk.status, 200);
+  } finally {
+    clearAllOidcTestStores();
+    await server2.close();
+  }
+});
+
+test('Gemini configurable model allowlist rejects unsupported model names explicitly without substitution', async () => {
+  const srv = await startTestServer({
+    config: {
+      mode: 'DEMO',
+      allowDemoIdentity: true,
+      geminiDefaultModel: 'custom-gemini-pro',
+      geminiAllowedModels: ['custom-gemini-pro', 'gemini-helium'],
+    },
+    isGeminiAvailable: () => false,
+  });
+  try {
+    const okRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', model: 'custom-gemini-pro', searchMode: 'hybrid' }),
+    });
+    assert.equal(okRes.status, 200);
+
+    const badRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', model: 'unapproved-shadow-model', searchMode: 'hybrid' }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal((await badRes.json()).error.code, 'UNSUPPORTED_MODEL');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Document worker rejects path-traversal DOCX entries, enforces worker timeout termination, and never marks malformed uploads Indexed', async () => {
+  const { extractPdfPages, extractDocxText } = await import('../services/documentExtractor');
+
+  // Path traversal ZIP entry rejected before mammoth
+  const traversalDocx = buildDeflatedDocxZipBombBuffer(128, { extraEntryName: '../../etc/cron.d/pwn' });
+  await assert.rejects(() => extractDocxText(traversalDocx), /path traversal/i);
+
+  // Hanging PDF worker is terminated at timeoutMs without blocking main thread
+  const validPdf = buildMinimalPdfBuffer(['Worker timeout boundary test page.']);
+  await assert.rejects(
+    () => extractPdfPages(validPdf, { timeoutMs: 80, simulateHangMs: 2_000 }),
+    /timed out/i,
+  );
+});
+
+
 

@@ -38,9 +38,26 @@ export const REQUIRED_SCHEMA_TABLES = [
   'audit_events',
   'application_settings',
   'oidc_sessions',
+  'oauth_pending_states',
 ] as const;
 
-export const CURRENT_SCHEMA_VERSION = '004';
+export const REQUIRED_SCHEMA_INDEXES = [
+  'idx_users_issuer_subject',
+  'idx_kb_auth',
+  'idx_documents_kb_status',
+  'idx_documents_auth',
+  'idx_chunks_embedding_hnsw',
+  'idx_chunks_tsv_gin',
+  'idx_chunks_trgm_gin',
+  'idx_chunks_auth_model',
+  'idx_agent_runs_status',
+  'idx_audit_events_timestamp',
+  'idx_oidc_sessions_expiry',
+  'idx_oauth_pending_states_expires',
+] as const;
+
+export const REQUIRED_SCHEMA_VERSIONS = ['004', '005'] as const;
+export const CURRENT_SCHEMA_VERSION = '005';
 
 export const MIGRATION_FILES = [
   {
@@ -57,6 +74,11 @@ export const MIGRATION_FILES = [
     version: '004',
     name: '004_oidc_sessions_and_retention',
     file: '004_oidc_sessions_and_retention.sql',
+  },
+  {
+    version: '005',
+    name: '005_oauth_pending_states_and_agent_lifecycle',
+    file: '005_oauth_pending_states_and_agent_lifecycle.sql',
   },
 ] as const;
 
@@ -115,6 +137,8 @@ export interface SchemaVerificationResult {
   pgtrgmInstalled: boolean;
   pgtrgmVersion: string | null;
   missingTables: string[];
+  missingIndexes: string[];
+  missingMigrationVersions: string[];
   embeddingColumnDimension: number | null;
   migrationVersionPresent: boolean;
 }
@@ -137,14 +161,23 @@ export async function verifyDatabaseSchema(pool: PoolLike): Promise<SchemaVerifi
   const foundSet = new Set(tablesRes.rows.map((r) => r.table_name));
   const missingTables = REQUIRED_SCHEMA_TABLES.filter((t) => !foundSet.has(t));
 
-  let migrationVersionPresent = false;
+  const idxRes = await pool.query<{ indexname: string }>(
+    `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])`,
+    [REQUIRED_SCHEMA_INDEXES as unknown as string[]],
+  );
+  const foundIdxSet = new Set(idxRes.rows.map((r) => r.indexname));
+  const missingIndexes = REQUIRED_SCHEMA_INDEXES.filter((idx) => !foundIdxSet.has(idx));
+
+  let missingMigrationVersions: string[] = [...REQUIRED_SCHEMA_VERSIONS];
   if (foundSet.has('schema_migrations')) {
     const migRes = await pool.query<{ version: string }>(
-      `SELECT version FROM schema_migrations WHERE version = $1 LIMIT 1`,
-      [CURRENT_SCHEMA_VERSION],
+      `SELECT version FROM schema_migrations WHERE version = ANY($1::text[])`,
+      [REQUIRED_SCHEMA_VERSIONS as unknown as string[]],
     );
-    migrationVersionPresent = migRes.rows.length > 0;
+    const presentVersions = new Set(migRes.rows.map((r) => String(r.version)));
+    missingMigrationVersions = REQUIRED_SCHEMA_VERSIONS.filter((v) => !presentVersions.has(v));
   }
+  const migrationVersionPresent = missingMigrationVersions.length === 0;
 
   let embeddingColumnDimension: number | null = null;
   if (foundSet.has('document_chunks') && pgvectorInstalled) {
@@ -172,6 +205,8 @@ export async function verifyDatabaseSchema(pool: PoolLike): Promise<SchemaVerifi
     pgtrgmInstalled,
     pgtrgmVersion,
     missingTables,
+    missingIndexes,
+    missingMigrationVersions,
     embeddingColumnDimension,
     migrationVersionPresent,
   };

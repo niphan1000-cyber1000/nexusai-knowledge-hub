@@ -2,8 +2,19 @@
  * Pure multi-turn conversation helpers for contextual RAG retrieval
  * and bounded conversation history formatting.
  */
-import type { ChatMessage, RetrievalResult } from '../../shared/types';
+import type {
+  ChatMessage,
+  Conversation,
+  DocumentRecord,
+  KnowledgeBase,
+  RetrievalResult,
+  User,
+} from '../../shared/types';
 import { tokenize } from './retrieval';
+import { isAuthorizedForKbAndDocument } from './security';
+
+export const REDACTED_EVIDENCE_MESSAGE =
+  '[Redacted: Referenced source document was deleted or is no longer accessible under your current permissions.]';
 
 const ANAPHORA_OR_FOLLOWUP_RE =
   /(?:\b(it|its|they|them|their|those|that|this|these|same|above|previous|former|latter|what about|how about|and what|tell me more|more details?|more info|follow[- ]?up|continue|elaborate|clarify|exception|exceptions|instead)\b|แล้ว[\s\S]{0,60}?(?:ล่ะ|หล่ะ|ละ)(?:[\s?!.,]|$)|^[\s\S]{1,45}?(?:ล่ะ|หล่ะ)(?:\s*(?:ครับ|ค่ะ|คะ))?[\s?!.]*$|แล้ว(?:ถ้า|ของ|กรณี|ส่วน|เรื่อง|อัน|หาก)|เพิ่มเติม|ขยายความ|อธิบายเพิ่ม|ยกตัวอย่าง|ข้อ\s*\d+|เรื่องนี้|เรื่องนั้น|เรื่องดังกล่าว|อันนี้|อันนั้น|กรณีนี้|กรณีนั้น|แบบนี้|แบบนั้น|แบบเดียวกัน|ตามข้างต้น)/i;
@@ -58,10 +69,73 @@ const THAI_OVERLAP_STOP_WORDS = new Set([
 ]);
 
 function isEligibleHistoryMessage(msg: ChatMessage): boolean {
+  if (msg.evidenceRedacted || msg.content === REDACTED_EVIDENCE_MESSAGE) {
+    return false;
+  }
   if (msg.role === 'assistant' && msg.retrievalDetails?.groundingStatus === 'injection-blocked') {
     return false;
   }
   return Boolean(msg.content && msg.content.trim());
+}
+
+/**
+ * Reauthorizes a single chat message containing retrieved document evidence against
+ * current Knowledge Base and Document permissions (handling deleted docs, revoked
+ * department access, role downgrades, and KB/document classification escalations).
+ */
+export function reauthorizeMessage(
+  msg: ChatMessage,
+  user: User,
+  kbMap: ReadonlyMap<string, KnowledgeBase>,
+  docMap: ReadonlyMap<string, DocumentRecord>,
+): ChatMessage {
+  const rawCitations = msg.citations ?? [];
+  if (rawCitations.length === 0) {
+    return msg;
+  }
+
+  const authorizedCitations = rawCitations.filter((cit) => {
+    if (!cit.documentId) return false;
+    const doc = docMap.get(cit.documentId);
+    if (!doc) return false;
+    const kb = kbMap.get(doc.knowledgeBaseId);
+    if (!kb) return false;
+    return isAuthorizedForKbAndDocument(user, kb, doc);
+  });
+
+  const revokedCount = rawCitations.length - authorizedCitations.length;
+  if (revokedCount === 0) {
+    return {
+      ...msg,
+      citations: authorizedCitations,
+    };
+  }
+
+  return {
+    ...msg,
+    content: REDACTED_EVIDENCE_MESSAGE,
+    citations: authorizedCitations,
+    evidenceRedacted: true,
+    retrievalDetails: msg.retrievalDetails
+      ? {
+          ...msg.retrievalDetails,
+          chunksUsed: authorizedCitations.length,
+          fallbackReason: undefined,
+        }
+      : undefined,
+  };
+}
+
+export function reauthorizeConversation(
+  conversation: Conversation,
+  user: User,
+  kbMap: ReadonlyMap<string, KnowledgeBase>,
+  docMap: ReadonlyMap<string, DocumentRecord>,
+): Conversation {
+  return {
+    ...conversation,
+    messages: conversation.messages.map((msg) => reauthorizeMessage(msg, user, kbMap, docMap)),
+  };
 }
 
 /**

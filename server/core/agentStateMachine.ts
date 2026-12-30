@@ -101,3 +101,15 @@ export function applyAgentCancellation(
   }
   return next;
 }
+
+export function sanitizeFailureReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : 'Execution failed unexpectedly.';
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() || 'Execution failed unexpectedly.';
+  const scrubbed = firstLine
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DATABASE_URL]')
+    .replace(/(?:password|secret|token|apiKey)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED_CREDENTIAL]')
+    .trim();
+  return scrubbed.slice(0, 240) || 'Execution failed unexpectedly.';
+}

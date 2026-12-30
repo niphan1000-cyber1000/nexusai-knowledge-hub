@@ -10,9 +10,10 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app';
 import {
-  assertLiveSsoSessionSecret,
+  assertLiveSsoStartup,
   checkLiveModeRequirements,
   isOidcSessionSecretValid,
+  isTrustedAppUrlValid,
   loadRuntimeConfig,
 } from './server/services/config';
 import { createOidcProviderFromEnv } from './server/services/oidcAuth';
@@ -20,7 +21,7 @@ import { createRepository } from './server/services/repository';
 
 async function start() {
   const config = loadRuntimeConfig();
-  assertLiveSsoSessionSecret(config);
+  assertLiveSsoStartup(config);
 
   const repository = createRepository(config.mode, config.databaseUrl, {
     expectedEmbeddingDimensions: config.embeddingDimensions,
@@ -44,6 +45,8 @@ async function start() {
         authProviderConfigured: liveAuthProvider.isConfigured(),
         ssoConfigured: Boolean(config.oidcClientId),
         oidcSessionSecretConfigured: isOidcSessionSecretValid(config.oidcSessionSecret),
+        trustedAppUrlValid:
+          config.nodeEnv === 'production' ? isTrustedAppUrlValid(config.appUrl, config.nodeEnv) : true,
         databaseConnected: repository.isConnected(),
         geminiConfigured: config.geminiConfigured,
       });
@@ -56,7 +59,7 @@ async function start() {
     }
   }
 
-  const { app } = createApp({ config, repository, liveAuthProvider });
+  const { app, shutdownResources } = createApp({ config, repository, liveAuthProvider });
 
   const isProd = config.nodeEnv === 'production';
   if (!isProd) {
@@ -84,16 +87,32 @@ async function start() {
     );
   });
 
-  const shutdown = async () => {
-    server.close();
+  let shuttingDown = false;
+  const shutdown = async (signalName: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signalName}, starting graceful shutdown...`);
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; closing idle sockets and exiting.');
+      server.closeAllConnections?.();
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref?.();
+
+    await shutdownResources().catch(() => undefined);
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+    });
     await repository.close().catch(() => undefined);
+    clearTimeout(forceTimer);
     process.exit(0);
   };
   process.on('SIGTERM', () => {
-    void shutdown();
+    void shutdown('SIGTERM');
   });
   process.on('SIGINT', () => {
-    void shutdown();
+    void shutdown('SIGINT');
   });
 }
 

@@ -20,19 +20,19 @@ import {
   DEMO_EMBEDDING_DIMENSIONS,
   DEMO_EMBEDDING_MODEL,
   EnterpriseHybridRetriever,
-  LIVE_EMBEDDING_MODEL,
   LexicalOverlapReranker,
   buildDemoEmbeddingVector,
 } from '../core/retrieval';
-import { embedTextsWithGemini, isGeminiConfigured } from './gemini';
+import { embedTextsWithGemini, getConfiguredEmbeddingModel, isGeminiConfigured, raceWithAbortSignal } from './gemini';
 import type { KnowledgeRepository } from './repository';
 
 export interface RetrievalServiceDeps {
   getMode: () => AppMode;
   repository?: KnowledgeRepository;
   expectedEmbeddingDimensions?: number;
+  embeddingModel?: string;
   isGeminiAvailable?: () => boolean;
-  embedQuery?: (text: string, expectedDimensions?: number) => Promise<number[]>;
+  embedQuery?: (text: string, expectedDimensions?: number, signal?: AbortSignal) => Promise<number[]>;
   allowLexicalFallbackInLive?: boolean;
 }
 
@@ -48,25 +48,36 @@ function makeRetrievalError(message: string, code: string, status: number): Erro
   return err;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw makeRetrievalError('Retrieval operation was cancelled.', 'ABORT_ERR', 499);
+  }
+}
+
 export class CentralizedRetrievalService {
   private readonly retriever = new EnterpriseHybridRetriever();
   private readonly reranker = new LexicalOverlapReranker();
   private readonly getMode: () => AppMode;
   private readonly repository?: KnowledgeRepository;
   private readonly expectedEmbeddingDimensions: number;
+  private readonly embeddingModel: string;
   private readonly isGeminiAvailable: () => boolean;
-  private readonly embedQuery: (text: string, expectedDimensions?: number) => Promise<number[]>;
+  private readonly embedQuery: (text: string, expectedDimensions?: number, signal?: AbortSignal) => Promise<number[]>;
   private readonly allowLexicalFallbackInLive: boolean;
 
   constructor(deps: RetrievalServiceDeps) {
     this.getMode = deps.getMode;
     this.repository = deps.repository;
     this.expectedEmbeddingDimensions = deps.expectedEmbeddingDimensions ?? 768;
+    this.embeddingModel = deps.embeddingModel ?? getConfiguredEmbeddingModel();
     this.isGeminiAvailable = deps.isGeminiAvailable ?? isGeminiConfigured;
     this.embedQuery =
       deps.embedQuery ??
-      (async (text: string, expectedDims?: number) => {
-        const [vec] = await embedTextsWithGemini([text], expectedDims);
+      (async (text: string, expectedDims?: number, signal?: AbortSignal) => {
+        const [vec] = await embedTextsWithGemini([text], expectedDims, {
+          embeddingModel: this.embeddingModel,
+          signal,
+        });
         if (!vec || vec.length === 0) {
           throw makeRetrievalError('Gemini returned an empty query embedding.', 'EMBEDDING_INVALID_RESPONSE', 502);
         }
@@ -80,9 +91,11 @@ export class CentralizedRetrievalService {
     chunks?: DocumentChunk[];
     retrievalParams: RetrievalParams;
     user: User;
+    signal?: AbortSignal;
   }): Promise<RetrieveResponse> {
+    throwIfAborted(params.signal);
     const mode = this.getMode();
-    const { query, retrievalParams, user } = params;
+    const { query, retrievalParams, user, signal } = params;
     const usePgVector =
       mode === 'LIVE' &&
       this.repository?.backendName === 'pgvector' &&
@@ -91,14 +104,18 @@ export class CentralizedRetrievalService {
     // Pure lexical keyword search (no embeddings required)
     if (retrievalParams.mode === 'keyword') {
       if (usePgVector && this.repository?.searchChunksHybrid) {
-        const dbRes = await this.repository.searchChunksHybrid({
-          query,
-          queryVector: null,
-          retrievalParams,
-          user,
-          expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
-          expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
-        });
+        const dbRes = await raceWithAbortSignal(
+          this.repository.searchChunksHybrid({
+            query,
+            queryVector: null,
+            retrievalParams,
+            user,
+            expectedEmbeddingModel: this.embeddingModel,
+            expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
+          }),
+          signal,
+        );
+        throwIfAborted(signal);
         const results = retrievalParams.rerankEnabled
           ? this.reranker.rerank(query, dbRes.results, retrievalParams.topK)
           : dbRes.results;
@@ -153,15 +170,20 @@ export class CentralizedRetrievalService {
       this.allowLexicalFallbackInLive;
 
     const runLexicalFallback = async (reason: string): Promise<RetrieveResponse> => {
+      throwIfAborted(signal);
       if (usePgVector && this.repository?.searchChunksHybrid) {
-        const dbRes = await this.repository.searchChunksHybrid({
-          query,
-          queryVector: null,
-          retrievalParams: { ...retrievalParams, mode: 'keyword' },
-          user,
-          expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
-          expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
-        });
+        const dbRes = await raceWithAbortSignal(
+          this.repository.searchChunksHybrid({
+            query,
+            queryVector: null,
+            retrievalParams: { ...retrievalParams, mode: 'keyword' },
+            user,
+            expectedEmbeddingModel: this.embeddingModel,
+            expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
+          }),
+          signal,
+        );
+        throwIfAborted(signal);
         return {
           results: retrievalParams.rerankEnabled
             ? this.reranker.rerank(query, dbRes.results, retrievalParams.topK)
@@ -182,6 +204,7 @@ export class CentralizedRetrievalService {
         };
       }
       const chunks = params.chunks ?? (this.repository ? await this.repository.listChunks() : []);
+      throwIfAborted(signal);
       const fallback = this.retriever.retrieveWithMeta(
         query,
         null,
@@ -208,7 +231,7 @@ export class CentralizedRetrievalService {
         return runLexicalFallback('GEMINI_API_KEY is unavailable in LIVE mode; executed explicit lexical fallback.');
       }
       throw makeRetrievalError(
-        'LIVE mode vector retrieval requires GEMINI_API_KEY for gemini-embedding-2. Demo embedding fallback is disabled.',
+        `LIVE mode vector retrieval requires GEMINI_API_KEY for ${this.embeddingModel}. Demo embedding fallback is disabled.`,
         'EMBEDDING_UNAVAILABLE',
         503,
       );
@@ -216,16 +239,24 @@ export class CentralizedRetrievalService {
 
     let queryVector: number[];
     try {
-      queryVector = await this.embedQuery(query, usePgVector ? this.expectedEmbeddingDimensions : undefined);
+      queryVector = await raceWithAbortSignal(
+        this.embedQuery(query, usePgVector ? this.expectedEmbeddingDimensions : undefined, signal),
+        signal,
+      );
     } catch (err) {
+      const code = (err as { code?: string }).code ?? 'EMBEDDING_ERROR';
+      if (signal?.aborted || code === 'ABORT_ERR') {
+        throw makeRetrievalError('Retrieval operation was cancelled.', 'ABORT_ERR', 499);
+      }
       const message = err instanceof Error ? err.message : 'Gemini embedding request failed.';
       if (explicitLexicalAllowed) {
         return runLexicalFallback(`Gemini embedding failed (${message}); executed explicit lexical fallback.`);
       }
       const status = (err as { status?: number }).status ?? 502;
-      const code = (err as { code?: string }).code ?? 'EMBEDDING_ERROR';
       throw makeRetrievalError(message, code, status);
     }
+
+    throwIfAborted(signal);
 
     if (!queryVector || queryVector.length === 0) {
       throw makeRetrievalError('Empty query embedding vector returned in LIVE mode.', 'EMBEDDING_INVALID_RESPONSE', 502);
@@ -233,14 +264,18 @@ export class CentralizedRetrievalService {
 
     // Native PostgreSQL + pgvector hybrid/cosine retrieval
     if (usePgVector && this.repository?.searchChunksHybrid) {
-      const dbRes = await this.repository.searchChunksHybrid({
-        query,
-        queryVector,
-        retrievalParams,
-        user,
-        expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
-        expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
-      });
+      const dbRes = await raceWithAbortSignal(
+        this.repository.searchChunksHybrid({
+          query,
+          queryVector,
+          retrievalParams,
+          user,
+          expectedEmbeddingModel: this.embeddingModel,
+          expectedEmbeddingDimensions: this.expectedEmbeddingDimensions,
+        }),
+        signal,
+      );
+      throwIfAborted(signal);
       const results = retrievalParams.rerankEnabled
         ? this.reranker.rerank(query, dbRes.results, retrievalParams.topK)
         : dbRes.results;
@@ -250,7 +285,7 @@ export class CentralizedRetrievalService {
           modeRequested: retrievalParams.mode,
           modeExecuted: retrievalParams.mode,
           retrievalBackend: dbRes.retrievalBackend,
-          embeddingModelUsed: LIVE_EMBEDDING_MODEL,
+          embeddingModelUsed: this.embeddingModel,
           embeddingDimensions: queryVector.length,
           isSimulatedVector: false,
           lexicalFallbackUsed: false,
@@ -263,10 +298,11 @@ export class CentralizedRetrievalService {
 
     // Non-pgvector LIVE test/injected repository path (explicitly labeled in-memory)
     const chunks = params.chunks ?? (this.repository ? await this.repository.listChunks() : []);
+    throwIfAborted(signal);
     const out = this.retriever.retrieveWithMeta(query, queryVector, chunks, retrievalParams, user, {
       mode: 'LIVE',
       allowDemoEmbeddings: false,
-      expectedEmbeddingModel: LIVE_EMBEDDING_MODEL,
+      expectedEmbeddingModel: this.embeddingModel,
       expectedDimensions: queryVector.length,
     });
     return {
