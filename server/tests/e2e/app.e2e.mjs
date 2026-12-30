@@ -53,6 +53,7 @@ async function main() {
       cwd: process.cwd(),
       env: {
         ...process.env,
+        NODE_ENV: 'production',
         PORT: String(port),
         APP_MODE: 'DEMO',
         ENABLE_DEMO_IDENTITY: 'true',
@@ -80,36 +81,45 @@ async function main() {
   try {
     // 1. Landing Overview loads with KPI cards and navigation
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
-    await page.waitForSelector('text=NexusAI');
-    await page.waitForSelector('text=Overview');
+    await page.getByRole('button', { name: 'NexusAI' }).waitFor();
+    await page.getByRole('heading', { name: 'Overview' }).waitFor();
 
     // 2. Navigate across core routes without console or runtime errors
     await page.getByRole('link', { name: 'Knowledge Base' }).click();
     await page.waitForURL(/#\/knowledge-base/);
-    await page.waitForSelector('text=Enterprise Documents');
+    await page.getByRole('heading', { name: 'Knowledge Base' }).waitFor();
+    await page.waitForSelector('text=Drag and drop enterprise files to ingest');
 
     await page.getByRole('link', { name: 'Semantic Search' }).click();
     await page.waitForURL(/#\/search/);
+    await page.getByRole('heading', { name: 'Semantic Search' }).waitFor();
 
-    // Execute a Thai query in Semantic Search
-    const searchInput = page.locator('input[placeholder*="Search"], input[type="search"], input[type="text"]').first();
-    await searchInput.fill('ลาพักร้อนได้กี่วัน');
+    // Execute a query in Semantic Search using the dedicated search box
+    const searchInput = page.getByLabel('Semantic search query');
+    await searchInput.fill('VPN MFA timeout');
     await searchInput.press('Enter');
-    await page.waitForTimeout(400);
+    await page.waitForSelector('text=VPN Troubleshooting Guide', { timeout: 10_000 });
 
     // 3. AI Assistant multi-turn / streaming check
     await page.getByRole('link', { name: 'AI Assistant' }).click();
     await page.waitForURL(/#\/assistant/);
-    const chatInput = page.locator('textarea').first();
+    await page.getByRole('heading', { name: 'AI Assistant' }).waitFor();
+    const chatInput = page.getByLabel('Ask AI Assistant');
     await chatInput.fill('How do employees fix VPN MFA timeout errors?');
-    await page.locator('button[type="submit"]').first().click();
-    await page.waitForSelector('text=VPN', { timeout: 10_000 });
+    await page.getByRole('button', { name: 'Send message' }).click();
+    await page.waitForSelector('text=VPN Troubleshooting Guide', { timeout: 10_000 });
 
     // 4. AI Agents & Settings pages render cleanly (immutable mode toggle locked)
     await page.getByRole('link', { name: 'AI Agents' }).click();
     await page.waitForURL(/#\/agents/);
+    await page.getByRole('heading', { name: 'AI Agents' }).waitFor();
+
     await page.getByRole('link', { name: 'Settings' }).click();
     await page.waitForURL(/#\/settings/);
+    await page.getByRole('heading', { name: 'Settings' }).waitFor();
+    const modeSelect = page.getByLabel('Application Mode (locked by server environment)');
+    await modeSelect.waitFor();
+    assert.equal(await modeSelect.isDisabled(), true);
 
     assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
     assert.equal(

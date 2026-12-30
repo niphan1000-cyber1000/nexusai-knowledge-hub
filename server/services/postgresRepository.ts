@@ -2019,7 +2019,7 @@ export class PostgresRepository implements KnowledgeRepository {
     await this.runQuery(
       `INSERT INTO oauth_pending_states (
          state_hash, nonce_hash, code_verifier_ciphertext, oidc_nonce, redirect_uri, expires_at, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz)
+       ) VALUES ($1,$2,$3,$4,$5,$6::timestamptz,COALESCE($7::timestamptz, NOW()))
        ON CONFLICT (state_hash) DO UPDATE SET
          nonce_hash = EXCLUDED.nonce_hash,
          code_verifier_ciphertext = EXCLUDED.code_verifier_ciphertext,
@@ -2033,7 +2033,7 @@ export class PostgresRepository implements KnowledgeRepository {
         record.oidcNonce,
         record.redirectUri,
         record.expiresAt,
-        record.createdAt,
+        record.createdAt ?? new Date().toISOString(),
       ],
     );
   }

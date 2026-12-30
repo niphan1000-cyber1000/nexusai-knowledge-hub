@@ -168,6 +168,7 @@ export interface OidcSessionStoreAdapter {
     oidcNonce: string;
     redirectUri: string;
     expiresAt: string;
+    createdAt: string;
   }): Promise<void>;
   consumeOAuthStateRecord?(stateHash: string): Promise<{
     stateHash: string;
@@ -176,6 +177,7 @@ export interface OidcSessionStoreAdapter {
     oidcNonce: string;
     redirectUri: string;
     expiresAt: string;
+    createdAt?: string;
   } | null>;
   purgeExpiredOAuthStates?(nowIso?: string): Promise<number>;
 }
@@ -506,6 +508,7 @@ export async function createPersistedOAuthState(
       oidcNonce,
       redirectUri: params.redirectUri,
       expiresAt: new Date(now + ttlMs).toISOString(),
+      createdAt: new Date(now).toISOString(),
     });
     return { state, nonce, codeVerifier, codeChallenge, oidcNonce };
   }

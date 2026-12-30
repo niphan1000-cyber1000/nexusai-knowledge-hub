@@ -1067,6 +1067,7 @@ test('[MOCKED PG] PostgresRepository persists encrypted single-use OAuth pending
   assert.equal(states.has(created.state), false, 'Raw state must be hashed in DB');
   const [row] = Array.from(states.values());
   assert.equal(String(row.code_verifier_ciphertext).includes(created.codeVerifier), false);
+  assert.ok(typeof row.created_at === 'string' && !Number.isNaN(Date.parse(row.created_at)), 'created_at must be a non-null valid ISO timestamp');
 
   const consumed = await consumePersistedOAuthState(
     {
