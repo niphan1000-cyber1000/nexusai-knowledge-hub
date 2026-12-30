@@ -24,6 +24,19 @@ import {
   chunkText,
 } from '../core/retrieval';
 
+const SEED_NOW_MS = Date.now();
+const SEED_DAY_MS = 86_400_000;
+const SEED_TODAY_UTC_MIDNIGHT_MS = Date.UTC(
+  new Date(SEED_NOW_MS).getUTCFullYear(),
+  new Date(SEED_NOW_MS).getUTCMonth(),
+  new Date(SEED_NOW_MS).getUTCDate(),
+);
+
+function daysAgoIso(daysAgo: number, hours = 10, minutes = 0, seconds = 0): string {
+  const target = SEED_TODAY_UTC_MIDNIGHT_MS - daysAgo * SEED_DAY_MS + (hours * 3600 + minutes * 60 + seconds) * 1000;
+  return new Date(Math.min(target, SEED_NOW_MS - 60_000)).toISOString();
+}
+
 export const SEED_USERS: User[] = [
   {
     id: 'user-admin',
@@ -189,8 +202,8 @@ export const SEED_KNOWLEDGE_BASES: KnowledgeBase[] = [
     chunkCount: 0,
     embeddingModel: 'gemini-embedding-2 (demo fallback active)',
     vectorBackend: 'demo-local',
-    createdAt: '2026-10-12T08:30:00.000Z',
-    updatedAt: '2026-12-20T14:20:00.000Z',
+    createdAt: daysAgoIso(76, 8, 30),
+    updatedAt: daysAgoIso(7, 14, 20),
     isDemoData: true,
   },
   {
@@ -204,8 +217,8 @@ export const SEED_KNOWLEDGE_BASES: KnowledgeBase[] = [
     chunkCount: 0,
     embeddingModel: 'gemini-embedding-2 (demo fallback active)',
     vectorBackend: 'demo-local',
-    createdAt: '2026-10-05T09:15:00.000Z',
-    updatedAt: '2026-12-22T11:10:00.000Z',
+    createdAt: daysAgoIso(83, 9, 15),
+    updatedAt: daysAgoIso(5, 11, 10),
     isDemoData: true,
   },
   {
@@ -219,8 +232,8 @@ export const SEED_KNOWLEDGE_BASES: KnowledgeBase[] = [
     chunkCount: 0,
     embeddingModel: 'gemini-embedding-2 (demo fallback active)',
     vectorBackend: 'demo-local',
-    createdAt: '2026-09-28T10:00:00.000Z',
-    updatedAt: '2026-12-18T09:45:00.000Z',
+    createdAt: daysAgoIso(90, 10, 0),
+    updatedAt: daysAgoIso(9, 9, 45),
     isDemoData: true,
   },
   {
@@ -234,8 +247,8 @@ export const SEED_KNOWLEDGE_BASES: KnowledgeBase[] = [
     chunkCount: 0,
     embeddingModel: 'gemini-embedding-2 (demo fallback active)',
     vectorBackend: 'demo-local',
-    createdAt: '2026-10-20T12:00:00.000Z',
-    updatedAt: '2026-12-24T16:05:00.000Z',
+    createdAt: daysAgoIso(68, 12, 0),
+    updatedAt: daysAgoIso(3, 16, 5),
     isDemoData: true,
   },
   {
@@ -249,8 +262,8 @@ export const SEED_KNOWLEDGE_BASES: KnowledgeBase[] = [
     chunkCount: 0,
     embeddingModel: 'gemini-embedding-2 (demo fallback active)',
     vectorBackend: 'demo-local',
-    createdAt: '2026-11-01T09:00:00.000Z',
-    updatedAt: '2026-12-19T13:30:00.000Z',
+    createdAt: daysAgoIso(56, 9, 0),
+    updatedAt: daysAgoIso(8, 13, 30),
     isDemoData: true,
   },
 ];
@@ -288,7 +301,7 @@ const RAW_SEED_DOCS: SeedDocSpec[] = [
     fileName: 'vpn-troubleshooting-guide.md',
     version: 'v3.2',
     sourceReference: 'IT-SOP-104',
-    updatedAt: '2026-12-20T14:20:00.000Z',
+    updatedAt: daysAgoIso(7, 14, 20),
     rawText: `# VPN Troubleshooting Guide
 
 ## Common Connection Failures
@@ -321,7 +334,7 @@ Escalate to Tier-2 IT Operations via the internal service desk if the issue affe
     fileName: 'it-remote-access-policy.md',
     version: 'v2.4',
     sourceReference: 'IT-POL-012',
-    updatedAt: '2026-12-15T10:15:00.000Z',
+    updatedAt: daysAgoIso(12, 10, 15),
     rawText: `# IT Remote Access Policy
 
 ## Scope and Eligibility
@@ -350,7 +363,7 @@ Users must not connect to internal corporate systems over unencrypted public Wi-
     fileName: 'information-security-policy.md',
     version: 'v4.0',
     sourceReference: 'SEC-POL-001',
-    updatedAt: '2026-12-22T11:10:00.000Z',
+    updatedAt: daysAgoIso(5, 11, 10),
     rawText: `# Information Security Policy
 
 ## Security Governance Objectives
@@ -379,7 +392,7 @@ Employees must never paste Restricted data, API keys, credentials, or personal c
     fileName: 'incident-response-playbook.md',
     version: 'v3.1',
     sourceReference: 'SEC-IRP-009',
-    updatedAt: '2026-12-21T09:40:00.000Z',
+    updatedAt: daysAgoIso(6, 9, 40),
     rawText: `# Incident Response Playbook
 
 ## Severity Classification
@@ -407,7 +420,7 @@ Within 5 business days of resolving any Severity 1 or 2 incident, the Incident C
     fileName: 'data-classification-standard.md',
     version: 'v2.0',
     sourceReference: 'SEC-STD-004',
-    updatedAt: '2026-12-10T16:00:00.000Z',
+    updatedAt: daysAgoIso(17, 16, 0),
     rawText: `# Data Classification Standard
 
 ## Classification Tiers
@@ -433,7 +446,7 @@ Documents tagged Restricted must not be indexed in general-purpose department kn
     fileName: 'password-mfa-standard.md',
     version: 'v2.7',
     sourceReference: 'SEC-STD-011',
-    updatedAt: '2026-12-14T12:00:00.000Z',
+    updatedAt: daysAgoIso(13, 12, 0),
     rawText: `# Password and MFA Standard
 
 ## Password Requirements
@@ -459,7 +472,7 @@ Five consecutive failed password attempts or three failed MFA challenge resets t
     fileName: 'employee-onboarding-handbook.md',
     version: 'v5.1',
     sourceReference: 'HR-HBK-001',
-    updatedAt: '2026-12-18T09:45:00.000Z',
+    updatedAt: daysAgoIso(9, 9, 45),
     rawText: `# Employee Onboarding Handbook
 
 ## Day One Setup Checklist
@@ -488,7 +501,7 @@ Use NexusAI Knowledge Hub to search approved IT runbooks, HR policies, and engin
     fileName: 'employee-offboarding-checklist.md',
     version: 'v2.3',
     sourceReference: 'HR-CHK-008',
-    updatedAt: '2026-12-11T15:20:00.000Z',
+    updatedAt: daysAgoIso(16, 15, 20),
     rawText: `# Employee Offboarding Checklist
 
 ## Access Revocation Timeline
@@ -514,7 +527,7 @@ All company laptops, FIDO2 security keys, and facility badges must be returned w
     fileName: 'cloud-infrastructure-guidelines.md',
     version: 'v3.0',
     sourceReference: 'ENG-ARC-022',
-    updatedAt: '2026-12-24T16:05:00.000Z',
+    updatedAt: daysAgoIso(3, 16, 5),
     rawText: `# Cloud Infrastructure Guidelines
 
 ## Service Deployment Baseline
@@ -543,7 +556,7 @@ Log structured JSON with correlation request IDs, latencies, and token counts wh
     fileName: 'procurement-approval-procedure.md',
     version: 'v2.9',
     sourceReference: 'FIN-PRC-015',
-    updatedAt: '2026-12-19T13:30:00.000Z',
+    updatedAt: daysAgoIso(8, 13, 30),
     rawText: `# Procurement Approval Procedure
 
 ## Spending Approval Thresholds
@@ -647,15 +660,15 @@ export const SEED_CONVERSATIONS: Conversation[] = [
     knowledgeBaseId: 'kb-it-ops',
     departmentFilter: 'Information Technology',
     model: 'gemini-helium',
-    createdAt: '2026-12-26T09:12:00.000Z',
-    updatedAt: '2026-12-26T09:13:00.000Z',
+    createdAt: daysAgoIso(1, 9, 12),
+    updatedAt: daysAgoIso(1, 9, 13),
     isDemoData: true,
     messages: [
       {
         id: 'm-1',
         role: 'user',
         content: 'How should employees resolve VPN MFA timeout errors before escalating to Tier-2 IT?',
-        timestamp: '2026-12-26T09:12:00.000Z',
+        timestamp: daysAgoIso(1, 9, 12),
       },
       {
         id: 'm-2',
@@ -668,7 +681,7 @@ export const SEED_CONVERSATIONS: Conversation[] = [
 4. Keep track of failed attempts—**three consecutive failures** lock the account for **15 minutes** per the Password and MFA Standard.
 
 Escalate to Tier-2 IT Operations only if the issue affects multiple users in the same region, persists after reinstalling the client, or involves certificate expiration warnings.`,
-        timestamp: '2026-12-26T09:12:02.000Z',
+        timestamp: daysAgoIso(1, 9, 12, 2),
         citations: [
           {
             id: 'cit-seed-1',
@@ -721,7 +734,7 @@ export const SEED_AGENT_EXECUTIONS: AgentExecution[] = [
     status: 'Waiting for approval',
     mode: 'DEMO',
     isSimulated: true,
-    startedAt: '2026-12-27T11:05:00.000Z',
+    startedAt: daysAgoIso(0, 11, 5),
     durationMs: 1420,
     stepsUsed: 5,
     maxSteps: 5,
@@ -743,11 +756,11 @@ export const SEED_AGENT_EXECUTIONS: AgentExecution[] = [
       },
     ],
     steps: [
-      { id: 's1', stepNumber: 1, stage: 'Objective', title: 'Validate support objective', detail: 'Parsed issue report targeting VPN GW-408 and MFA timeouts.', durationMs: 45, status: 'completed', timestamp: '2026-12-27T11:05:00.000Z' },
-      { id: 's2', stepNumber: 2, stage: 'Planning', title: 'Select read-only troubleshooting tools', detail: 'Selected search_knowledge_base, classify_incident_severity, and draft_escalation_ticket.', durationMs: 110, status: 'completed', timestamp: '2026-12-27T11:05:00.200Z' },
-      { id: 's3', stepNumber: 3, stage: 'Knowledge retrieval', title: 'Retrieve approved IT runbooks', detail: 'Queried authorized IT and Cybersecurity runbooks for VPN GW-408 guidance.', toolName: 'search_knowledge_base', toolInput: { query: 'VPN GW-408 MFA timeout escalation' }, toolOutputSummary: 'Retrieved 2 authorized chunks from IT-SOP-104 and IT-POL-012.', durationMs: 280, status: 'completed', timestamp: '2026-12-27T11:05:00.500Z' },
-      { id: 's4', stepNumber: 4, stage: 'Analysis', title: 'Estimate severity and remediation', detail: 'Evaluated regional impact scope and standard escalation triggers.', toolName: 'classify_incident_severity', toolOutputSummary: 'Estimated Medium severity due to regional multi-user scope.', durationMs: 690, status: 'completed', timestamp: '2026-12-27T11:05:01.200Z' },
-      { id: 's5', stepNumber: 5, stage: 'Review', title: 'Awaiting human approval for escalation', detail: 'Paused workflow prior to creating a Tier-2 escalation ticket.', toolName: 'draft_escalation_ticket', toolOutputSummary: 'Draft ticket requires operator approval before dispatch.', durationMs: 295, status: 'waiting', timestamp: '2026-12-27T11:05:01.420Z' },
+      { id: 's1', stepNumber: 1, stage: 'Objective', title: 'Validate support objective', detail: 'Parsed issue report targeting VPN GW-408 and MFA timeouts.', durationMs: 45, status: 'completed', timestamp: daysAgoIso(0, 11, 5) },
+      { id: 's2', stepNumber: 2, stage: 'Planning', title: 'Select read-only troubleshooting tools', detail: 'Selected search_knowledge_base, classify_incident_severity, and draft_escalation_ticket.', durationMs: 110, status: 'completed', timestamp: daysAgoIso(0, 11, 5) },
+      { id: 's3', stepNumber: 3, stage: 'Knowledge retrieval', title: 'Retrieve approved IT runbooks', detail: 'Queried authorized IT and Cybersecurity runbooks for VPN GW-408 guidance.', toolName: 'search_knowledge_base', toolInput: { query: 'VPN GW-408 MFA timeout escalation' }, toolOutputSummary: 'Retrieved 2 authorized chunks from IT-SOP-104 and IT-POL-012.', durationMs: 280, status: 'completed', timestamp: daysAgoIso(0, 11, 5) },
+      { id: 's4', stepNumber: 4, stage: 'Analysis', title: 'Estimate severity and remediation', detail: 'Evaluated regional impact scope and standard escalation triggers.', toolName: 'classify_incident_severity', toolOutputSummary: 'Estimated Medium severity due to regional multi-user scope.', durationMs: 690, status: 'completed', timestamp: daysAgoIso(0, 11, 5, 1) },
+      { id: 's5', stepNumber: 5, stage: 'Review', title: 'Awaiting human approval for escalation', detail: 'Paused workflow prior to creating a Tier-2 escalation ticket.', toolName: 'draft_escalation_ticket', toolOutputSummary: 'Draft ticket requires operator approval before dispatch.', durationMs: 295, status: 'waiting', timestamp: daysAgoIso(0, 11, 5, 1) },
     ],
     finalOutput: `### Preliminary Troubleshooting Assessment (Simulated Demo Run)
 - **Estimated Severity:** Medium (multiple users in one region)
@@ -770,8 +783,8 @@ export const SEED_EVAL_DATASETS: EvaluationDataset[] = [
     name: 'IT & Cybersecurity Baseline v1',
     description: 'Fictional benchmark test cases verifying policy grounding, MFA standards, and procurement thresholds.',
     knowledgeBaseId: 'all',
-    createdAt: '2026-12-05T10:00:00.000Z',
-    updatedAt: '2026-12-20T12:00:00.000Z',
+    createdAt: daysAgoIso(22, 10, 0),
+    updatedAt: daysAgoIso(7, 12, 0),
     isDemoData: true,
     testCases: [
       {
@@ -826,8 +839,8 @@ export const SEED_EVAL_RUNS: EvaluationRun[] = [
     model: 'gemini-helium',
     evaluationMethod: 'heuristic-lexical-overlap',
     passThreshold: 0.65,
-    startedAt: '2026-12-24T14:00:00.000Z',
-    completedAt: '2026-12-24T14:00:03.000Z',
+    startedAt: daysAgoIso(3, 14, 0),
+    completedAt: daysAgoIso(3, 14, 0, 3),
     totalCases: 5,
     passedCases: 4,
     passRate: 0.8,
@@ -902,8 +915,8 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
     recommendation: 'Enable live Gemini embeddings and PostgreSQL pgvector indexing before relying on semantic recall for production decisions.',
     resourceRef: 'vector-backend:demo-local',
     owner: 'Hannah Brooks',
-    detectedAt: '2026-12-20T08:00:00.000Z',
-    updatedAt: '2026-12-20T08:00:00.000Z',
+    detectedAt: daysAgoIso(7, 8, 0),
+    updatedAt: daysAgoIso(7, 8, 0),
     isDemoData: true,
   },
   {
@@ -916,8 +929,8 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
     recommendation: 'Integrate enterprise OIDC/Firebase Auth with verified JWT claims before moving to LIVE mode.',
     resourceRef: 'auth:simulated-demo-identity',
     owner: 'David Morales',
-    detectedAt: '2026-12-18T11:30:00.000Z',
-    updatedAt: '2026-12-21T09:15:00.000Z',
+    detectedAt: daysAgoIso(9, 11, 30),
+    updatedAt: daysAgoIso(6, 9, 15),
     isDemoData: true,
   },
   {
@@ -930,8 +943,8 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
     recommendation: 'Continue expanding red-team test scenarios for indirect prompt injections embedded inside uploaded documents.',
     resourceRef: 'guardrail:prompt-injection-filter',
     owner: 'David Morales',
-    detectedAt: '2026-12-15T14:20:00.000Z',
-    updatedAt: '2026-12-23T10:00:00.000Z',
+    detectedAt: daysAgoIso(12, 14, 20),
+    updatedAt: daysAgoIso(4, 10, 0),
     isDemoData: true,
   },
   {
@@ -944,8 +957,8 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
     recommendation: 'Review run-it-001 inside AI Agents and approve or reject the proposed queue dispatch.',
     resourceRef: 'agent-run:run-it-001',
     owner: 'Elena Rostova',
-    detectedAt: '2026-12-27T11:05:00.000Z',
-    updatedAt: '2026-12-27T11:05:00.000Z',
+    detectedAt: daysAgoIso(0, 11, 5),
+    updatedAt: daysAgoIso(0, 11, 5),
     isDemoData: true,
   },
   {
@@ -958,8 +971,8 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
     recommendation: 'Preserve logSensitivePrompts=false in production observability pipelines.',
     resourceRef: 'settings:security.logSensitivePrompts',
     owner: 'Marcus Chen',
-    detectedAt: '2026-12-12T09:00:00.000Z',
-    updatedAt: '2026-12-12T09:00:00.000Z',
+    detectedAt: daysAgoIso(15, 9, 0),
+    updatedAt: daysAgoIso(15, 9, 0),
     isDemoData: true,
   },
 ];
@@ -967,7 +980,7 @@ export const SEED_GOVERNANCE_FINDINGS: GovernanceFinding[] = [
 export const SEED_TRACES: AIRequestTrace[] = [
   {
     id: 'tr-1001',
-    timestamp: '2026-12-27T10:42:11.000Z',
+    timestamp: daysAgoIso(0, 10, 42, 11),
     operationType: 'rag-chat',
     modelName: 'gemini-helium',
     status: 'Success',
@@ -988,7 +1001,7 @@ export const SEED_TRACES: AIRequestTrace[] = [
   },
   {
     id: 'tr-1002',
-    timestamp: '2026-12-27T10:55:02.000Z',
+    timestamp: daysAgoIso(0, 10, 55, 2),
     operationType: 'semantic-search',
     modelName: 'bm25+demo-hash',
     status: 'Success',
@@ -1008,7 +1021,7 @@ export const SEED_TRACES: AIRequestTrace[] = [
   },
   {
     id: 'tr-1003',
-    timestamp: '2026-12-27T11:05:01.000Z',
+    timestamp: daysAgoIso(0, 11, 5, 1),
     operationType: 'agent-run',
     modelName: 'gemini-helium',
     status: 'Success',
@@ -1029,7 +1042,7 @@ export const SEED_TRACES: AIRequestTrace[] = [
   },
   {
     id: 'tr-1004',
-    timestamp: '2026-12-27T11:18:44.000Z',
+    timestamp: daysAgoIso(0, 11, 18, 44),
     operationType: 'governance-check',
     modelName: 'guardrail-regex-v1',
     status: 'Blocked',
@@ -1050,7 +1063,7 @@ export const SEED_TRACES: AIRequestTrace[] = [
 export const SEED_AUDIT_LOGS: AuditEvent[] = [
   {
     id: 'aud-9001',
-    timestamp: '2026-12-27T11:18:44.000Z',
+    timestamp: daysAgoIso(0, 11, 18, 44),
     actor: 'priya.nair@apexglobal.example',
     actorRole: 'Department User',
     action: 'chat.prompt_injection_blocked',
@@ -1064,7 +1077,7 @@ export const SEED_AUDIT_LOGS: AuditEvent[] = [
   },
   {
     id: 'aud-9002',
-    timestamp: '2026-12-27T11:05:01.000Z',
+    timestamp: daysAgoIso(0, 11, 5, 1),
     actor: 'hannah.brooks@apexglobal.example',
     actorRole: 'AI Operator',
     action: 'agent.awaiting_approval',
@@ -1078,7 +1091,7 @@ export const SEED_AUDIT_LOGS: AuditEvent[] = [
   },
   {
     id: 'aud-9003',
-    timestamp: '2026-12-24T16:05:00.000Z',
+    timestamp: daysAgoIso(3, 16, 5),
     actor: 'hannah.brooks@apexglobal.example',
     actorRole: 'AI Operator',
     action: 'document.indexed',
@@ -1092,7 +1105,7 @@ export const SEED_AUDIT_LOGS: AuditEvent[] = [
   },
   {
     id: 'aud-9004',
-    timestamp: '2026-12-24T14:00:03.000Z',
+    timestamp: daysAgoIso(3, 14, 0, 3),
     actor: 'elena.rostova@apexglobal.example',
     actorRole: 'Platform Administrator',
     action: 'evaluation.completed',
@@ -1106,7 +1119,7 @@ export const SEED_AUDIT_LOGS: AuditEvent[] = [
   },
   {
     id: 'aud-9005',
-    timestamp: '2026-12-22T11:10:00.000Z',
+    timestamp: daysAgoIso(5, 11, 10),
     actor: 'david.morales@apexglobal.example',
     actorRole: 'Security Auditor',
     action: 'knowledge_base.policy_updated',

@@ -1,19 +1,132 @@
-import { useState, type FormEvent } from 'react';
-import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { ShieldCheck, LogIn, AlertTriangle, ChevronDown, KeyRound } from 'lucide-react';
+import { Component, Suspense, lazy, useState, type ComponentType, type ErrorInfo, type FormEvent, type ReactNode } from 'react';
+import { HashRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { ShieldCheck, LogIn, AlertTriangle, ChevronDown, KeyRound, RefreshCw } from 'lucide-react';
 import { AppProvider, useAppContext } from './context/AppContext';
 import { Layout } from './components/Layout';
 import { NexusLogo } from './components/Logo';
-import { OverviewPage } from './pages/OverviewPage';
-import { KnowledgeBasePage } from './pages/KnowledgeBasePage';
-import { AssistantPage } from './pages/AssistantPage';
-import { SemanticSearchPage } from './pages/SemanticSearchPage';
-import { AgentsPage } from './pages/AgentsPage';
-import { EvaluationPage } from './pages/EvaluationPage';
-import { ObservabilityPage } from './pages/ObservabilityPage';
-import { GovernancePage } from './pages/GovernancePage';
-import { AuditLogsPage } from './pages/AuditLogsPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+function lazyNamed<T extends Record<string, unknown>, K extends keyof T>(
+  loader: () => Promise<T>,
+  exportName: K,
+) {
+  return lazy(async () => {
+    const mod = await loader();
+    return { default: mod[exportName] as ComponentType };
+  });
+}
+
+const OverviewPage = lazyNamed(() => import('./pages/OverviewPage'), 'OverviewPage');
+const KnowledgeBasePage = lazyNamed(() => import('./pages/KnowledgeBasePage'), 'KnowledgeBasePage');
+const AssistantPage = lazyNamed(() => import('./pages/AssistantPage'), 'AssistantPage');
+const SemanticSearchPage = lazyNamed(() => import('./pages/SemanticSearchPage'), 'SemanticSearchPage');
+const AgentsPage = lazyNamed(() => import('./pages/AgentsPage'), 'AgentsPage');
+const EvaluationPage = lazyNamed(() => import('./pages/EvaluationPage'), 'EvaluationPage');
+const ObservabilityPage = lazyNamed(() => import('./pages/ObservabilityPage'), 'ObservabilityPage');
+const GovernancePage = lazyNamed(() => import('./pages/GovernancePage'), 'GovernancePage');
+const AuditLogsPage = lazyNamed(() => import('./pages/AuditLogsPage'), 'AuditLogsPage');
+const SettingsPage = lazyNamed(() => import('./pages/SettingsPage'), 'SettingsPage');
+
+function isChunkLoadError(error: Error): boolean {
+  const msg = `${error.name} ${error.message}`.toLowerCase();
+  return (
+    msg.includes('chunkloaderror') ||
+    msg.includes('failed to fetch dynamically imported module') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('loading chunk') ||
+    msg.includes('importing a module script failed')
+  );
+}
+
+function RouteLoadingFallback() {
+  return (
+    <div className="space-y-5" role="status" aria-live="polite" aria-label="Loading page">
+      <div className="h-9 w-56 rounded-lg bg-slate-800/50 animate-pulse" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-24 rounded-xl bg-slate-800/40 animate-pulse" />
+        <div className="h-24 rounded-xl bg-slate-800/40 animate-pulse" />
+        <div className="h-24 rounded-xl bg-slate-800/40 animate-pulse" />
+      </div>
+      <div className="h-64 rounded-xl bg-slate-800/35 animate-pulse" />
+    </div>
+  );
+}
+
+interface RouteErrorBoundaryProps {
+  resetKey: string;
+  children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  error: Error | null;
+}
+
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  state: RouteErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): RouteErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Error UI handles recovery without exposing stack traces to end users.
+  }
+
+  componentDidUpdate(prevProps: RouteErrorBoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  private handleRetry = (): void => {
+    this.setState({ error: null });
+  };
+
+  private handleReload = (): void => {
+    window.location.reload();
+  };
+
+  render(): ReactNode {
+    const { error } = this.state;
+    if (!error) {
+      return this.props.children;
+    }
+    const chunkError = isChunkLoadError(error);
+    return (
+      <div className="rounded-2xl bg-[#0D1424] border border-slate-800 p-8 max-w-lg mx-auto my-10 text-center space-y-4">
+        <div className="mx-auto w-11 h-11 rounded-full bg-rose-950/60 border border-rose-800/60 flex items-center justify-center">
+          <AlertTriangle className="w-5 h-5 text-rose-300" />
+        </div>
+        <div className="space-y-1.5">
+          <h2 className="text-base font-semibold text-slate-100">
+            {chunkError ? 'Unable to load this page update' : 'Something went wrong loading this page'}
+          </h2>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {chunkError
+              ? 'A required application module could not be fetched. This commonly happens after a new deployment or a temporary network interruption.'
+              : 'Please retry loading the view or reload the application.'}
+          </p>
+        </div>
+        <div className="flex items-center justify-center gap-3 pt-1">
+          <button
+            type="button"
+            onClick={this.handleRetry}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer"
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            onClick={this.handleReload}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Reload page
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
 
 function LiveSignInGate() {
   const { authError, authErrorCode, ssoConfig, signInWithSso, signInWithToken } = useAppContext();
@@ -160,6 +273,7 @@ function LiveSignInGate() {
 
 function AppShell() {
   const { appMode, liveAuthRequired, isSessionLoading, currentUser } = useAppContext();
+  const location = useLocation();
 
   if (appMode === 'LIVE' && liveAuthRequired && !currentUser) {
     return <LiveSignInGate />;
@@ -175,19 +289,23 @@ function AppShell() {
 
   return (
     <Layout>
-      <Routes>
-        <Route path="/" element={<OverviewPage />} />
-        <Route path="/knowledge-base" element={<KnowledgeBasePage />} />
-        <Route path="/assistant" element={<AssistantPage />} />
-        <Route path="/search" element={<SemanticSearchPage />} />
-        <Route path="/agents" element={<AgentsPage />} />
-        <Route path="/evaluation" element={<EvaluationPage />} />
-        <Route path="/observability" element={<ObservabilityPage />} />
-        <Route path="/governance" element={<GovernancePage />} />
-        <Route path="/audit-logs" element={<AuditLogsPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <RouteErrorBoundary resetKey={location.pathname}>
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Routes>
+            <Route path="/" element={<OverviewPage />} />
+            <Route path="/knowledge-base" element={<KnowledgeBasePage />} />
+            <Route path="/assistant" element={<AssistantPage />} />
+            <Route path="/search" element={<SemanticSearchPage />} />
+            <Route path="/agents" element={<AgentsPage />} />
+            <Route path="/evaluation" element={<EvaluationPage />} />
+            <Route path="/observability" element={<ObservabilityPage />} />
+            <Route path="/governance" element={<GovernancePage />} />
+            <Route path="/audit-logs" element={<AuditLogsPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </RouteErrorBoundary>
     </Layout>
   );
 }

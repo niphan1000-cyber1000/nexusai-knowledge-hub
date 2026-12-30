@@ -1132,6 +1132,93 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     const openAlerts = findings.filter((f) => f.status === 'Open' || f.status === 'In Remediation').length;
     const isDemo = config.mode === 'DEMO';
 
+    const relativeShortDay = (daysAgo: number): string => {
+      const d = new Date(Date.now() - daysAgo * 86_400_000);
+      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    };
+
+    const recommendedActions: OverviewDashboardData['recommendedActions'] = isDemo
+      ? [
+          {
+            id: 'act-1',
+            title: 'Review pending IT escalation approval',
+            description: 'Check open agent executions waiting for operator sign-off.',
+            route: '/agents',
+            priority: 'Medium',
+          },
+          {
+            id: 'act-2',
+            title: 'Run baseline evaluation dataset',
+            description: 'Measure retrieval recall and groundedness after uploading new policies.',
+            route: '/evaluation',
+            priority: 'Low',
+          },
+          {
+            id: 'act-3',
+            title: 'Inspect high-risk governance items',
+            description: 'Review identity simulation and embedding fallback findings before LIVE rollout.',
+            route: '/governance',
+            priority: 'High',
+          },
+        ]
+      : (() => {
+          const actions: OverviewDashboardData['recommendedActions'] = [];
+          const pendingApprovals = authorizedRuns.filter((r) => r.status === 'Waiting for approval').length;
+          if (pendingApprovals > 0) {
+            actions.push({
+              id: 'live-pending-approvals',
+              title: `Review ${pendingApprovals} pending agent approval${pendingApprovals > 1 ? 's' : ''}`,
+              description: 'Check authorized agent executions waiting for operator sign-off.',
+              route: '/agents',
+              priority: 'Medium',
+            });
+          }
+          const failedDocs = authorizedDocs.filter((d) => d.processingStatus === 'Failed').length;
+          if (failedDocs > 0) {
+            actions.push({
+              id: 'live-failed-docs',
+              title: `Reprocess ${failedDocs} failed document${failedDocs > 1 ? 's' : ''}`,
+              description: 'Review ingestion or embedding errors in your authorized knowledge bases.',
+              route: '/knowledge-base',
+              priority: 'High',
+            });
+          }
+          if (canSeeGov) {
+            const highRiskOpen = findings.filter(
+              (f) =>
+                (f.status === 'Open' || f.status === 'In Remediation') &&
+                (f.riskLevel === 'High' || f.riskLevel === 'Critical'),
+            ).length;
+            if (highRiskOpen > 0) {
+              actions.push({
+                id: 'live-gov-high',
+                title: `Inspect ${highRiskOpen} high-risk governance finding${highRiskOpen > 1 ? 's' : ''}`,
+                description: 'Remediate open High or Critical governance findings.',
+                route: '/governance',
+                priority: 'High',
+              });
+            } else if (openAlerts > 0) {
+              actions.push({
+                id: 'live-gov-open',
+                title: `Review ${openAlerts} open governance alert${openAlerts > 1 ? 's' : ''}`,
+                description: 'Check open or in-remediation governance findings.',
+                route: '/governance',
+                priority: 'Medium',
+              });
+            }
+          }
+          if (canReadEvals && authorizedDocs.length > 0 && evalRuns.length === 0) {
+            actions.push({
+              id: 'live-eval-baseline',
+              title: 'Run baseline evaluation dataset',
+              description: 'No authorized evaluation runs exist yet for your current documents.',
+              route: '/evaluation',
+              priority: 'Low',
+            });
+          }
+          return actions;
+        })();
+
     const data: OverviewDashboardData = {
       mode: config.mode,
       dataNotice: isDemo
@@ -1154,14 +1241,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       },
       queriesOverTime: isDemo
         ? [
-            { date: 'Dec 21', queries: 18, grounded: 16, blocked: 1 },
-            { date: 'Dec 22', queries: 24, grounded: 21, blocked: 2 },
-            { date: 'Dec 23', queries: 21, grounded: 19, blocked: 0 },
-            { date: 'Dec 24', queries: 29, grounded: 26, blocked: 1 },
-            { date: 'Dec 25', queries: 14, grounded: 13, blocked: 0 },
-            { date: 'Dec 26', queries: 22, grounded: 20, blocked: 1 },
+            { date: relativeShortDay(6), queries: 18, grounded: 16, blocked: 1 },
+            { date: relativeShortDay(5), queries: 24, grounded: 21, blocked: 2 },
+            { date: relativeShortDay(4), queries: 21, grounded: 19, blocked: 0 },
+            { date: relativeShortDay(3), queries: 29, grounded: 26, blocked: 1 },
+            { date: relativeShortDay(2), queries: 14, grounded: 13, blocked: 0 },
+            { date: relativeShortDay(1), queries: 22, grounded: 20, blocked: 1 },
             {
-              date: 'Dec 27',
+              date: relativeShortDay(0),
               queries: Math.max(0, 27 + traces.length - 4),
               grounded: 24,
               blocked: traces.filter((t) => t.status === 'Blocked').length,
@@ -1170,13 +1257,13 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         : [],
       ingestionTrends: isDemo
         ? [
-            { date: 'Dec 21', documents: 2, chunks: 6 },
-            { date: 'Dec 22', documents: 3, chunks: 9 },
-            { date: 'Dec 23', documents: 1, chunks: 3 },
-            { date: 'Dec 24', documents: 2, chunks: 7 },
-            { date: 'Dec 25', documents: 0, chunks: 0 },
-            { date: 'Dec 26', documents: 1, chunks: 4 },
-            { date: 'Dec 27', documents: Math.max(1, authorizedDocs.length - 9), chunks: Math.max(2, totalChunks - 22) },
+            { date: relativeShortDay(6), documents: 2, chunks: 6 },
+            { date: relativeShortDay(5), documents: 3, chunks: 9 },
+            { date: relativeShortDay(4), documents: 1, chunks: 3 },
+            { date: relativeShortDay(3), documents: 2, chunks: 7 },
+            { date: relativeShortDay(2), documents: 0, chunks: 0 },
+            { date: relativeShortDay(1), documents: 1, chunks: 4 },
+            { date: relativeShortDay(0), documents: Math.max(1, authorizedDocs.length - 9), chunks: Math.max(2, totalChunks - 22) },
           ]
         : [],
       tokenUsageByModel: isDemo
@@ -1238,29 +1325,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         : [],
       recentAlerts: findings.slice(0, 4),
       recentAgentExecutions: authorizedRuns.slice(0, 4),
-      recommendedActions: [
-        {
-          id: 'act-1',
-          title: 'Review pending IT escalation approval',
-          description: 'Check open agent executions waiting for operator sign-off.',
-          route: '/agents',
-          priority: 'Medium',
-        },
-        {
-          id: 'act-2',
-          title: 'Run baseline evaluation dataset',
-          description: 'Measure retrieval recall and groundedness after uploading new policies.',
-          route: '/evaluation',
-          priority: 'Low',
-        },
-        {
-          id: 'act-3',
-          title: 'Inspect high-risk governance items',
-          description: 'Review identity simulation and embedding fallback findings before LIVE rollout.',
-          route: '/governance',
-          priority: 'High',
-        },
-      ],
+      recommendedActions,
       health: await getIntegrationStatus(),
     };
 

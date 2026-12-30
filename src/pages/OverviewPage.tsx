@@ -298,22 +298,31 @@ export function OverviewPage() {
 
         <Panel className="p-5">
           <h2 className="text-sm font-semibold text-slate-100 mb-3">Recommended Next Actions</h2>
-          <div className="space-y-3">
-            {data.recommendedActions.map((act) => (
-              <button
-                key={act.id}
-                type="button"
-                onClick={() => navigate(act.route)}
-                className="w-full text-left p-3 rounded-lg bg-[#0A101D] border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-slate-100">{act.title}</span>
-                  <StateLabel label={act.priority} tone={toneForRisk(act.priority)} />
-                </div>
-                <p className="text-xs text-slate-400 mt-1">{act.description}</p>
-              </button>
-            ))}
-          </div>
+          {data.recommendedActions.length === 0 ? (
+            <div className="rounded-lg bg-[#0A101D] border border-dashed border-slate-800 p-5 text-center">
+              <p className="text-xs font-medium text-slate-300">No recommended actions right now</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Actions appear automatically when there are pending approvals, failed documents, or open findings in your authorized scope.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {data.recommendedActions.map((act) => (
+                <button
+                  key={act.id}
+                  type="button"
+                  onClick={() => navigate(act.route)}
+                  className="w-full text-left p-3 rounded-lg bg-[#0A101D] border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-100">{act.title}</span>
+                    <StateLabel label={act.priority} tone={toneForRisk(act.priority)} />
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">{act.description}</p>
+                </button>
+              ))}
+            </div>
+          )}
         </Panel>
       </section>
 

@@ -5295,3 +5295,113 @@ test('Phase 2 #6: /api/chat/stream aborts Gemini request signal when client disc
   }
 });
 
+test('Phase 3 Part A #1: LIVE overview derives recommendedActions strictly from authorized data (or returns []), and DEMO dates are relative to today', async () => {
+  // 1. LIVE mode with empty repo -> recommendedActions must be [] (no static text)
+  const emptyRepo = new DemoRepository({ seed: false });
+  const liveEmptySrv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
+    repository: emptyRepo,
+    isGeminiAvailable: () => true,
+  });
+  try {
+    const res = await fetch(`${liveEmptySrv.baseUrl}/api/dashboard/overview`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data.recommendedActions, []);
+    assert.deepEqual(data.queriesOverTime, []);
+    assert.deepEqual(data.ingestionTrends, []);
+  } finally {
+    await liveEmptySrv.close();
+  }
+
+  // 2. LIVE mode with unauthorized failed doc -> dept user must NOT see it; admin sees derived action
+  const scopedRepo = new DemoRepository({ seed: false });
+  await scopedRepo.saveKnowledgeBase({
+    id: 'kb-sec-only',
+    name: 'Restricted Security',
+    description: 'Restricted',
+    department: 'Cybersecurity',
+    classification: 'Restricted',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: 'gemini-embedding-2',
+    vectorBackend: 'pgvector',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    isDemoData: false,
+  });
+  await scopedRepo.saveDocument({
+    id: 'doc-sec-failed',
+    knowledgeBaseId: 'kb-sec-only',
+    title: 'Failed Secret Doc',
+    description: 'Secret',
+    department: 'Cybersecurity',
+    category: 'Policy',
+    tags: [],
+    owner: 'Admin',
+    classification: 'Restricted',
+    fileType: 'md',
+    fileName: 'secret.md',
+    fileSizeBytes: 20,
+    version: 'v1.0',
+    uploadTimestamp: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    processingStatus: 'Failed',
+    processingProgress: 0,
+    chunkCount: 0,
+    sourceReference: 'SEC-FAIL-1',
+    contentPreview: '',
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  const liveScopedSrv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin, 'tok-dept': liveDeptUser }),
+    repository: scopedRepo,
+    isGeminiAvailable: () => true,
+  });
+  try {
+    const deptData = await (
+      await fetch(`${liveScopedSrv.baseUrl}/api/dashboard/overview`, {
+        headers: { Authorization: 'Bearer tok-dept' },
+      })
+    ).json();
+    assert.deepEqual(deptData.recommendedActions, []);
+
+    const adminData = await (
+      await fetch(`${liveScopedSrv.baseUrl}/api/dashboard/overview`, {
+        headers: { Authorization: 'Bearer tok-admin' },
+      })
+    ).json();
+    assert.equal(adminData.recommendedActions.length, 2);
+    assert.equal(adminData.recommendedActions[0].id, 'live-failed-docs');
+    assert.equal(adminData.recommendedActions[0].priority, 'High');
+    assert.equal(adminData.recommendedActions[1].id, 'live-eval-baseline');
+    assert.equal(adminData.recommendedActions[1].priority, 'Low');
+  } finally {
+    await liveScopedSrv.close();
+  }
+
+  // 3. DEMO mode returns relative dates ending today
+  const demoSrv = await startTestServer({ config: { mode: 'DEMO', allowDemoIdentity: true } });
+  try {
+    const todayLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const data = await (
+      await fetch(`${demoSrv.baseUrl}/api/dashboard/overview`, {
+        headers: { 'X-Nexus-User-Id': 'user-admin' },
+      })
+    ).json();
+    assert.equal(data.queriesOverTime[data.queriesOverTime.length - 1].date, todayLabel);
+    assert.equal(data.ingestionTrends[data.ingestionTrends.length - 1].date, todayLabel);
+    assert.equal(data.recommendedActions.length, 3);
+  } finally {
+    await demoSrv.close();
+  }
+});
+
+
