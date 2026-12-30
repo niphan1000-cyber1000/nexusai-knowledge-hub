@@ -11,8 +11,8 @@ The production container starts with `NODE_ENV=production` and defaults to `APP_
 | PostgreSQL 16 + `pgvector` + `pg_trgm` | `DATABASE_URL`, migrations `002`–`005` applied, `EMBEDDING_DIMENSIONS=768` | `/api/health/ready` returns `200`/`503` with minimal `{ status, mode, timestamp }` to anonymous callers and detailed diagnostics only to authenticated users with `settings:read`. |
 | OIDC / Entra ID Verification | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ROLE_MAPPINGS_JSON` | Invalid `OIDC_ROLE_MAPPINGS_JSON` fails startup in `LIVE` mode. Unmapped role claims fail closed (`401`). Duplicate email with new `sub` fails closed (`409 OIDC_EMAIL_CONFLICT`). |
 | OIDC SSO Session Encryption | `OIDC_CLIENT_ID`, `OIDC_SESSION_SECRET` (32+ chars) | Required when SSO is enabled in `LIVE` mode. Stores encrypted PKCE pending states (`oauth_pending_states`) and encrypted tokens (`oidc_sessions`) in PostgreSQL. |
-| Gemini API & Vector Compatibility | `GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` | Startup and API routes enforce syntax checks, block deprecated/placeholder IDs (`gemini-1.5-*`, `gemini-2.0-*`, `gemini-pro`, `gemini-pending`, `gemini-test*`), and restrict requests to `GEMINI_ALLOWED_MODELS` (`400 UNSUPPORTED_MODEL`). Format checks do **not** prove upstream model existence—verify live model access and `vector(768)` compatibility via `npm run smoke:gemini`. |
-| Distributed Rate Limiting & Gateway | `RATE_LIMIT_BACKEND=redis` + `REDIS_URL` (or `RATE_LIMIT_BACKEND=gateway` + `GATEWAY_SHARED_SECRET` / `REDIS_URL`) | Atomic quotas separate `preauth_ip`, authenticated `user`, and verified `tenant` (`tid` claim) scopes. Client-sent `X-RateLimit-Remaining` and `RateLimit-Remaining` headers are never trusted. `LIVE`/production fails closed (`503`) on Redis failures or unauthenticated gateway requests. |
+| Gemini API & Vector Compatibility | `GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` | Startup and API routes validate configured models against the explicit supported generation/embedding model allowlists (`SUPPORTED_GEMINI_GENERATION_MODELS` and `SUPPORTED_GEMINI_EMBEDDING_MODELS`), block deprecated/placeholder IDs, and restrict requests to `GEMINI_ALLOWED_MODELS` (`400 UNSUPPORTED_MODEL`). Verify live model access and `vector(768)` compatibility via `npm run smoke:gemini`. |
+| Distributed Rate Limiting & Gateway | `RATE_LIMIT_BACKEND=redis` + `REDIS_URL` (or `RATE_LIMIT_BACKEND=gateway` + `GATEWAY_SHARED_SECRET` / `REDIS_URL`) | Atomic quotas separate `preauth_ip` (applied before auth to every `/api` route except `/api/health/live`, plus `/auth/callback`) from authenticated per-`user` quotas. Client-sent `X-RateLimit-Remaining` and `RateLimit-Remaining` headers are never trusted. `LIVE`/production fails closed (`503`) on Redis failures or unauthenticated gateway requests. |
 
 ---
 
@@ -77,22 +77,22 @@ Multi-replica production deployments must choose one of two authoritative enforc
    - Otherwise, the edge gateway (Cloud Armor, Kong, Envoy) must enforce quotas itself **and** inject `GATEWAY_SHARED_SECRET` on the configured header (`GATEWAY_SECRET_HEADER`, default `x-nexus-gateway-secret`). Missing or invalid gateway secret headers fail closed with `503 GATEWAY_AUTH_REQUIRED`. If neither `REDIS_URL` nor `GATEWAY_SHARED_SECRET` is set in `LIVE`/production, requests fail closed with `503 RATE_LIMITER_UNAVAILABLE`.
    - Strip any incoming client copy of `x-nexus-gateway-secret` at the edge gateway before forwarding upstream.
 
-### Scope Separation (`preauth_ip`, `user`, `tenant`) & Health Probe Exclusions
+### Scope Separation (`preauth_ip`, `user`) & Health Probe Exclusion
 
-- **Health probes excluded:** `GET /api/health/live` and `GET /api/health/ready` run before auth and quota middleware and are never throttled by ordinary API quotas.
-- **Pre-auth endpoints (`/api/auth/*`, `/auth/callback`, `/api/session/users`):** Protected by a dedicated `preauth_ip` scope (`RATE_LIMIT_PREAUTH_IP_MAX`, default `60` / window) keyed by `req.ip` using `TRUST_PROXY`. Authenticated NAT users do not share `preauth_ip`.
-- **Authenticated API endpoints:** Protected by independent per-`user` and per-`tenant` scopes. Tenant keys come **exclusively** from the verified OIDC `tid` claim (or verified email domain fallback), never from a client-supplied `X-Tenant-Id` header.
+- **Liveness probe excluded:** Only `GET /api/health/live` is excluded from rate limiting.
+- **Pre-auth IP quota (all other `/api/*` routes including `/api/health/ready`, plus `/auth/callback`):** Applied **before** `authMiddleware` under the `preauth_ip` scope (`RATE_LIMIT_PREAUTH_IP_MAX`, default `300` / window to accommodate multiple users behind a shared NAT) keyed by `req.ip` using `TRUST_PROXY`. On `/api/health/ready`, if the backing store itself is unreachable (`RATE_LIMITER_UNAVAILABLE`), the readiness endpoint still responds with its `503 not-ready` status payload.
+- **Authenticated API endpoints:** Protected by independent per-`user` quotas after authentication.
 
 All scopes share `RATE_LIMIT_WINDOW_MS` (`60000` default):
 
-| Workload Bucket | Endpoints Covered | Scope(s) | Default Env Var | Default Limit |
+| Workload Bucket | Endpoints Covered | Scope | Default Env Var | Default Limit |
 | --- | --- | --- | --- | --- |
-| `preauth_ip` | `/api/auth/*`, `/auth/callback`, `/api/session/users` | `ip` | `RATE_LIMIT_PREAUTH_IP_MAX` | `60` / window |
-| `general` | Authenticated `/api/*` requests | `user`, `tenant` | `RATE_LIMIT_MAX` / `RATE_LIMIT_TENANT_GENERAL_MAX` | `180` / window (user) |
-| `chat` | `POST /api/chat/query`, `POST /api/chat/stream` | `user`, `tenant` | `RATE_LIMIT_CHAT_MAX` / `RATE_LIMIT_TENANT_CHAT_MAX` | `30` / window (user) |
-| `embeddings` | `POST /api/search`, `POST /api/evaluations/run` | `user`, `tenant` | `RATE_LIMIT_EMBEDDINGS_MAX` / `RATE_LIMIT_TENANT_EMBEDDINGS_MAX` | `40` / window (user) |
-| `upload` | `POST /api/documents/upload`, `POST /api/documents/:id/reindex` | `user`, `tenant` | `RATE_LIMIT_UPLOAD_MAX` / `RATE_LIMIT_TENANT_UPLOAD_MAX` | `15` / window (user) |
-| `agent` | `POST /api/agents/run` | `user`, `tenant` | `RATE_LIMIT_AGENT_MAX` / `RATE_LIMIT_TENANT_AGENT_MAX` | `10` / window (user) |
+| `preauth_ip` | All `/api/*` except `/api/health/live` (including `/api/health/ready`), plus `/auth/callback` | `ip` | `RATE_LIMIT_PREAUTH_IP_MAX` | `300` / window |
+| `general` | Authenticated `/api/*` requests | `user` | `RATE_LIMIT_MAX` | `180` / window |
+| `chat` | `POST /api/chat/query`, `POST /api/chat/stream` | `user` | `RATE_LIMIT_CHAT_MAX` | `30` / window |
+| `embeddings` | `POST /api/search`, `POST /api/evaluations/run` | `user` | `RATE_LIMIT_EMBEDDINGS_MAX` | `40` / window |
+| `upload` | `POST /api/documents/upload`, `POST /api/documents/:id/reindex` | `user` | `RATE_LIMIT_UPLOAD_MAX` | `15` / window |
+| `agent` | `POST /api/agents/run` | `user` | `RATE_LIMIT_AGENT_MAX` | `10` / window |
 
 Exceeding any bucket returns `429 RATE_LIMIT_EXCEEDED` with `Retry-After`, `X-RateLimit-Bucket`, `X-RateLimit-Scope`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Backend`. Unknown authenticated `/api`, `/api/`, and `/api/*` routes always return JSON `404 ENDPOINT_NOT_FOUND` (never the SPA `index.html` fallback).
 

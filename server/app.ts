@@ -144,11 +144,6 @@ export interface CreateAppOptions {
   rateLimitEmbeddingsMax?: number;
   rateLimitUploadMax?: number;
   rateLimitAgentMax?: number;
-  rateLimitTenantGeneralMax?: number;
-  rateLimitTenantChatMax?: number;
-  rateLimitTenantEmbeddingsMax?: number;
-  rateLimitTenantUploadMax?: number;
-  rateLimitTenantAgentMax?: number;
   rateLimitWindowMs?: number;
   gatewaySharedSecret?: string;
   gatewaySecretHeader?: string;
@@ -314,30 +309,20 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       upload: options.rateLimitUploadMax ?? config.rateLimitUploadMax,
       agent: options.rateLimitAgentMax ?? config.rateLimitAgentMax,
     },
-    tenantQuotas: {
-      general: options.rateLimitTenantGeneralMax ?? config.rateLimitTenantGeneralMax,
-      chat: options.rateLimitTenantChatMax ?? config.rateLimitTenantChatMax,
-      embeddings: options.rateLimitTenantEmbeddingsMax ?? config.rateLimitTenantEmbeddingsMax,
-      upload: options.rateLimitTenantUploadMax ?? config.rateLimitTenantUploadMax,
-      agent: options.rateLimitTenantAgentMax ?? config.rateLimitTenantAgentMax,
-    },
     failClosedOnRedisError: options.rateLimitFailClosedOnRedisError ?? config.rateLimitFailClosedOnRedisError,
     allowMemoryFallbackInDemo:
       options.rateLimitAllowMemoryFallbackInDemo ?? config.rateLimitAllowMemoryFallbackInDemo,
     isProductionOrLive: isProdOrLive,
   });
 
-  function isHealthProbePath(reqPath: string): boolean {
+  function isLivenessProbePath(reqPath: string): boolean {
     const normalized = reqPath.replace(/\/+$/, '');
-    return normalized === '/api/health/live' || normalized === '/api/health/ready';
+    return normalized === '/api/health/live';
   }
 
-  function resolveTrustedTenantKey(user: User): string {
-    if (user.tenantId && user.tenantId.trim()) {
-      return user.tenantId.trim().toLowerCase();
-    }
-    const emailDomain = user.email?.includes('@') ? user.email.split('@')[1]?.trim().toLowerCase() : '';
-    return emailDomain || 'default';
+  function isReadinessProbePath(reqPath: string): boolean {
+    const normalized = reqPath.replace(/\/+$/, '');
+    return normalized === '/api/health/ready';
   }
 
   function applyQuotaHeadersAndRespond(
@@ -373,6 +358,11 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   }
 
   function enforcePreAuthIpQuota(req: Request, res: Response, next: NextFunction): void {
+    const reqPath = req.originalUrl.split('?')[0] || req.path;
+    if (isLivenessProbePath(reqPath)) {
+      next();
+      return;
+    }
     const ipKey = req.ip || req.socket.remoteAddress || 'local';
     const gatewayProof = req.headers[effectiveGatewaySecretHeader];
     void rateLimiter
@@ -381,6 +371,12 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         gatewaySecretHeaderValue: gatewayProof,
       })
       .then((result) => {
+        // When the limiter store itself is unreachable on /api/health/ready, let the readiness
+        // handler emit its own 503 not-ready diagnostics payload instead of masking the cause.
+        if (!result.allowed && result.code === 'RATE_LIMITER_UNAVAILABLE' && isReadinessProbePath(reqPath)) {
+          next();
+          return;
+        }
         if (applyQuotaHeadersAndRespond(res, result)) {
           next();
         }
@@ -390,22 +386,19 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
 
   function enforceQuota(bucket: Exclude<RateLimitBucket, 'preauth_ip'>) {
     return (req: Request, res: Response, next: NextFunction) => {
-      if (isHealthProbePath(req.originalUrl.split('?')[0] || req.path)) {
+      const authedUser = getAuthenticatedUser(res);
+      if (!authedUser) {
         next();
         return;
       }
-      const authedUser = getAuthenticatedUser(res);
       const gatewayProof = req.headers[effectiveGatewaySecretHeader];
-      // Authenticated routes enforce independent USER quota + TENANT quota.
+      // Authenticated routes enforce independent per-USER quotas.
       // Client-controlled X-RateLimit-Remaining / RateLimit-Remaining headers are never read.
-      const checks = authedUser
-        ? [
-            { bucket, scope: 'user' as const, subjectKey: authedUser.id },
-            { bucket, scope: 'tenant' as const, subjectKey: resolveTrustedTenantKey(authedUser) },
-          ]
-        : [{ bucket: 'preauth_ip' as const, scope: 'ip' as const, subjectKey: req.ip || req.socket.remoteAddress || 'local' }];
       void rateLimiter
-        .consumeMulti(checks, gatewayProof)
+        .consume(bucket, authedUser.id, {
+          scope: 'user',
+          gatewaySecretHeaderValue: gatewayProof,
+        })
         .then((result) => {
           if (applyQuotaHeadersAndRespond(res, result)) {
             next();
@@ -484,9 +477,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     next();
   });
 
-  // Pre-auth IP quotas apply ONLY to unauthenticated public routes (never to health probes).
-  // Authenticated user & tenant quotas run after authentication middleware below.
-  app.use(['/api/auth', '/auth/callback', '/api/session/users'], enforcePreAuthIpQuota);
+  // Pre-auth IP quotas run BEFORE authMiddleware on every /api route (including /api/health/ready)
+  // and /auth/callback, excluding ONLY /api/health/live. Per-user quotas run after authentication.
+  app.use(['/api', '/auth/callback'], enforcePreAuthIpQuota);
 
   async function getIntegrationStatus(): Promise<IntegrationStatus> {
     const geminiOk = isGeminiAvailable();

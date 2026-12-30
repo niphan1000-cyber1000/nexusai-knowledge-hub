@@ -49,11 +49,6 @@ export interface RuntimeConfig {
   readonly rateLimitEmbeddingsMax: number;
   readonly rateLimitUploadMax: number;
   readonly rateLimitAgentMax: number;
-  readonly rateLimitTenantGeneralMax: number;
-  readonly rateLimitTenantChatMax: number;
-  readonly rateLimitTenantEmbeddingsMax: number;
-  readonly rateLimitTenantUploadMax: number;
-  readonly rateLimitTenantAgentMax: number;
   readonly rateLimitFailClosedOnRedisError: boolean;
   readonly rateLimitAllowMemoryFallbackInDemo: boolean;
   readonly oidcIssuer?: string;
@@ -229,7 +224,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   );
   const rateLimitPreauthIpMax = parsePositiveInt(
     overrides?.rateLimitPreauthIpMax ?? process.env.RATE_LIMIT_PREAUTH_IP_MAX,
-    60,
+    300,
   );
   const rateLimitMax = parsePositiveInt(overrides?.rateLimitMax ?? process.env.RATE_LIMIT_MAX, 180);
   const rateLimitChatMax = parsePositiveInt(
@@ -247,26 +242,6 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
   const rateLimitAgentMax = parsePositiveInt(
     overrides?.rateLimitAgentMax ?? process.env.RATE_LIMIT_AGENT_MAX,
     10,
-  );
-  const rateLimitTenantGeneralMax = parsePositiveInt(
-    overrides?.rateLimitTenantGeneralMax ?? process.env.RATE_LIMIT_TENANT_GENERAL_MAX,
-    Math.max(rateLimitMax * 5, 500),
-  );
-  const rateLimitTenantChatMax = parsePositiveInt(
-    overrides?.rateLimitTenantChatMax ?? process.env.RATE_LIMIT_TENANT_CHAT_MAX,
-    Math.max(rateLimitChatMax * 5, 100),
-  );
-  const rateLimitTenantEmbeddingsMax = parsePositiveInt(
-    overrides?.rateLimitTenantEmbeddingsMax ?? process.env.RATE_LIMIT_TENANT_EMBEDDINGS_MAX,
-    Math.max(rateLimitEmbeddingsMax * 5, 150),
-  );
-  const rateLimitTenantUploadMax = parsePositiveInt(
-    overrides?.rateLimitTenantUploadMax ?? process.env.RATE_LIMIT_TENANT_UPLOAD_MAX,
-    Math.max(rateLimitUploadMax * 5, 50),
-  );
-  const rateLimitTenantAgentMax = parsePositiveInt(
-    overrides?.rateLimitTenantAgentMax ?? process.env.RATE_LIMIT_TENANT_AGENT_MAX,
-    Math.max(rateLimitAgentMax * 5, 30),
   );
   // Fail closed on Redis errors in LIVE or production environments; allow memory fallback only in DEMO mode.
   const rateLimitFailClosedOnRedisError =
@@ -320,11 +295,6 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     rateLimitEmbeddingsMax,
     rateLimitUploadMax,
     rateLimitAgentMax,
-    rateLimitTenantGeneralMax,
-    rateLimitTenantChatMax,
-    rateLimitTenantEmbeddingsMax,
-    rateLimitTenantUploadMax,
-    rateLimitTenantAgentMax,
     rateLimitFailClosedOnRedisError,
     rateLimitAllowMemoryFallbackInDemo,
     oidcIssuer: overrides?.oidcIssuer ?? (process.env.OIDC_ISSUER?.trim() || undefined),

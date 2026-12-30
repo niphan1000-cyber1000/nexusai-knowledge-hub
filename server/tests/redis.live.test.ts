@@ -7,7 +7,7 @@
  * Verifies against a real Redis server:
  *  1. PING & atomic Lua window increment accuracy
  *  2. Concurrent bursts against a shared quota (exact allow/deny count)
- *  3. Independent user, tenant, and preauth_ip bucket namespaces
+ *  3. Independent user and preauth_ip bucket namespaces
  *  4. Authentication failure handling (wrong password fails closed in production/LIVE)
  *  5. Optional TLS verification when `TEST_REDIS_TLS_URL` is provided
  */
@@ -51,13 +51,6 @@ if (!TEST_REDIS_URL) {
         upload: 2,
         agent: 2,
       },
-      tenantQuotas: {
-        general: 20,
-        chat: 7,
-        embeddings: 8,
-        upload: 4,
-        agent: 4,
-      },
       failClosedOnRedisError: true,
       allowMemoryFallbackInDemo: false,
       isProductionOrLive: true,
@@ -78,15 +71,14 @@ if (!TEST_REDIS_URL) {
     assert.equal(allowedCount, 5);
     assert.equal(deniedCount, 7);
 
-    // Independent tenant quota still accepts traffic for a second user in the same tenant up to tenant cap
-    const tenantKey = `live-tenant-${runId}`;
-    const tenantResults = await Promise.all(
-      Array.from({ length: 10 }, () =>
-        limiter.consume('chat', tenantKey, { scope: 'tenant' }),
+    // Independent preauth_ip scope still tracks its own quota separately from user scope
+    const ipResults = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        limiter.consume('preauth_ip', `live-ip-${runId}`, { scope: 'ip' }),
       ),
     );
-    assert.equal(tenantResults.filter((r) => r.allowed).length, 7);
-    assert.equal(tenantResults.filter((r) => !r.allowed).length, 3);
+    assert.equal(ipResults.filter((r) => r.allowed).length, 3);
+    assert.equal(ipResults.filter((r) => !r.allowed).length, 3);
   });
 
   test('[LIVE REDIS] rejects wrong password and fails closed on expensive endpoints in LIVE/production', async () => {

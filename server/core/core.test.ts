@@ -1350,23 +1350,65 @@ test('validateOAuthRedirectUri and isTrustedAppUrlValid enforce HTTPS production
   assert.equal(isTrustedAppUrlValid('https://hub.apex.example', 'production'), true);
 });
 
-test('Gemini model validation uses format/deprecation guards and live models.list() verification instead of a hardcoded proof list', async () => {
-  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-helium'), true);
-  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-hydrogen'), true);
-  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-3.5-flash-lite'), true);
-  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-neon'), true);
-  // Any non-deprecated valid official format passes syntax guard when explicitly allowlisted
-  assert.equal(isValidGeminiModelId('gemini-2.5-flash'), true);
-  assert.equal(assertSupportedGenerationModel('gemini-2.5-flash', ['gemini-2.5-flash']), 'gemini-2.5-flash');
+test('Gemini model validation enforces explicit supported generation and embedding allowlists alongside live models.list() verification', async () => {
+  for (const okModel of [
+    'gemini-helium',
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-4-neon',
+    'gemini-4-argon',
+    'gemini-4-carbon',
+  ]) {
+    assert.equal(isKnownSupportedGeminiGenerationModel(okModel), true, `Expected ${okModel} to be supported`);
+  }
   assert.equal(isKnownSupportedGeminiEmbeddingModel('gemini-embedding-2'), true);
+  assert.equal(isKnownSupportedGeminiEmbeddingModel('gemini-embedding-does-not-exist'), false);
 
-  for (const badModel of ['gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-pro', 'gemini-2.0-flash', 'gemini-pending', 'gemini-test-model', 'custom-gemini-pro']) {
+  // Format check remains syntax-only, while startup/runtime allowlist strictly rejects unknown IDs.
+  assert.equal(isValidGeminiModelId('gemini-2.5-flash'), true);
+  for (const badModel of [
+    'gemini-heliumm',
+    'gemini-does-not-exist',
+    'gemini-2.5-flash',
+    'gemini-1.5-pro',
+    'gemini-1.5-flash',
+    'gemini-pro',
+    'gemini-2.0-flash',
+    'gemini-pending',
+    'gemini-test-model',
+    'custom-gemini-pro',
+  ]) {
     assert.equal(isKnownSupportedGeminiGenerationModel(badModel), false, `Expected ${badModel} to be rejected`);
     assert.throws(
       () => assertSupportedGenerationModel(badModel, [badModel, 'gemini-helium']),
       (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
     );
   }
+
+  for (const badDefault of ['gemini-heliumm', 'gemini-does-not-exist', 'gemini-2.0-flash']) {
+    assert.throws(
+      () =>
+        assertSupportedGeminiConfig(
+          loadRuntimeConfig({
+            geminiDefaultModel: badDefault,
+            geminiAllowedModels: ['gemini-helium', badDefault],
+          }),
+        ),
+      (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
+    );
+  }
+
+  assert.throws(
+    () =>
+      assertSupportedGeminiConfig(
+        loadRuntimeConfig({
+          geminiDefaultModel: 'gemini-helium',
+          geminiAllowedModels: ['gemini-helium'],
+          geminiEmbeddingModel: 'gemini-embedding-does-not-exist',
+        }),
+      ),
+    (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
+  );
 
   // verifyGeminiModelsWithProvider proves existence via ai.models.list(), not a local list
   const mockListClient = {
@@ -1393,17 +1435,6 @@ test('Gemini model validation uses format/deprecation guards and live models.lis
   });
   assert.equal(missingVerify.verified, false);
   assert.deepEqual(missingVerify.missingModels, ['gemini-nonexistent-99']);
-
-  assert.throws(
-    () =>
-      assertSupportedGeminiConfig(
-        loadRuntimeConfig({
-          geminiDefaultModel: 'gemini-2.0-flash',
-          geminiAllowedModels: ['gemini-helium', 'gemini-2.0-flash'],
-        }),
-      ),
-    (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
-  );
 
   // embedTextsWithGemini passes 768 by default and verifies exact vector(768) + finite numbers
   let seenDim: number | undefined;

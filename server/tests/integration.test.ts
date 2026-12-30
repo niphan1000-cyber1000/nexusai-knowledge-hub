@@ -4583,11 +4583,6 @@ test('Redis rate limiter enforces concurrent bursts, fails closed on outage in L
       rateLimitEmbeddingsMax: 5,
       rateLimitUploadMax: 5,
       rateLimitAgentMax: 5,
-      rateLimitTenantGeneralMax: 100,
-      rateLimitTenantChatMax: 50,
-      rateLimitTenantEmbeddingsMax: 50,
-      rateLimitTenantUploadMax: 50,
-      rateLimitTenantAgentMax: 50,
       rateLimitFailClosedOnRedisError: true,
       rateLimitAllowMemoryFallbackInDemo: false,
     },
@@ -4845,12 +4840,12 @@ test('Redis rate limiter enforces concurrent bursts, fails closed on outage in L
   }
 });
 
-test('Rate limiter isolates preauth_ip, user, and tenant quotas, excludes health probes, and returns JSON 404 for unknown /api routes', async () => {
-  const tenantAUser1: User = { ...liveDeptUser, id: 'ta-u1', email: 'u1@tenant-a.example', tenantId: 'tid-tenant-a' };
-  const tenantAUser2: User = { ...liveDeptUser, id: 'ta-u2', email: 'u2@tenant-a.example', tenantId: 'tid-tenant-a' };
-  const tenantBUser1: User = { ...liveDeptUser, id: 'tb-u1', email: 'u1@tenant-b.example', tenantId: 'tid-tenant-b' };
+test('Rate limiter applies preauth_ip before authMiddleware on /api (excluding only /api/health/live), covers /api/health/ready, removes tenant quotas, and returns JSON 404 for unknown /api routes', async () => {
+  const sameOrgUser1: User = { ...liveDeptUser, id: 'org-u1', email: 'u1@same-org.example', tenantId: 'tid-same-org' };
+  const sameOrgUser2: User = { ...liveDeptUser, id: 'org-u2', email: 'u2@same-org.example', tenantId: 'tid-same-org' };
 
-  const srv = await startTestServer({
+  // A. Only /api/health/live is excluded; /api/health/ready and unauthenticated protected /api/* routes are rate limited by IP before authMiddleware
+  const preAuthSrv = await startTestServer({
     config: {
       mode: 'LIVE',
       nodeEnv: 'production',
@@ -4858,16 +4853,13 @@ test('Rate limiter isolates preauth_ip, user, and tenant quotas, excludes health
       databaseUrl: '',
       rateLimitBackend: 'memory',
       rateLimitWindowMs: 60_000,
-      rateLimitPreauthIpMax: 1,
+      rateLimitPreauthIpMax: 2,
       rateLimitMax: 20,
       rateLimitEmbeddingsMax: 5,
-      rateLimitTenantGeneralMax: 20,
-      rateLimitTenantEmbeddingsMax: 2,
     },
     liveAuthProvider: new StubLiveAuthProvider({
-      'tok-ta1': tenantAUser1,
-      'tok-ta2': tenantAUser2,
-      'tok-tb1': tenantBUser1,
+      'tok-u1': sameOrgUser1,
+      'tok-u2': sameOrgUser2,
     }),
     repository: new DemoRepository({ seed: true }),
     isGeminiAvailable: () => true,
@@ -4875,88 +4867,109 @@ test('Rate limiter isolates preauth_ip, user, and tenant quotas, excludes health
   });
 
   try {
-    // 1. Health probes are never throttled even with preauth_ip cap = 1
-    for (let i = 0; i < 4; i += 1) {
-      const liveProbe = await fetch(`${srv.baseUrl}/api/health/live`);
+    // 1. /api/health/live is never throttled even with preauth_ip cap = 2
+    for (let i = 0; i < 5; i += 1) {
+      const liveProbe = await fetch(`${preAuthSrv.baseUrl}/api/health/live`);
       assert.equal(liveProbe.status, 200);
       assert.equal(liveProbe.headers.get('x-ratelimit-bucket'), null);
-
-      const readyProbe = await fetch(`${srv.baseUrl}/api/health/ready`);
-      assert.ok([200, 503].includes(readyProbe.status));
-      assert.equal(readyProbe.headers.get('x-ratelimit-bucket'), null);
     }
 
-    // 2. Pre-auth IP quota is scoped solely to pre-auth endpoints (/api/auth/*)
-    const preAuth1 = await fetch(`${srv.baseUrl}/api/auth/config`);
-    assert.equal(preAuth1.status, 200);
-    assert.equal(preAuth1.headers.get('x-ratelimit-bucket'), 'preauth_ip');
-    assert.equal(preAuth1.headers.get('x-ratelimit-scope'), 'ip');
+    // 2. /api/health/ready IS covered by preauth_ip
+    const ready1 = await fetch(`${preAuthSrv.baseUrl}/api/health/ready`);
+    assert.ok([200, 503].includes(ready1.status));
+    assert.equal(ready1.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+    assert.equal(ready1.headers.get('x-ratelimit-scope'), 'ip');
 
-    const preAuth2 = await fetch(`${srv.baseUrl}/api/auth/config`);
-    assert.equal(preAuth2.status, 429);
-    assert.equal(preAuth2.headers.get('x-ratelimit-bucket'), 'preauth_ip');
-    assert.equal(preAuth2.headers.get('x-ratelimit-scope'), 'ip');
+    // 3. Unauthenticated request with invalid identity to protected /api route consumes preauth_ip -> 401 first, then 429
+    const invalid1 = await fetch(`${preAuthSrv.baseUrl}/api/session/me`, {
+      headers: { Authorization: 'Bearer invalid-identity-token' },
+    });
+    assert.equal(invalid1.status, 401);
+    assert.equal(invalid1.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+    assert.equal(invalid1.headers.get('x-ratelimit-scope'), 'ip');
 
-    // 3. Authenticated NAT users are NOT blocked by exhausted preauth_ip; tenant quota isolates tenants (client X-Tenant-Id ignored)
-    const ta1 = await fetch(`${srv.baseUrl}/api/search`, {
+    const invalid2 = await fetch(`${preAuthSrv.baseUrl}/api/session/me`, {
+      headers: { Authorization: 'Bearer invalid-identity-token' },
+    });
+    assert.equal(invalid2.status, 429);
+    assert.equal(invalid2.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+    assert.equal(invalid2.headers.get('x-ratelimit-scope'), 'ip');
+
+    const readyBlocked = await fetch(`${preAuthSrv.baseUrl}/api/health/ready`);
+    assert.equal(readyBlocked.status, 429);
+    assert.equal(readyBlocked.headers.get('x-ratelimit-bucket'), 'preauth_ip');
+  } finally {
+    await preAuthSrv.close();
+  }
+
+  // B. Users sharing the same tenantId and email domain do NOT share a tenant-wide quota; unknown /api returns JSON 401/404
+  const userQuotaSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://app.nexus.example',
+      databaseUrl: '',
+      rateLimitBackend: 'memory',
+      rateLimitWindowMs: 60_000,
+      rateLimitPreauthIpMax: 300,
+      rateLimitMax: 20,
+      rateLimitEmbeddingsMax: 2,
+    },
+    liveAuthProvider: new StubLiveAuthProvider({
+      'tok-u1': sameOrgUser1,
+      'tok-u2': sameOrgUser2,
+    }),
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [new Array(768).fill(0.05)],
+  });
+
+  try {
+    // Exhaust user 1's embeddings quota (2)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await fetch(`${userQuotaSrv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-u1' },
+        body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers.get('x-ratelimit-scope'), 'user');
+    }
+    const u1Blocked = await fetch(`${userQuotaSrv.baseUrl}/api/search`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer tok-ta1',
-        'X-Tenant-Id': 'tid-spoofed-1',
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-u1' },
       body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
     });
-    assert.equal(ta1.status, 200);
+    assert.equal(u1Blocked.status, 429);
+    assert.equal(u1Blocked.headers.get('x-ratelimit-bucket'), 'embeddings');
+    assert.equal(u1Blocked.headers.get('x-ratelimit-scope'), 'user');
 
-    const ta2 = await fetch(`${srv.baseUrl}/api/search`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer tok-ta2',
-        'X-Tenant-Id': 'tid-spoofed-2',
-      },
-      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
-    });
-    assert.equal(ta2.status, 200);
-
-    // 3rd call in Tenant A hits tenant cap (2) even though user ta-u2 still has user quota left and spoofed X-Tenant-Id
-    const taBlocked = await fetch(`${srv.baseUrl}/api/search`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer tok-ta2',
-        'X-Tenant-Id': 'tid-spoofed-3',
-      },
-      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
-    });
-    assert.equal(taBlocked.status, 429);
-    assert.equal(taBlocked.headers.get('x-ratelimit-bucket'), 'embeddings');
-    assert.equal(taBlocked.headers.get('x-ratelimit-scope'), 'tenant');
-
-    // Tenant B is unaffected by Tenant A's exhausted quota
-    const tb1 = await fetch(`${srv.baseUrl}/api/search`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-tb1' },
-      body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
-    });
-    assert.equal(tb1.status, 200);
+    // User 2 in the SAME tenantId and email domain still gets their full independent per-user quota (2)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await fetch(`${userQuotaSrv.baseUrl}/api/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-u2' },
+        body: JSON.stringify({ query: 'leave', mode: 'hybrid' }),
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers.get('x-ratelimit-scope'), 'user');
+    }
 
     // 4. Unknown /api routes return JSON 401 when unauthenticated, and JSON 404 when authenticated (never HTML)
     for (const p of ['/api', '/api/', '/api/does-not-exist']) {
-      const unauth = await fetch(`${srv.baseUrl}${p}`);
+      const unauth = await fetch(`${userQuotaSrv.baseUrl}${p}`);
       assert.equal(unauth.status, 401);
       assert.ok((unauth.headers.get('content-type') ?? '').includes('application/json'));
 
-      const auth404 = await fetch(`${srv.baseUrl}${p}`, {
-        headers: { Authorization: 'Bearer tok-tb1' },
+      const auth404 = await fetch(`${userQuotaSrv.baseUrl}${p}`, {
+        headers: { Authorization: 'Bearer tok-u2' },
       });
       assert.equal(auth404.status, 404);
       assert.ok((auth404.headers.get('content-type') ?? '').includes('application/json'));
       assert.equal((await auth404.json()).error.code, 'ENDPOINT_NOT_FOUND');
     }
   } finally {
-    await srv.close();
+    await userQuotaSrv.close();
   }
 });
 
@@ -5096,7 +5109,6 @@ test('Phase 1 #2: gateway mode with limit 3 rejects the 4th request with 429 eve
       gatewaySharedSecret: secret,
       rateLimitWindowMs: 60_000,
       rateLimitMax: 3,
-      rateLimitTenantGeneralMax: 20,
     },
     liveAuthProvider: new StubLiveAuthProvider({ 'tok-admin': liveAdmin }),
     repository: new DemoRepository({ seed: true }),

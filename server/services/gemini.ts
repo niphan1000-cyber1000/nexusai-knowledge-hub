@@ -17,6 +17,17 @@ export const REQUIRED_PGVECTOR_DIMENSIONS = 768;
  * always verify configured models against the live Gemini API via `npm run smoke:gemini`
  * (`verifyGeminiModelsWithProvider`).
  */
+export const SUPPORTED_GEMINI_GENERATION_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+] as const;
+
+export const SUPPORTED_GEMINI_EMBEDDING_MODELS = [GEMINI_EMBEDDING_MODEL] as const;
+
 export const DEFAULT_ALLOWLIST_GENERATION_MODELS = [
   'gemini-helium',
   'gemini-3.5-flash-lite',
@@ -57,12 +68,15 @@ export function isValidGeminiModelId(model: string): boolean {
 }
 
 export function isKnownSupportedGeminiGenerationModel(model: string): boolean {
-  return isValidGeminiModelId(model) && !normalizeGeminiModelId(model).toLowerCase().includes('embedding');
+  const clean = normalizeGeminiModelId(model);
+  if (!clean || isDeprecatedOrPlaceholderGeminiModel(clean)) return false;
+  return (SUPPORTED_GEMINI_GENERATION_MODELS as readonly string[]).includes(clean);
 }
 
 export function isKnownSupportedGeminiEmbeddingModel(model: string): boolean {
   const clean = normalizeGeminiModelId(model);
-  return isValidGeminiModelId(clean) && clean.toLowerCase().includes('embedding');
+  if (!clean || isDeprecatedOrPlaceholderGeminiModel(clean)) return false;
+  return (SUPPORTED_GEMINI_EMBEDDING_MODELS as readonly string[]).includes(clean);
 }
 
 export function getDefaultGeminiModel(): string {

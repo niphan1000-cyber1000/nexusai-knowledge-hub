@@ -4,7 +4,7 @@
  * NEVER trusting client-controlled X-RateLimit-Remaining / RateLimit-Remaining headers),
  * and local in-memory fallback restricted strictly to DEMO / non-production environments.
  *
- * Separates pre-auth IP quotas (`preauth_ip`) from authenticated user & tenant quotas
+ * Separates pre-auth IP quotas (`preauth_ip`) from authenticated per-user quotas
  * (`general`, `chat`, `embeddings`, `upload`, `agent`).
  */
 import crypto from 'node:crypto';
@@ -16,7 +16,7 @@ import { SlidingWindowRateLimiter } from '../core/security';
 import type { RateLimitBackendMode } from './config';
 
 export type RateLimitBucket = 'preauth_ip' | 'general' | 'chat' | 'embeddings' | 'upload' | 'agent';
-export type RateLimitScope = 'ip' | 'user' | 'tenant';
+export type RateLimitScope = 'ip' | 'user';
 
 export const EXPENSIVE_RATE_LIMIT_BUCKETS: ReadonlySet<RateLimitBucket> = new Set([
   'chat',
@@ -41,14 +41,6 @@ export interface RateLimitConsumeResult {
 
 export interface RateLimiterQuotaConfig {
   preauth_ip: number;
-  general: number;
-  chat: number;
-  embeddings: number;
-  upload: number;
-  agent: number;
-}
-
-export interface RateLimiterTenantQuotaConfig {
   general: number;
   chat: number;
   embeddings: number;
@@ -314,7 +306,6 @@ export class DistributedRateLimiter {
   private readonly backend: RateLimitBackendMode;
   private readonly windowMs: number;
   private readonly quotas: RateLimiterQuotaConfig;
-  private readonly tenantQuotas: RateLimiterTenantQuotaConfig;
   private readonly redisClient?: RedisRateLimitClient;
   private readonly gatewaySharedSecret?: string;
   private readonly failClosedOnRedisError: boolean;
@@ -333,7 +324,6 @@ export class DistributedRateLimiter {
     gatewaySharedSecret?: string;
     windowMs: number;
     quotas: RateLimiterQuotaConfig;
-    tenantQuotas?: RateLimiterTenantQuotaConfig;
     failClosedOnRedisError?: boolean;
     allowMemoryFallbackInDemo?: boolean;
     isProductionOrLive?: boolean;
@@ -341,13 +331,6 @@ export class DistributedRateLimiter {
     this.backend = opts.backend;
     this.windowMs = Math.max(1000, opts.windowMs);
     this.quotas = opts.quotas;
-    this.tenantQuotas = opts.tenantQuotas ?? {
-      general: Math.max(opts.quotas.general * 5, 500),
-      chat: Math.max(opts.quotas.chat * 5, 100),
-      embeddings: Math.max(opts.quotas.embeddings * 5, 150),
-      upload: Math.max(opts.quotas.upload * 5, 50),
-      agent: Math.max(opts.quotas.agent * 5, 30),
-    };
     this.gatewaySharedSecret = opts.gatewaySharedSecret?.trim() || undefined;
     this.isProductionOrLive = Boolean(opts.isProductionOrLive ?? opts.failClosedOnRedisError);
     this.failClosedOnRedisError = Boolean(opts.failClosedOnRedisError ?? true);
@@ -366,10 +349,7 @@ export class DistributedRateLimiter {
     return this.backend;
   }
 
-  getLimitForBucket(bucket: RateLimitBucket, scope: RateLimitScope = bucket === 'preauth_ip' ? 'ip' : 'user'): number {
-    if (scope === 'tenant' && bucket !== 'preauth_ip') {
-      return Math.max(1, this.tenantQuotas[bucket]);
-    }
+  getLimitForBucket(bucket: RateLimitBucket, _scope: RateLimitScope = bucket === 'preauth_ip' ? 'ip' : 'user'): number {
     return Math.max(1, this.quotas[bucket]);
   }
 
@@ -599,7 +579,7 @@ export class DistributedRateLimiter {
   }
 
   async checkHealth(): Promise<{ check: IntegrationCheck; issues: string[] }> {
-    const quotaSummary = `preauth_ip=${this.quotas.preauth_ip}/min, user(general=${this.quotas.general}, chat=${this.quotas.chat}, embeddings=${this.quotas.embeddings}, upload=${this.quotas.upload}, agent=${this.quotas.agent}), tenant(general=${this.tenantQuotas.general}, chat=${this.tenantQuotas.chat}, embeddings=${this.tenantQuotas.embeddings}, upload=${this.tenantQuotas.upload}, agent=${this.tenantQuotas.agent})`;
+    const quotaSummary = `preauth_ip=${this.quotas.preauth_ip}/min, user(general=${this.quotas.general}, chat=${this.quotas.chat}, embeddings=${this.quotas.embeddings}, upload=${this.quotas.upload}, agent=${this.quotas.agent})`;
 
     if (this.backend === 'gateway') {
       if (this.redisClient) {
