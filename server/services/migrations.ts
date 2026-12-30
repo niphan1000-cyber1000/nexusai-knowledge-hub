@@ -56,8 +56,8 @@ export const REQUIRED_SCHEMA_INDEXES = [
   'idx_oauth_pending_states_expires',
 ] as const;
 
-export const REQUIRED_SCHEMA_VERSIONS = ['004', '005', '006'] as const;
-export const CURRENT_SCHEMA_VERSION = '006';
+export const REQUIRED_SCHEMA_VERSIONS = ['004', '005'] as const;
+export const CURRENT_SCHEMA_VERSION = '005';
 
 export const MIGRATION_FILES = [
   {
