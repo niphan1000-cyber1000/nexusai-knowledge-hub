@@ -98,7 +98,7 @@ if (!TEST_DATABASE_URL) {
     await repo.close();
   });
 
-  test('[LIVE PG] checkHealth reports connected after migrations 002-005 and all mandatory checks pass', async () => {
+  test('[LIVE PG] checkHealth reports connected after migrations 002-006 and all mandatory checks pass', async () => {
     const health = await repo.checkHealth();
     assert.equal(health.status, 'connected', `Expected connected health, got: ${health.status} (${health.detail})`);
     assert.equal(repo.isConnected(), true);
