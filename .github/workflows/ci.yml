@@ -58,17 +58,6 @@ jobs:
 
   redis-integration:
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli -a nexus_redis_test_pass ping | grep PONG"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-        entrypoint: ["redis-server", "--requirepass", "nexus_redis_test_pass"]
     env:
       TEST_REDIS_URL: redis://:nexus_redis_test_pass@127.0.0.1:6379/0
       REQUIRE_LIVE_REDIS_TESTS: "true"
@@ -79,8 +68,24 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Start Redis 7 container with password auth
+        run: |
+          docker run -d --name nexus-redis-test -p 6379:6379 redis:7-alpine redis-server --requirepass nexus_redis_test_pass
+          for i in $(seq 1 20); do
+            if docker exec nexus-redis-test redis-cli --no-auth-warning -a nexus_redis_test_pass ping | grep -q PONG; then
+              echo "Redis is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Redis failed to become ready in time."
+          docker logs nexus-redis-test
+          exit 1
       - name: Run mandatory live Redis rate limiter integration tests
         run: npm run test:redis-live
+      - name: Stop Redis test container
+        if: always()
+        run: docker rm -f nexus-redis-test || true
 
   browser-e2e:
     runs-on: ubuntu-latest
