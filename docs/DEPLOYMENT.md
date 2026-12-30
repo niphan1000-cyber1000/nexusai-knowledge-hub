@@ -107,7 +107,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_full_enterpri
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_thai_pg_trgm_and_english_fts.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/004_oidc_sessions_and_retention.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/006_auth_pagination_indexes.sql
 ```
+
+*(Note: Migrations `002` through `005` are mandatory for readiness and startup; migration `006` provides optional pagination and authorization performance indexes and is not mandatory for app startup).*
 
 ---
 

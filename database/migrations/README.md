@@ -7,9 +7,9 @@
 3. `003_thai_pg_trgm_and_english_fts.sql` — Idempotent upgrade enabling `pg_trgm`, adding `idx_chunks_trgm_gin` for Thai/multilingual substring search, and indexing `document_chunks.tsv` on `'english'`.
 4. `004_oidc_sessions_and_retention.sql` — Adds `oidc_sessions` (encrypted OIDC access tokens keyed by HMAC-SHA256 session ID digest) and separates `audit_retention_days` vs `chat_retention_days` in `application_settings`.
 5. `005_oauth_pending_states_and_agent_lifecycle.sql` — Adds `oauth_pending_states` (distributed single-use PKCE state/nonce store with TTL) and `agent_executions.failure_reason`.
-6. `006_auth_pagination_indexes.sql` — Adds authorization and pagination performance indexes (`CREATE INDEX CONCURRENTLY` executed outside transaction blocks).
+6. `006_auth_pagination_indexes.sql` — Adds authorization and pagination performance indexes.
 
-For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005` -> `006`** in order (do **not** run legacy `001` first). Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes.
+For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005` -> `006`** in order (do **not** run legacy `001` first). Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes (migration `006` indexes are optional performance enhancements and not strictly required for startup).
 
 ## Running Migrations
 
@@ -21,7 +21,19 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/006_auth_pagination_indexes.sql
 ```
 
-Or run programmatically via `runEnterpriseMigrations(pool)` in `server/services/migrations.ts`, which applies `002`–`005` atomically inside a single transaction.
+Or run programmatically via `runEnterpriseMigrations(pool)` in `server/services/migrations.ts`, which applies `002`–`006` atomically inside a single transaction.
+
+### Manual Concurrency Indexing for Large Production Tables
+If `006_auth_pagination_indexes.sql` needs to be applied concurrently without locking writes on large production tables, execute each index creation statement manually outside a transaction block:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_documents_live_updated ON documents (is_demo_data, updated_at DESC, id DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_documents_kb_dept_class_status ON documents (knowledge_base_id, department, classification, processing_status) WHERE is_demo_data = FALSE;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_conversations_live_updated ON conversations (is_demo_data, updated_at DESC, id DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_runs_live_started ON agent_executions (is_demo_data, started_at DESC, id DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_runs_pending_approval ON agent_executions (started_at DESC, id DESC) WHERE is_demo_data = FALSE AND pending_approval IS NOT NULL;
+INSERT INTO schema_migrations (version, name) VALUES ('006', '006_auth_pagination_indexes') ON CONFLICT (version) DO NOTHING;
+```
 
 ## Embedding Dimension Alignment
 

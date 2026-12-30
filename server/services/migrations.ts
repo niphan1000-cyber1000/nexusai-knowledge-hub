@@ -57,7 +57,7 @@ export const REQUIRED_SCHEMA_INDEXES = [
 ] as const;
 
 export const REQUIRED_SCHEMA_VERSIONS = ['004', '005'] as const;
-export const CURRENT_SCHEMA_VERSION = '005';
+export const CURRENT_SCHEMA_VERSION = '006';
 
 export const MIGRATION_FILES = [
   {
