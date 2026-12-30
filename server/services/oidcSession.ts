@@ -320,42 +320,72 @@ export function getRedirectUri(req?: Request, callbackPath = '/auth/callback'): 
   return `${getAppUrl(req)}${callbackPath}`;
 }
 
-export function isHttpsRequest(req: Request): boolean {
-  const appUrl = process.env['APP_URL']?.trim();
-  if (appUrl && appUrl !== 'MY_APP_URL' && appUrl.startsWith('https://')) {
+export function isHttpsRequest(req: Request, opts?: { appUrl?: string }): boolean {
+  const rawAppUrl =
+    opts && 'appUrl' in opts ? opts.appUrl?.trim() : process.env['APP_URL']?.trim();
+  if (rawAppUrl && rawAppUrl !== 'MY_APP_URL' && rawAppUrl.startsWith('https://')) {
     return true;
   }
   if (req.secure) return true;
-  const proto = req.headers['x-forwarded-proto'];
-  if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
-    return true;
-  }
   return false;
 }
 
-export function isAllowedCookieMutationOrigin(req: Request): boolean {
+export function isAllowedCookieMutationOrigin(
+  req: Request,
+  opts?: { appUrl?: string; nodeEnv?: string },
+): boolean {
   const origin = req.headers.origin;
-  if (!origin) return false;
-  let parsedOrigin: string;
+  if (!origin || origin === 'null') return false;
+
+  let parsedUrl: URL;
   try {
-    parsedOrigin = new URL(origin).origin;
+    parsedUrl = new URL(origin);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return false;
+    }
   } catch {
     return false;
   }
-  const envAppUrl = process.env['APP_URL']?.trim();
-  if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
+  const parsedOrigin = parsedUrl.origin;
+
+  const nodeEnv = opts?.nodeEnv ?? process.env['NODE_ENV'] ?? 'development';
+  const rawAppUrl =
+    opts && 'appUrl' in opts ? opts.appUrl?.trim() : process.env['APP_URL']?.trim();
+  const hasConfiguredAppUrl = Boolean(rawAppUrl && rawAppUrl !== 'MY_APP_URL');
+
+  if (hasConfiguredAppUrl && rawAppUrl) {
     try {
-      if (parsedOrigin === new URL(envAppUrl).origin) return true;
+      const configuredOrigin = new URL(rawAppUrl).origin;
+      if (parsedOrigin === configuredOrigin) {
+        return true;
+      }
+      if (nodeEnv === 'production') {
+        return false;
+      }
     } catch {
-      // Ignore malformed APP_URL
+      return false;
     }
   }
+
+  // Fail closed in production: never derive trusted CSRF origins from Host, X-Forwarded-Host, or X-Forwarded-Proto.
+  if (nodeEnv === 'production') {
+    return false;
+  }
+
+  // Local dev/test fallback outside production: allow direct loopback Host using actual TLS state.
+  // Never honor X-Forwarded-Host or X-Forwarded-Proto for CSRF trust decisions.
+  const rawHost = req.headers.host?.trim();
+  if (!rawHost) return false;
   try {
-    if (parsedOrigin === new URL(getRequestOrigin(req)).origin) return true;
+    const scheme = req.socket && 'encrypted' in req.socket && req.socket.encrypted ? 'https' : 'http';
+    const directLocalOrigin = new URL(`${scheme}://${rawHost}`);
+    if (!isLoopbackHostname(directLocalOrigin.hostname)) {
+      return false;
+    }
+    return parsedOrigin === directLocalOrigin.origin;
   } catch {
     return false;
   }
-  return false;
 }
 
 export function parseCookieHeader(header: string | undefined): Record<string, string> {
@@ -384,9 +414,10 @@ export function setCookieAttributeHeader(
     req: Request;
     path: string;
     maxAgeSeconds?: number;
+    appUrl?: string;
   },
 ): void {
-  const https = isHttpsRequest(opts.req);
+  const https = isHttpsRequest(opts.req, { appUrl: opts.appUrl });
   const segments = [
     `${name}=${encodeURIComponent(value)}`,
     `Path=${opts.path}`,
@@ -410,8 +441,14 @@ export function setCookieAttributeHeader(
   }
 }
 
-export function clearCookieAttributeHeader(res: Response, name: string, req: Request, cookiePath: string): void {
-  setCookieAttributeHeader(res, name, '', { req, path: cookiePath, maxAgeSeconds: 0 });
+export function clearCookieAttributeHeader(
+  res: Response,
+  name: string,
+  req: Request,
+  cookiePath: string,
+  appUrl?: string,
+): void {
+  setCookieAttributeHeader(res, name, '', { req, path: cookiePath, maxAgeSeconds: 0, appUrl });
 }
 
 export function createPkcePair(): { codeVerifier: string; codeChallenge: string } {

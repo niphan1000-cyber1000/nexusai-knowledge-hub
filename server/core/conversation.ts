@@ -3,6 +3,7 @@
  * and bounded conversation history formatting.
  */
 import type {
+  AgentExecution,
   ChatMessage,
   Conversation,
   DocumentRecord,
@@ -11,7 +12,7 @@ import type {
   User,
 } from '../../shared/types';
 import { tokenize } from './retrieval';
-import { isAuthorizedForKbAndDocument } from './security';
+import { isAuthorizedForDocument, isAuthorizedForKbAndDocument } from './security';
 
 export const REDACTED_EVIDENCE_MESSAGE =
   '[Redacted: Referenced source document was deleted or is no longer accessible under your current permissions.]';
@@ -135,6 +136,76 @@ export function reauthorizeConversation(
   return {
     ...conversation,
     messages: conversation.messages.map((msg) => reauthorizeMessage(msg, user, kbMap, docMap)),
+  };
+}
+
+/**
+ * Reauthorizes an agent execution against current Knowledge Base and Document permissions.
+ * Redacts output, citations, and pending approval payloads if any referenced evidence or target
+ * document became unauthorized or was deleted.
+ */
+export function reauthorizeAgentExecution(
+  run: AgentExecution,
+  user: User,
+  kbMap: ReadonlyMap<string, KnowledgeBase>,
+  docMap: ReadonlyMap<string, DocumentRecord>,
+): AgentExecution {
+  const rawCitations = run.citations ?? [];
+  const authorizedCitations = rawCitations.filter((cit) => {
+    if (!cit.documentId) return false;
+    const doc = docMap.get(cit.documentId);
+    if (!doc) return false;
+    const kb = kbMap.get(doc.knowledgeBaseId);
+    return kb
+      ? isAuthorizedForKbAndDocument(user, kb, doc)
+      : isAuthorizedForDocument(user, doc.department, doc.classification);
+  });
+
+  let targetRevoked = false;
+  if (run.targetDocumentId) {
+    const targetDoc = docMap.get(run.targetDocumentId);
+    if (!targetDoc) {
+      targetRevoked = true;
+    } else {
+      const targetKb = kbMap.get(targetDoc.knowledgeBaseId);
+      const allowed = targetKb
+        ? isAuthorizedForKbAndDocument(user, targetKb, targetDoc)
+        : isAuthorizedForDocument(user, targetDoc.department, targetDoc.classification);
+      if (!allowed) targetRevoked = true;
+    }
+  }
+
+  const revokedCitations = rawCitations.length - authorizedCitations.length;
+  if (!targetRevoked && revokedCitations === 0) {
+    return run;
+  }
+
+  const authorizedRefs = Array.from(new Set(authorizedCitations.map((c) => c.sourceReference)));
+  return {
+    ...run,
+    citations: targetRevoked ? [] : authorizedCitations,
+    finalOutput: REDACTED_EVIDENCE_MESSAGE,
+    steps: run.steps.map((step) =>
+      step.stage === 'Knowledge retrieval' || step.stage === 'Analysis'
+        ? {
+            ...step,
+            title: step.stage === 'Knowledge retrieval' ? 'Knowledge retrieval (redacted)' : step.title,
+            detail: REDACTED_EVIDENCE_MESSAGE,
+            toolOutputSummary: 'Redacted due to authorization change.',
+          }
+        : step,
+    ),
+    pendingApproval: run.pendingApproval
+      ? {
+          ...run.pendingApproval,
+          actionDescription: REDACTED_EVIDENCE_MESSAGE,
+          proposedPayload: {
+            ...run.pendingApproval.proposedPayload,
+            citedSources: targetRevoked ? [] : authorizedRefs,
+            evidenceRedacted: true,
+          },
+        }
+      : undefined,
   };
 }
 

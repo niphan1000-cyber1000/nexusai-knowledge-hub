@@ -74,21 +74,55 @@ jobs:
 
   security-and-docker:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Dependency vulnerability check (high+)
-        run: npm audit --omit=dev --audit-level=high
-      - name: Secret leak check
+      - name: Gitleaks secret history scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pattern-based credential scan
         run: |
           if grep -rnE "AIza[0-9A-Za-z_-]{20,}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----" \
             --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.git .; then
             echo "Potential unredacted secret found in repository!"
             exit 1
           fi
+      - name: Dependency vulnerability check (high+)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Generate Node.js CycloneDX SBOM
+        run: npm sbom --omit=dev --sbom-format=cyclonedx > sbom-npm.cdx.json
       - name: Build multi-stage non-root Docker image
         run: docker build -t nexusai-knowledge-hub:ci .
+      - name: Trivy container image vulnerability scan (CRITICAL, HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: nexusai-knowledge-hub:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Generate container CycloneDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: nexusai-knowledge-hub:ci
+          format: cyclonedx
+          output: sbom-container.cdx.json
+      - name: Upload CycloneDX SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexusai-sboms
+          path: |
+            sbom-npm.cdx.json
+            sbom-container.cdx.json
+          retention-days: 30

@@ -8,6 +8,39 @@
 import { GoogleGenAI } from '@google/genai';
 
 export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
+export const REQUIRED_PGVECTOR_DIMENSIONS = 768;
+
+export const SUPPORTED_GEMINI_GENERATION_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+] as const;
+
+export const SUPPORTED_GEMINI_EMBEDDING_MODELS = [GEMINI_EMBEDDING_MODEL] as const;
+
+const DEPRECATED_GEMINI_MODEL_PATTERNS = [
+  /^gemini-1\./i,
+  /^gemini-pro$/i,
+  /^gemini-pro-vision$/i,
+  /^gemini-2\.0(?:$|-)/i,
+] as const;
+
+export function isKnownSupportedGeminiGenerationModel(model: string): boolean {
+  const clean = model?.trim();
+  if (!clean) return false;
+  if (DEPRECATED_GEMINI_MODEL_PATTERNS.some((re) => re.test(clean))) {
+    return false;
+  }
+  return (SUPPORTED_GEMINI_GENERATION_MODELS as readonly string[]).includes(clean);
+}
+
+export function isKnownSupportedGeminiEmbeddingModel(model: string): boolean {
+  const clean = model?.trim();
+  return Boolean(clean && (SUPPORTED_GEMINI_EMBEDDING_MODELS as readonly string[]).includes(clean));
+}
 
 export function getDefaultGeminiModel(): string {
   return process.env.GEMINI_DEFAULT_MODEL?.trim() || 'gemini-helium';
@@ -28,6 +61,11 @@ export function getAllowedGeminiModels(): string[] {
 
 export function getConfiguredEmbeddingModel(): string {
   return process.env.GEMINI_EMBEDDING_MODEL?.trim() || GEMINI_EMBEDDING_MODEL;
+}
+
+export function getConfiguredEmbeddingDimensions(): number {
+  const raw = Number(process.env.EMBEDDING_DIMENSIONS ?? REQUIRED_PGVECTOR_DIMENSIONS);
+  return Number.isInteger(raw) && raw > 0 ? raw : REQUIRED_PGVECTOR_DIMENSIONS;
 }
 
 let cachedClient: GoogleGenAI | null = null;
@@ -56,10 +94,12 @@ function makeGeminiError(message: string, code: string, status: number): Error &
 
 export function assertSupportedGenerationModel(model: string, allowedOverride?: string[]): string {
   const clean = model?.trim();
-  const allowed = allowedOverride?.length ? allowedOverride : getAllowedGeminiModels();
-  if (!clean || !allowed.includes(clean)) {
+  const allowed = (allowedOverride?.length ? allowedOverride : getAllowedGeminiModels()).filter((m) =>
+    isKnownSupportedGeminiGenerationModel(m),
+  );
+  if (!clean || !isKnownSupportedGeminiGenerationModel(clean) || !allowed.includes(clean)) {
     throw makeGeminiError(
-      `Unsupported Gemini model "${clean || '(empty)'}". Allowed models: ${allowed.join(', ')}.`,
+      `Unsupported Gemini model "${clean || '(empty)'}". Supported allowlisted models: ${allowed.join(', ')}.`,
       'UNSUPPORTED_MODEL',
       400,
     );
@@ -69,6 +109,13 @@ export function assertSupportedGenerationModel(model: string, allowedOverride?: 
 
 export function assertCompatibleEmbeddingModel(model?: string): string {
   const configured = getConfiguredEmbeddingModel();
+  if (!isKnownSupportedGeminiEmbeddingModel(configured)) {
+    throw makeGeminiError(
+      `Unsupported configured Gemini embedding model "${configured}". Supported models: ${SUPPORTED_GEMINI_EMBEDDING_MODELS.join(', ')}.`,
+      'UNSUPPORTED_EMBEDDING_MODEL',
+      400,
+    );
+  }
   if (model && model.trim() !== configured) {
     throw makeGeminiError(
       `Incompatible embedding model "${model.trim()}". Server requires "${configured}".`,
@@ -434,12 +481,26 @@ export async function streamGroundedResponse(
 export async function embedTextsWithGemini(
   texts: string[],
   expectedDimensions?: number,
-  opts?: { embeddingModel?: string; timeoutMs?: number; maxRetries?: number; signal?: AbortSignal },
+  opts?: {
+    embeddingModel?: string;
+    timeoutMs?: number;
+    maxRetries?: number;
+    signal?: AbortSignal;
+    client?: GoogleGenAI;
+  },
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
   throwIfAborted(opts?.signal);
   const embeddingModel = assertCompatibleEmbeddingModel(opts?.embeddingModel);
-  const ai = getClient();
+  const targetDimensions = expectedDimensions ?? getConfiguredEmbeddingDimensions();
+  if (!Number.isInteger(targetDimensions) || targetDimensions <= 0) {
+    throw makeGeminiError(
+      `Invalid target embedding dimensionality "${String(targetDimensions)}". Must match PostgreSQL vector(${REQUIRED_PGVECTOR_DIMENSIONS}).`,
+      'EMBEDDING_DIMENSION_MISMATCH',
+      400,
+    );
+  }
+  const ai = opts?.client ?? getClient();
   const vectors: number[][] = new Array(texts.length);
   const concurrency = Math.min(4, texts.length);
   const timeoutMs = opts?.timeoutMs ?? 20_000;
@@ -459,7 +520,7 @@ export async function embedTextsWithGemini(
             model: embeddingModel,
             contents: texts[idx],
             config: {
-              ...(expectedDimensions ? { outputDimensionality: expectedDimensions } : {}),
+              outputDimensionality: targetDimensions,
               httpOptions: {
                 timeout: timeoutMs,
                 fetchOptions: { signal: requestSignal },
@@ -477,22 +538,25 @@ export async function embedTextsWithGemini(
           502,
         );
       }
+      if (vals.length !== targetDimensions) {
+        throw makeGeminiError(
+          `Embedding dimension mismatch returned by Gemini for item ${idx} (${vals.length} vs expected vector(${targetDimensions})).`,
+          'EMBEDDING_DIMENSION_MISMATCH',
+          502,
+        );
+      }
+      if (!vals.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        throw makeGeminiError(
+          `Gemini returned non-finite values in embedding vector for item ${idx}.`,
+          'EMBEDDING_INVALID_RESPONSE',
+          502,
+        );
+      }
       vectors[idx] = vals;
     }
   };
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  const actualDim = expectedDimensions ?? vectors[0].length;
-  for (let i = 0; i < vectors.length; i += 1) {
-    if (!vectors[i] || vectors[i].length !== actualDim) {
-      throw makeGeminiError(
-        `Embedding dimension mismatch returned by Gemini for item ${i} (${vectors[i]?.length ?? 0} vs expected ${actualDim}).`,
-        'EMBEDDING_DIMENSION_MISMATCH',
-        502,
-      );
-    }
-  }
   return vectors;
 }
 

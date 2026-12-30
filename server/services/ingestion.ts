@@ -33,7 +33,7 @@ import {
   normalizeText,
 } from '../core/retrieval';
 import { extractDocxText, extractPdfPages } from './documentExtractor';
-import { embedTextsWithGemini, isGeminiConfigured } from './gemini';
+import { assertCompatibleEmbeddingModel, embedTextsWithGemini, isGeminiConfigured } from './gemini';
 import type { KnowledgeRepository } from './repository';
 
 export interface IngestionServiceDeps {
@@ -191,10 +191,10 @@ async function generateChunkEmbeddings(
     }
   }
 
-  const activeEmbeddingModel = deps.embeddingModel?.trim() || LIVE_EMBEDDING_MODEL;
+  const activeEmbeddingModel = assertCompatibleEmbeddingModel(deps.embeddingModel);
   return {
     vectors,
-    embeddingSource: activeEmbeddingModel === LIVE_EMBEDDING_MODEL ? 'gemini-embedding-2' : 'gemini-embedding-2',
+    embeddingSource: 'gemini-embedding-2',
     embeddingModel: activeEmbeddingModel,
     embeddingDimensions: dims,
   };

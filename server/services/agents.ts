@@ -20,9 +20,16 @@ import type {
 } from '../../shared/types';
 import { AGENT_DEFINITIONS } from '../data/seed';
 import { isAuthorizedForDocument, isAuthorizedForKbAndDocument, scanPii, scanPromptInjection } from '../core/security';
+import { REDACTED_EVIDENCE_MESSAGE } from '../core/conversation';
 import { sanitizeFailureReason } from '../core/agentStateMachine';
 import { estimateApiCostUsd } from '../core/evaluation';
-import { generateGroundedResponse, isGeminiConfigured, raceWithAbortSignal } from './gemini';
+import {
+  assertSupportedGenerationModel,
+  generateGroundedResponse,
+  getDefaultGeminiModel,
+  isGeminiConfigured,
+  raceWithAbortSignal,
+} from './gemini';
 import type { KnowledgeRepository } from './repository';
 import type { CentralizedRetrievalService } from './retrievalService';
 
@@ -35,6 +42,7 @@ export interface AgentServiceDeps {
   coordinator?: AgentExecutionCoordinator;
   executionTimeoutMs?: number;
   maxStepsOverride?: number;
+  allowedModels?: string[];
 }
 
 function makeAgentError(message: string, code: string, status: number): Error & { code: string; status: number } {
@@ -183,7 +191,7 @@ export async function runAgentExecution(
   let generationDurationMs = 0;
   let inputTokens = Math.ceil(params.objective.length / 4);
   let outputTokens = 0;
-  let modelUsed = mode === 'LIVE' ? 'gemini-pending' : 'deterministic-demo-agent';
+  let modelUsed = mode === 'LIVE' ? getDefaultGeminiModel() : 'deterministic-demo-agent';
   let usageType: 'actual-recorded' | 'estimated' | 'demo-metric' = mode === 'DEMO' ? 'demo-metric' : 'estimated';
 
   const buildExecutionSnapshot = (
@@ -268,6 +276,63 @@ export async function runAgentExecution(
     }
 
     const settings = await repository.getSettings();
+    if (mode === 'LIVE') {
+      modelUsed = assertSupportedGenerationModel(settings.aiModel.defaultModel, deps.allowedModels);
+    }
+
+    const verifyMidflightAuthorization = async () => {
+      const [freshUserRecord, allKbs, allDocs] = await Promise.all([
+        repository.getUserById(params.user.id).catch(() => null),
+        repository.listKnowledgeBases(),
+        repository.listDocuments(),
+      ]);
+      const activeUser = freshUserRecord ?? params.user;
+      const kbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
+      const docMap = new Map(allDocs.map((d) => [d.id, d]));
+
+      if (params.targetDocumentId) {
+        const freshTarget = docMap.get(params.targetDocumentId);
+        if (!freshTarget) {
+          throw makeAgentError(
+            'Target document was deleted during agent execution.',
+            'AUTHORIZATION_REVOKED',
+            403,
+          );
+        }
+        const freshKb = kbMap.get(freshTarget.knowledgeBaseId);
+        const allowed = freshKb
+          ? isAuthorizedForKbAndDocument(activeUser, freshKb, freshTarget)
+          : isAuthorizedForDocument(activeUser, freshTarget.department, freshTarget.classification);
+        if (!allowed) {
+          throw makeAgentError(
+            'Authorization for target document was revoked during agent execution.',
+            'AUTHORIZATION_REVOKED',
+            403,
+          );
+        }
+      }
+
+      if (citations.length > 0) {
+        const remaining = citations.filter((cit) => {
+          const doc = docMap.get(cit.documentId);
+          if (!doc) return false;
+          const kb = kbMap.get(doc.knowledgeBaseId);
+          return kb
+            ? isAuthorizedForKbAndDocument(activeUser, kb, doc)
+            : isAuthorizedForDocument(activeUser, doc.department, doc.classification);
+        });
+        if (remaining.length < citations.length) {
+          citations.splice(0, citations.length, ...remaining);
+          if (remaining.length === 0) {
+            throw makeAgentError(
+              'Authorization for retrieved source evidence was revoked during agent execution.',
+              'AUTHORIZATION_REVOKED',
+              403,
+            );
+          }
+        }
+      }
+    };
 
     // Step 1: Objective & Prompt-Injection Screening
     await assertNotCancelledOrExceededStep();
@@ -415,7 +480,8 @@ export async function runAgentExecution(
     const afterStep3 = await persistProgress(buildExecutionSnapshot({ status: 'Running', finalOutput: '' }));
     if (afterStep3.status === 'Cancelled') return afterStep3;
 
-    // Step 4: Analysis (abort-aware)
+    // Step 4: Mid-flight authorization re-verification + Analysis (abort-aware)
+    await verifyMidflightAuthorization();
     await assertNotCancelledOrExceededStep();
     const s4Start = Date.now();
     const piiHits = targetDoc?.rawText ? scanPii(targetDoc.rawText) : [];
@@ -453,6 +519,7 @@ export async function runAgentExecution(
           thinkingLevel: settings.aiModel.thinkingLevel,
           maxOutputTokens: settings.aiModel.maxOutputTokens,
           timeoutMs,
+          allowedModels: deps.allowedModels,
           signal: controller.signal,
         }),
         controller.signal,
@@ -555,10 +622,11 @@ ${
       timestamp: new Date().toISOString(),
     });
 
-    // Final atomic check right before persisting terminal/approval status.
+    // Final atomic cancellation and mid-flight authorization checks right before persisting terminal/approval status.
     if (await isRunCancelled()) {
       return await repository.cancelAgentExecution(runId);
     }
+    await verifyMidflightAuthorization();
 
     const totalDuration = Date.now() - startedAtMs;
     const finalized = await persistProgress(
@@ -643,6 +711,11 @@ ${
       return cancelledExec;
     }
 
+    const revokedDuringRun = code === 'AUTHORIZATION_REVOKED';
+    if (revokedDuringRun) {
+      citations.splice(0, citations.length);
+    }
+
     const sanitizedReason = coordinator.wasTimedOut(runId)
       ? `Agent execution exceeded ${timeoutMs}ms timeout limit.`
       : sanitizeFailureReason(err);
@@ -651,7 +724,7 @@ ${
       id: `${runId}-s-err`,
       stepNumber: steps.length + 1,
       stage: 'Final output',
-      title: 'Execution failed',
+      title: revokedDuringRun ? 'Authorization revoked during execution' : 'Execution failed',
       detail: sanitizedReason,
       durationMs: 0,
       status: 'failed',
@@ -663,7 +736,9 @@ ${
         status: 'Failed',
         completedAt: new Date().toISOString(),
         durationMs: totalDuration,
-        finalOutput: `Execution failed: ${sanitizedReason}`,
+        citations: [],
+        pendingApproval: undefined,
+        finalOutput: revokedDuringRun ? REDACTED_EVIDENCE_MESSAGE : `Execution failed: ${sanitizedReason}`,
         failureReason: sanitizedReason,
         severityEstimate: 'High',
       }),
@@ -676,7 +751,7 @@ ${
     await repository.recordTrace({
       operationType: 'agent-run',
       modelName: modelUsed,
-      status: 'Failed',
+      status: revokedDuringRun ? 'Blocked' : 'Failed',
       totalLatencyMs: totalDuration,
       retrievalDurationMs,
       generationDurationMs,
@@ -685,7 +760,13 @@ ${
       totalTokens: inputTokens + outputTokens,
       estimatedCostUsd: 0,
       usageType,
-      stages: [{ name: 'Agent execution failure', durationMs: totalDuration, status: 'error' }],
+      stages: [
+        {
+          name: revokedDuringRun ? 'Mid-flight authorization revoked' : 'Agent execution failure',
+          durationMs: totalDuration,
+          status: 'error',
+        },
+      ],
       errorSummary: sanitizedReason,
       isDemoData: mode === 'DEMO',
     }).catch(() => undefined);
@@ -693,11 +774,11 @@ ${
     await repository.recordAudit({
       actor: params.user.email,
       actorRole: params.user.role,
-      action: 'agent.failed',
+      action: revokedDuringRun ? 'agent.midflight_authorization_revoked' : 'agent.failed',
       resourceType: 'AgentExecution',
       resourceId: runId,
       severity: 'High',
-      outcome: 'Failed',
+      outcome: revokedDuringRun ? 'Denied' : 'Failed',
       metadata: { agentId: def.id, reason: sanitizedReason },
     }).catch(() => undefined);
 

@@ -505,3 +505,32 @@ export class SlidingWindowRateLimiter {
     };
   }
 }
+
+export function buildContentSecurityPolicy(opts: {
+  nodeEnv: string;
+  cspFrameAncestors?: string;
+  isHttps?: boolean;
+}): string {
+  const isProd = opts.nodeEnv === 'production';
+  const frameAncestors =
+    opts.cspFrameAncestors?.trim() ||
+    (isProd ? "'self'" : "'self' https://*.google.com https://*.googleapis.com https://*.aistudio.google.com");
+
+  const directives = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    `frame-ancestors ${frameAncestors}`,
+    "object-src 'none'",
+    isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    isProd ? "connect-src 'self'" : "connect-src 'self' ws: wss:",
+  ];
+  if (isProd && opts.isHttps) {
+    directives.push('upgrade-insecure-requests');
+  }
+  return directives.join('; ');
+}
+

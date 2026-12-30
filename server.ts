@@ -11,10 +11,12 @@ import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app';
 import {
   assertLiveSsoStartup,
+  assertSupportedGeminiConfig,
   checkLiveModeRequirements,
   isOidcSessionSecretValid,
   isTrustedAppUrlValid,
   loadRuntimeConfig,
+  validateConfiguredGeminiModels,
 } from './server/services/config';
 import { createOidcProviderFromEnv } from './server/services/oidcAuth';
 import { createRepository } from './server/services/repository';
@@ -22,6 +24,9 @@ import { createRepository } from './server/services/repository';
 async function start() {
   const config = loadRuntimeConfig();
   assertLiveSsoStartup(config);
+  if (config.mode === 'LIVE') {
+    assertSupportedGeminiConfig(config);
+  }
 
   const repository = createRepository(config.mode, config.databaseUrl, {
     expectedEmbeddingDimensions: config.embeddingDimensions,
@@ -41,6 +46,7 @@ async function start() {
   if (config.mode === 'LIVE') {
     await repository.checkHealth();
     if (config.failClosedOnLiveStartup) {
+      const geminiModelValidation = validateConfiguredGeminiModels(config);
       const check = checkLiveModeRequirements({
         authProviderConfigured: liveAuthProvider.isConfigured(),
         ssoConfigured: Boolean(config.oidcClientId),
@@ -49,6 +55,7 @@ async function start() {
           config.nodeEnv === 'production' ? isTrustedAppUrlValid(config.appUrl, config.nodeEnv) : true,
         databaseConnected: repository.isConnected(),
         geminiConfigured: config.geminiConfigured,
+        geminiModelIssues: geminiModelValidation.issues,
       });
       if (!check.ready) {
         await repository.close().catch(() => undefined);

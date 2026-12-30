@@ -569,6 +569,7 @@ export interface IntegrationStatus {
   database: IntegrationCheck;
   embeddings: IntegrationCheck;
   gemini: IntegrationCheck;
+  rateLimiter?: IntegrationCheck;
 }
 
 export interface WorkspaceDefaults {

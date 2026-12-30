@@ -4,7 +4,17 @@
  * Never exposes secrets to the browser. Prefers fail-closed defaults for LIVE mode.
  */
 import type { AppMode } from '../../shared/types';
-import { isGeminiConfigured } from './gemini';
+import {
+  getConfiguredEmbeddingDimensions,
+  isGeminiConfigured,
+  isKnownSupportedGeminiEmbeddingModel,
+  isKnownSupportedGeminiGenerationModel,
+  REQUIRED_PGVECTOR_DIMENSIONS,
+  SUPPORTED_GEMINI_EMBEDDING_MODELS,
+  SUPPORTED_GEMINI_GENERATION_MODELS,
+} from './gemini';
+
+export type RateLimitBackendMode = 'redis' | 'gateway' | 'memory';
 
 export interface RuntimeConfig {
   readonly mode: AppMode;
@@ -12,6 +22,7 @@ export interface RuntimeConfig {
   readonly port: number;
   readonly appUrl?: string;
   readonly trustProxy: boolean | number;
+  readonly cspFrameAncestors?: string;
   readonly databaseUrl: string | undefined;
   readonly embeddingDimensions: number;
   readonly geminiDefaultModel: string;
@@ -24,6 +35,14 @@ export interface RuntimeConfig {
   readonly allowLexicalFallbackInLive: boolean;
   readonly failClosedOnLiveStartup: boolean;
   readonly geminiConfigured: boolean;
+  readonly redisUrl?: string;
+  readonly rateLimitBackend: RateLimitBackendMode;
+  readonly rateLimitWindowMs: number;
+  readonly rateLimitMax: number;
+  readonly rateLimitChatMax: number;
+  readonly rateLimitEmbeddingsMax: number;
+  readonly rateLimitUploadMax: number;
+  readonly rateLimitAgentMax: number;
   readonly oidcIssuer?: string;
   readonly oidcAudience?: string;
   readonly oidcJwksUri?: string;
@@ -72,6 +91,12 @@ export function isTrustedAppUrlValid(appUrl?: string, nodeEnv = 'development'): 
   return true;
 }
 
+function parsePositiveInt(raw: unknown, fallback: number, min = 1, max = 1_000_000): number {
+  const n = Number(raw);
+  if (Number.isInteger(n) && n >= min && n <= max) return n;
+  return fallback;
+}
+
 export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
   const nodeEnv = overrides?.nodeEnv ?? process.env.NODE_ENV ?? 'development';
   const rawModeEnv = process.env.APP_MODE?.trim().toUpperCase();
@@ -96,8 +121,16 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     else if (/^\d+$/.test(rawTrustProxy)) trustProxy = Number(rawTrustProxy);
   }
 
-  const rawDims = Number(overrides?.embeddingDimensions ?? process.env.EMBEDDING_DIMENSIONS ?? 768);
-  const embeddingDimensions = Number.isInteger(rawDims) && rawDims > 0 ? rawDims : 768;
+  const cspFrameAncestors =
+    overrides?.cspFrameAncestors !== undefined
+      ? overrides.cspFrameAncestors.trim() || undefined
+      : process.env.CSP_FRAME_ANCESTORS?.trim() || undefined;
+
+  const rawDims = Number(
+    overrides?.embeddingDimensions ?? process.env.EMBEDDING_DIMENSIONS ?? REQUIRED_PGVECTOR_DIMENSIONS,
+  );
+  const embeddingDimensions =
+    Number.isInteger(rawDims) && rawDims > 0 ? rawDims : getConfiguredEmbeddingDimensions();
 
   const geminiDefaultModel =
     overrides?.geminiDefaultModel?.trim() ||
@@ -144,6 +177,46 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
       .map((s) => s.trim())
       .filter(Boolean);
 
+  const redisUrl =
+    overrides?.redisUrl !== undefined
+      ? overrides.redisUrl?.trim() || undefined
+      : process.env.REDIS_URL?.trim() || undefined;
+  const rawRlBackend = (overrides?.rateLimitBackend ?? process.env.RATE_LIMIT_BACKEND)?.trim().toLowerCase();
+  const rateLimitBackend: RateLimitBackendMode =
+    rawRlBackend === 'redis'
+      ? 'redis'
+      : rawRlBackend === 'gateway'
+        ? 'gateway'
+        : rawRlBackend === 'memory'
+          ? 'memory'
+          : redisUrl
+            ? 'redis'
+            : 'memory';
+
+  const rateLimitWindowMs = parsePositiveInt(
+    overrides?.rateLimitWindowMs ?? process.env.RATE_LIMIT_WINDOW_MS,
+    60_000,
+    1000,
+    3_600_000,
+  );
+  const rateLimitMax = parsePositiveInt(overrides?.rateLimitMax ?? process.env.RATE_LIMIT_MAX, 180);
+  const rateLimitChatMax = parsePositiveInt(
+    overrides?.rateLimitChatMax ?? process.env.RATE_LIMIT_CHAT_MAX,
+    30,
+  );
+  const rateLimitEmbeddingsMax = parsePositiveInt(
+    overrides?.rateLimitEmbeddingsMax ?? process.env.RATE_LIMIT_EMBEDDINGS_MAX,
+    40,
+  );
+  const rateLimitUploadMax = parsePositiveInt(
+    overrides?.rateLimitUploadMax ?? process.env.RATE_LIMIT_UPLOAD_MAX,
+    15,
+  );
+  const rateLimitAgentMax = parsePositiveInt(
+    overrides?.rateLimitAgentMax ?? process.env.RATE_LIMIT_AGENT_MAX,
+    10,
+  );
+
   // DEMO identity header is strictly disabled in LIVE mode regardless of env var.
   const allowDemoIdentity =
     mode === 'DEMO' && (overrides?.allowDemoIdentity ?? process.env.ENABLE_DEMO_IDENTITY !== 'false');
@@ -162,6 +235,7 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     port: overrides?.port ?? Number(process.env.PORT ?? 3000),
     appUrl,
     trustProxy,
+    cspFrameAncestors,
     databaseUrl,
     embeddingDimensions,
     geminiDefaultModel,
@@ -174,6 +248,14 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     allowLexicalFallbackInLive,
     failClosedOnLiveStartup,
     geminiConfigured,
+    redisUrl,
+    rateLimitBackend,
+    rateLimitWindowMs,
+    rateLimitMax,
+    rateLimitChatMax,
+    rateLimitEmbeddingsMax,
+    rateLimitUploadMax,
+    rateLimitAgentMax,
     oidcIssuer: overrides?.oidcIssuer ?? (process.env.OIDC_ISSUER?.trim() || undefined),
     oidcAudience: overrides?.oidcAudience ?? (process.env.OIDC_AUDIENCE?.trim() || undefined),
     oidcJwksUri: overrides?.oidcJwksUri ?? (process.env.OIDC_JWKS_URI?.trim() || undefined),
@@ -184,6 +266,46 @@ export function loadRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCo
     oidcTokenUrl: overrides?.oidcTokenUrl ?? (process.env.OIDC_TOKEN_URL?.trim() || undefined),
     oidcScope: overrides?.oidcScope ?? (process.env.OIDC_SCOPE?.trim() || 'openid profile email'),
   });
+}
+
+export function validateConfiguredGeminiModels(
+  config: Pick<RuntimeConfig, 'geminiDefaultModel' | 'geminiAllowedModels' | 'geminiEmbeddingModel'>,
+): { valid: boolean; issues: string[] } {
+  const issues: string[] = [];
+  if (!isKnownSupportedGeminiGenerationModel(config.geminiDefaultModel)) {
+    issues.push(
+      `Unsupported GEMINI_DEFAULT_MODEL "${config.geminiDefaultModel}". Supported models: ${SUPPORTED_GEMINI_GENERATION_MODELS.join(', ')}.`,
+    );
+  }
+  const invalidAllowed = config.geminiAllowedModels.filter(
+    (m) => !isKnownSupportedGeminiGenerationModel(m),
+  );
+  if (invalidAllowed.length > 0) {
+    issues.push(
+      `Unsupported GEMINI_ALLOWED_MODELS entries (${invalidAllowed.join(', ')}). Supported models: ${SUPPORTED_GEMINI_GENERATION_MODELS.join(', ')}.`,
+    );
+  }
+  if (!isKnownSupportedGeminiEmbeddingModel(config.geminiEmbeddingModel)) {
+    issues.push(
+      `Unsupported GEMINI_EMBEDDING_MODEL "${config.geminiEmbeddingModel}". Supported models: ${SUPPORTED_GEMINI_EMBEDDING_MODELS.join(', ')}.`,
+    );
+  }
+  return { valid: issues.length === 0, issues };
+}
+
+export function assertSupportedGeminiConfig(
+  config: Pick<RuntimeConfig, 'geminiDefaultModel' | 'geminiAllowedModels' | 'geminiEmbeddingModel'>,
+): void {
+  const check = validateConfiguredGeminiModels(config);
+  if (!check.valid) {
+    const err = new Error(`Invalid Gemini model configuration: ${check.issues.join(' ')}`) as Error & {
+      code?: string;
+      status?: number;
+    };
+    err.code = 'UNSUPPORTED_MODEL';
+    err.status = 400;
+    throw err;
+  }
 }
 
 export function assertLiveSsoSessionSecret(
@@ -221,6 +343,8 @@ export function checkLiveModeRequirements(params: {
   trustedAppUrlValid?: boolean;
   databaseConnected: boolean;
   geminiConfigured: boolean;
+  geminiModelIssues?: string[];
+  rateLimiterIssues?: string[];
 }): LiveRequirementCheck {
   const missing: string[] = [];
   if (!params.authProviderConfigured) {
@@ -241,6 +365,12 @@ export function checkLiveModeRequirements(params: {
   }
   if (!params.geminiConfigured) {
     missing.push('GEMINI_API_KEY is not configured on the server for LIVE generation and embeddings.');
+  }
+  if (params.geminiModelIssues && params.geminiModelIssues.length > 0) {
+    missing.push(...params.geminiModelIssues);
+  }
+  if (params.rateLimiterIssues && params.rateLimiterIssues.length > 0) {
+    missing.push(...params.rateLimiterIssues);
   }
   return { ready: missing.length === 0, missing };
 }

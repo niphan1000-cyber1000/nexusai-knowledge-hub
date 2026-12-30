@@ -43,7 +43,7 @@ import type {
 import { AGENT_DEFINITIONS } from './data/seed';
 import { estimateTokens } from './core/retrieval';
 import {
-  SlidingWindowRateLimiter,
+  buildContentSecurityPolicy,
   canAccessAgentExecution,
   canAccessConversation,
   canCancelAgentExecution,
@@ -60,9 +60,11 @@ import {
 } from './core/security';
 import { computeHeuristicEvaluationMetrics, estimateApiCostUsd } from './core/evaluation';
 import {
+  REDACTED_EVIDENCE_MESSAGE,
   buildConversationalRetrievalQuery,
   buildDemoRagSynthesis,
   formatConversationHistoryForPrompt,
+  reauthorizeAgentExecution,
   reauthorizeConversation,
   reauthorizeMessage,
 } from './core/conversation';
@@ -95,6 +97,7 @@ import {
   deletePersistedOidcSession,
   getPersistedOidcSessionToken,
   isAllowedCookieMutationOrigin,
+  isHttpsRequest,
   isSafePublicHttpsUrl,
   parseCookieHeader,
   renderOAuthCallbackHtml,
@@ -110,8 +113,10 @@ import {
   isOidcSessionSecretValid,
   isTrustedAppUrlValid,
   loadRuntimeConfig,
+  validateConfiguredGeminiModels,
   type RuntimeConfig,
 } from './services/config';
+import { DistributedRateLimiter, type RateLimitBucket } from './services/rateLimiter';
 import { createRepository, type KnowledgeRepository } from './services/repository';
 import { CentralizedRetrievalService } from './services/retrievalService';
 
@@ -134,6 +139,11 @@ export interface CreateAppOptions {
     clientSecret?: string;
   }) => Promise<{ access_token?: string; id_token?: string }>;
   rateLimitMax?: number;
+  rateLimitChatMax?: number;
+  rateLimitEmbeddingsMax?: number;
+  rateLimitUploadMax?: number;
+  rateLimitAgentMax?: number;
+  rateLimitWindowMs?: number;
   agentExecutionTimeoutMs?: number;
   agentMaxConcurrentRuns?: number;
   agentMaxStepsOverride?: number;
@@ -229,6 +239,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     coordinator: agentCoordinator,
     executionTimeoutMs: options.agentExecutionTimeoutMs ?? config.agentExecutionTimeoutMs,
     maxStepsOverride: options.agentMaxStepsOverride,
+    allowedModels: config.geminiAllowedModels,
   };
 
   async function loadAuthorizationMaps() {
@@ -242,9 +253,67 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     };
   }
 
+  async function resolveCurrentUser(staleUser: User): Promise<User> {
+    try {
+      const fresh = await repository.getUserById(staleUser.id);
+      if (fresh) {
+        return {
+          ...fresh,
+          isSimulatedIdentity: staleUser.isSimulatedIdentity,
+        };
+      }
+    } catch {
+      // Preserve verified claim context if repository lookup is unavailable
+    }
+    return staleUser;
+  }
+
   const app = express();
   app.set('trust proxy', config.trustProxy);
-  const rateLimiter = new SlidingWindowRateLimiter(options.rateLimitMax ?? 180, 60_000);
+  const rateLimiter = new DistributedRateLimiter({
+    backend: config.rateLimitBackend,
+    redisUrl: config.redisUrl,
+    windowMs: options.rateLimitWindowMs ?? config.rateLimitWindowMs,
+    quotas: {
+      general: options.rateLimitMax ?? config.rateLimitMax,
+      chat: options.rateLimitChatMax ?? config.rateLimitChatMax,
+      embeddings: options.rateLimitEmbeddingsMax ?? config.rateLimitEmbeddingsMax,
+      upload: options.rateLimitUploadMax ?? config.rateLimitUploadMax,
+      agent: options.rateLimitAgentMax ?? config.rateLimitAgentMax,
+    },
+  });
+
+  function enforceQuota(bucket: RateLimitBucket) {
+    return (req: Request, res: Response, next: NextFunction) => {
+      const authedUser = getAuthenticatedUser(res);
+      const subjectKey = authedUser
+        ? `user:${authedUser.id}`
+        : `ip:${req.ip || req.socket.remoteAddress || 'local'}`;
+      const gatewayRemaining =
+        req.headers['x-ratelimit-remaining'] ?? req.headers['ratelimit-remaining'];
+      void rateLimiter
+        .consume(bucket, subjectKey, gatewayRemaining)
+        .then((result) => {
+          res.setHeader('X-RateLimit-Bucket', result.bucket);
+          res.setHeader('X-RateLimit-Limit', String(result.limit));
+          res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+          res.setHeader('X-RateLimit-Backend', result.backend);
+          if (!result.allowed) {
+            const retryAfterSec = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
+            res.setHeader('Retry-After', String(retryAfterSec));
+            sendError(
+              res,
+              429,
+              'RATE_LIMIT_EXCEEDED',
+              `Quota exceeded for "${bucket}" workload (${result.limit} requests per window). Retry after ${retryAfterSec}s.`,
+            );
+            return;
+          }
+          next();
+        })
+        .catch(next);
+    };
+  }
 
   app.disable('x-powered-by');
   const defaultJsonParser = express.json({ limit: '4mb' });
@@ -271,7 +340,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     });
   });
 
-  // Request ID, baseline security headers (iframe-safe), and optional CORS allowlist
+  // Request ID, browser security headers (CSP/HSTS/COOP/CORP, iframe-safe via frame-ancestors), and CORS allowlist
   app.use((req: Request, res: Response, next: NextFunction) => {
     const reqId = (req.headers['x-request-id'] as string) || `req-${crypto.randomUUID().slice(0, 8)}`;
     res.locals.requestId = reqId;
@@ -279,6 +348,22 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+
+    if (config.nodeEnv === 'production') {
+      const httpsReq = isHttpsRequest(req, { appUrl: config.appUrl });
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      res.setHeader(
+        'Content-Security-Policy',
+        buildContentSecurityPolicy({
+          nodeEnv: config.nodeEnv,
+          cspFrameAncestors: config.cspFrameAncestors,
+          isHttps: httpsReq,
+        }),
+      );
+    }
 
     const origin = req.headers.origin;
     if (origin && config.allowedOrigins.includes(origin)) {
@@ -299,17 +384,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     next();
   });
 
-  // Sliding-window rate limiting on /api routes
-  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-    const key = req.ip || req.socket.remoteAddress || 'local';
-    const result = rateLimiter.allow(key);
-    res.setHeader('X-RateLimit-Remaining', String(result.remaining));
-    if (!result.allowed) {
-      sendError(res, 429, 'RATE_LIMIT_EXCEEDED', 'Too many API requests. Please wait a moment and retry.');
-      return;
-    }
-    next();
-  });
+  // Distributed sliding/fixed-window rate limiting on all /api routes (general bucket)
+  app.use('/api', enforceQuota('general'));
 
   async function getIntegrationStatus(): Promise<IntegrationStatus> {
     const geminiOk = isGeminiAvailable();
@@ -362,6 +438,11 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           detail: 'Set GEMINI_API_KEY in server secrets to enable LIVE generation and embeddings.',
         };
 
+    const [rlHealth, geminiModelValidation] = await Promise.all([
+      rateLimiter.checkHealth(),
+      Promise.resolve(validateConfiguredGeminiModels(config)),
+    ]);
+
     const ssoEnabled = config.mode === 'LIVE' && Boolean(config.oidcClientId);
     const ssoSecretOk = isOidcSessionSecretValid(config.oidcSessionSecret);
     const trustedAppUrlOk =
@@ -374,6 +455,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       trustedAppUrlValid: trustedAppUrlOk,
       databaseConnected: repository.isConnected(),
       geminiConfigured: geminiOk,
+      geminiModelIssues: geminiModelValidation.issues,
+      rateLimiterIssues: rlHealth.issues,
     });
 
     const backendCheck =
@@ -395,6 +478,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       database: dbCheck,
       embeddings: embeddingsCheck,
       gemini: geminiCheck,
+      rateLimiter: rlHealth.check,
     };
   }
 
@@ -406,7 +490,11 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   });
 
   app.get('/api/health/ready', asyncHandler(async (_req, res) => {
-    const integrations = await getIntegrationStatus();
+    const [integrations, rlHealth] = await Promise.all([
+      getIntegrationStatus(),
+      rateLimiter.checkHealth(),
+    ]);
+    const geminiModelValidation = validateConfiguredGeminiModels(config);
     if (config.mode === 'LIVE') {
       const check = checkLiveModeRequirements({
         authProviderConfigured: liveAuthProvider.isConfigured(),
@@ -416,6 +504,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           config.nodeEnv === 'production' ? isTrustedAppUrlValid(config.appUrl, config.nodeEnv) : true,
         databaseConnected: repository.isConnected(),
         geminiConfigured: isGeminiAvailable(),
+        geminiModelIssues: geminiModelValidation.issues,
+        rateLimiterIssues: rlHealth.issues,
       });
       res.status(check.ready ? 200 : 503).json({
         status: check.ready ? 'ready' : 'not-ready',
@@ -567,6 +657,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       req,
       path: '/auth/callback',
       maxAgeSeconds: 600,
+      appUrl: config.appUrl,
     });
 
     const authUrl = new URL(authorizeUrl);
@@ -585,7 +676,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const cookieNonce = cookies[STATE_COOKIE_NAME];
-    clearCookieAttributeHeader(res, STATE_COOKIE_NAME, req, '/auth/callback');
+    clearCookieAttributeHeader(res, STATE_COOKIE_NAME, req, '/auth/callback', config.appUrl);
 
     const providerErr = typeof req.query.error === 'string' ? req.query.error : '';
     if (providerErr) {
@@ -717,6 +808,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         req,
         path: '/',
         maxAgeSeconds: timeoutMinutes * 60,
+        appUrl: config.appUrl,
       });
 
       await repository.recordAudit({
@@ -743,10 +835,16 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     }
   });
 
+  const validateCsrfOrigin = (req: Request) =>
+    isAllowedCookieMutationOrigin(req, {
+      appUrl: config.appUrl ?? '',
+      nodeEnv: config.nodeEnv,
+    });
+
   app.post('/api/auth/logout', asyncHandler(async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const sessionId = cookies[SESSION_COOKIE_NAME];
-    if (sessionId && !isAllowedCookieMutationOrigin(req)) {
+    if (sessionId && !validateCsrfOrigin(req)) {
       sendError(res, 403, 'CSRF_ORIGIN_REJECTED', 'Cross-origin logout request rejected.');
       return;
     }
@@ -754,7 +852,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       secretOverride: config.oidcSessionSecret,
       requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
     });
-    clearCookieAttributeHeader(res, SESSION_COOKIE_NAME, req, '/');
+    clearCookieAttributeHeader(res, SESSION_COOKIE_NAME, req, '/', config.appUrl);
     res.json({ ok: true });
   }));
 
@@ -776,7 +874,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
       });
     },
-    validateCookieMutationOrigin: isAllowedCookieMutationOrigin,
+    validateCookieMutationOrigin: validateCsrfOrigin,
   });
 
   app.use('/api', authMiddleware);
@@ -1259,6 +1357,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   app.post(
     '/api/documents/upload',
     requirePermission('knowledge:manage'),
+    enforceQuota('upload'),
     parseDocumentUploadBody,
     asyncHandler(async (req, res) => {
       const user = getAuthenticatedUser(res)!;
@@ -1404,7 +1503,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     res.json({ document: stripRawDocumentText(updated) });
   }));
 
-  app.post('/api/documents/:id/reindex', requirePermission('knowledge:manage'), asyncHandler(async (req, res) => {
+  app.post('/api/documents/:id/reindex', requirePermission('knowledge:manage'), enforceQuota('upload'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     const existing = await repository.getDocumentById(req.params.id);
     if (!existing) {
@@ -1455,7 +1554,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   // Semantic Search (uses centralized retrieval service)
   // ---------------------------------------------------------------------------
-  app.post('/api/search', requireAuth, asyncHandler(async (req, res) => {
+  app.post('/api/search', requireAuth, enforceQuota('embeddings'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     const parsed = SearchRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1899,7 +1998,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
     }
 
     const retStart = Date.now();
-    const { results: retrievedResults, meta: retrievalMeta } = await retrievalService.retrieve({
+    const { results: rawRetrievedResults, meta: retrievalMeta } = await retrievalService.retrieve({
       query: retrievalQuery,
       retrievalParams: {
         mode: searchMode,
@@ -1915,6 +2014,22 @@ Please rephrase your request as a factual question about authorized Apex Global 
       user: params.user,
     });
     const retrievalLatencyMs = Math.max(12, Date.now() - retStart);
+
+    // Mid-flight authorization check #1 (post-retrieval / pre-LLM): revoke stale access before generation/streaming.
+    const [preGenUser, preGenAuthMaps] = await Promise.all([
+      resolveCurrentUser(params.user),
+      loadAuthorizationMaps(),
+    ]);
+    const retrievedResults = rawRetrievedResults.filter((r) => {
+      const doc = preGenAuthMaps.docMap.get(r.documentId);
+      if (!doc) return false;
+      const kb = preGenAuthMaps.kbMap.get(doc.knowledgeBaseId);
+      return kb
+        ? isAuthorizedForKbAndDocument(preGenUser, kb, doc)
+        : isAuthorizedForDocument(preGenUser, doc.department, doc.classification);
+    });
+    const revokedPreGen = rawRetrievedResults.length > 0 && retrievedResults.length < rawRetrievedResults.length;
+    const allRevokedPreGen = rawRetrievedResults.length > 0 && retrievedResults.length === 0;
 
     const citations: Citation[] = retrievedResults.map((r) => ({
       id: `cit-${crypto.randomUUID()}`,
@@ -2000,7 +2115,15 @@ Please rephrase your request as a factual question about authorized Apex Global 
       return gen;
     };
 
-    if (retrievedResults.length === 0) {
+    if (allRevokedPreGen) {
+      answerText = REDACTED_EVIDENCE_MESSAGE;
+      groundingStatus = 'insufficient-evidence';
+      isSimulatedResponse = false;
+      usageType = mode === 'DEMO' ? 'demo-metric' : 'estimated';
+      outputTokens = estimateTokens(answerText);
+      generationLatencyMs = 2;
+      emitChunkedText(answerText);
+    } else if (retrievedResults.length === 0) {
       answerText =
         'I could not find enough relevant evidence in your **authorized** knowledge bases to answer this question. Try broadening your department or knowledge base filter, switching to Hybrid search, or uploading the missing policy document.';
       groundingStatus = 'insufficient-evidence';
@@ -2063,12 +2186,13 @@ Please rephrase your request as a factual question about authorized Apex Global 
       ? 0
       : estimateApiCostUsd(model, inputTokens, outputTokens, settings.aiModel.pricing);
 
-    const assistantMsg = {
+    const rawAssistantMsg = {
       id: `m-${crypto.randomUUID()}`,
       role: 'assistant' as const,
       content: answerText,
       timestamp: new Date().toISOString(),
       citations,
+      ...(allRevokedPreGen ? { evidenceRedacted: true } : {}),
       retrievalDetails: {
         mode: searchMode,
         modeExecuted: retrievalMeta.modeExecuted,
@@ -2118,17 +2242,53 @@ Please rephrase your request as a factual question about authorized Apex Global 
       feedback: null,
     };
 
+    // Mid-flight authorization check #2 (post-generation / pre-persistence):
+    // Re-verify fresh user & KB/Doc permissions before saving or returning response evidence.
+    const [postGenUser, postGenAuthMaps] = await Promise.all([
+      resolveCurrentUser(params.user),
+      loadAuthorizationMaps(),
+    ]);
+    const assistantMsg = reauthorizeMessage(
+      rawAssistantMsg,
+      postGenUser,
+      postGenAuthMaps.kbMap,
+      postGenAuthMaps.docMap,
+    );
+    const revokedMidflight = Boolean(revokedPreGen || allRevokedPreGen || assistantMsg.evidenceRedacted);
+
     conv.messages.push(userMsg, assistantMsg);
     conv.updatedAt = assistantMsg.timestamp;
-    await repository.saveConversation(conv);
+    const sanitizedConv = reauthorizeConversation(
+      conv,
+      postGenUser,
+      postGenAuthMaps.kbMap,
+      postGenAuthMaps.docMap,
+    );
+    await repository.saveConversation(sanitizedConv);
+
+    if (revokedMidflight) {
+      await repository.recordAudit({
+        actor: postGenUser.email,
+        actorRole: postGenUser.role,
+        action: 'chat.midflight_authorization_revoked',
+        resourceType: 'Conversation',
+        resourceId: sanitizedConv.id,
+        severity: 'High',
+        outcome: 'Denied',
+        metadata: {
+          stage: allRevokedPreGen ? 'post-retrieval' : 'post-generation',
+          redacted: true,
+        },
+      }).catch(() => undefined);
+    }
 
     if (settings.security.logSensitivePrompts) {
       await repository.recordAudit({
-        actor: params.user.email,
-        actorRole: params.user.role,
+        actor: postGenUser.email,
+        actorRole: postGenUser.role,
         action: 'chat.query_executed',
         resourceType: 'Conversation',
-        resourceId: conv.id,
+        resourceId: sanitizedConv.id,
         severity: 'Informational',
         outcome: 'Success',
         metadata: {
@@ -2142,7 +2302,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
     await repository.recordTrace({
       operationType: 'rag-chat',
       modelName: isSimulatedResponse ? 'deterministic-demo-rag' : model,
-      status: 'Success',
+      status: revokedMidflight ? 'Blocked' : 'Success',
       totalLatencyMs: retrievalLatencyMs + generationLatencyMs,
       retrievalDurationMs: retrievalLatencyMs,
       generationDurationMs: generationLatencyMs,
@@ -2151,7 +2311,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       totalTokens: inputTokens + outputTokens,
       estimatedCostUsd,
       usageType,
-      stages: assistantMsg.retrievalDetails.pipelineStages.map((s) => ({
+      stages: assistantMsg.retrievalDetails!.pipelineStages.map((s) => ({
         name: s.name,
         durationMs: s.durationMs,
         status: s.status === 'ok' ? ('ok' as const) : ('warn' as const),
@@ -2159,11 +2319,10 @@ Please rephrase your request as a factual question about authorized Apex Global 
       isDemoData: mode === 'DEMO',
     }).catch(() => undefined);
 
-    const sanitizedConv = reauthorizeConversation(conv, params.user, kbMap, docMap);
     return { status: 200, conversation: sanitizedConv, assistantMessage: assistantMsg };
   }
 
-  app.post('/api/chat/query', requireAuth, asyncHandler(async (req, res) => {
+  app.post('/api/chat/query', requireAuth, enforceQuota('chat'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     const outcome = await executeChatQuery({ user, body: req.body });
     if (outcome.error) {
@@ -2173,7 +2332,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
     res.json({ conversation: outcome.conversation, assistantMessage: outcome.assistantMessage });
   }));
 
-  app.post('/api/chat/stream', requireAuth, async (req, res) => {
+  app.post('/api/chat/stream', requireAuth, enforceQuota('chat'), async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     let sseStarted = false;
     const startSse = (meta?: { conversationId: string; streaming: boolean }) => {
@@ -2229,11 +2388,17 @@ Please rephrase your request as a factual question about authorized Apex Global 
   });
 
   // ---------------------------------------------------------------------------
-  // AI Agents (atomic approval/cancellation state machine)
+  // AI Agents (atomic approval/cancellation state machine & live evidence reauthorization)
   // ---------------------------------------------------------------------------
   app.get('/api/agents', requireAuth, asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const executions = (await repository.listAgentExecutions()).filter((r) => canAccessAgentExecution(user, r));
+    const [rawExecutions, { kbMap, docMap }] = await Promise.all([
+      repository.listAgentExecutions(),
+      loadAuthorizationMaps(),
+    ]);
+    const executions = rawExecutions
+      .filter((r) => canAccessAgentExecution(user, r))
+      .map((r) => reauthorizeAgentExecution(r, user, kbMap, docMap));
     res.json({ agents: AGENT_DEFINITIONS, executions });
   }));
 
@@ -2248,10 +2413,11 @@ Please rephrase your request as a factual question about authorized Apex Global 
       sendError(res, 403, 'FORBIDDEN', 'You are not authorized to inspect this agent execution.');
       return;
     }
-    res.json({ execution: run });
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    res.json({ execution: reauthorizeAgentExecution(run, user, kbMap, docMap) });
   }));
 
-  app.post('/api/agents/run', requirePermission('agent:run'), asyncHandler(async (req, res) => {
+  app.post('/api/agents/run', requirePermission('agent:run'), enforceQuota('agent'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     const parsed = AgentRunSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -2269,6 +2435,26 @@ Please rephrase your request as a factual question about authorized Apex Global 
       sendError(res, 400, 'VALIDATION_ERROR', 'Invalid decision payload.', parsed.error.flatten());
       return;
     }
+    const existing = await repository.getAgentExecutionById(req.params.id);
+    const { kbMap, docMap } = await loadAuthorizationMaps();
+    if (existing?.targetDocumentId) {
+      const targetDoc = docMap.get(existing.targetDocumentId);
+      const targetKb = targetDoc ? kbMap.get(targetDoc.knowledgeBaseId) : undefined;
+      const allowed = targetDoc
+        ? targetKb
+          ? isAuthorizedForKbAndDocument(user, targetKb, targetDoc)
+          : isAuthorizedForDocument(user, targetDoc.department, targetDoc.classification)
+        : false;
+      if (!allowed) {
+        sendError(
+          res,
+          403,
+          'FORBIDDEN',
+          'You are not authorized to approve or reject actions referencing a revoked or restricted target document.',
+        );
+        return;
+      }
+    }
     const run = await repository.decideAgentApproval(
       req.params.id,
       parsed.data.decision,
@@ -2285,7 +2471,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
       outcome: parsed.data.decision === 'Approved' ? 'Success' : 'Denied',
       metadata: { actionTitle: run.pendingApproval?.actionTitle ?? 'unknown' },
     }).catch(() => undefined);
-    res.json({ execution: run });
+    res.json({ execution: reauthorizeAgentExecution(run, user, kbMap, docMap) });
   }));
 
   app.post('/api/agents/runs/:id/cancel', requireAuth, asyncHandler(async (req, res) => {
@@ -2381,7 +2567,7 @@ Please rephrase your request as a factual question about authorized Apex Global 
     res.status(201).json({ dataset: ds });
   }));
 
-  app.post('/api/evaluations/run', requirePermission('evaluation:run'), asyncHandler(async (req, res) => {
+  app.post('/api/evaluations/run', requirePermission('evaluation:run'), enforceQuota('embeddings'), asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
     const parsed = RunEvaluationSchema.safeParse(req.body);
     if (!parsed.success) {

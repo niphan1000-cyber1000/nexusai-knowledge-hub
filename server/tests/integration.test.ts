@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import type { Request } from 'express';
 import { createApp, type CreateAppOptions } from '../app';
@@ -76,11 +77,15 @@ class StubLiveAuthProvider implements AuthProvider {
     return true;
   }
 
+  async verifyBearerToken(token: string): Promise<User | null> {
+    return this.tokens[token] ?? null;
+  }
+
   async verifyRequest(req: Request): Promise<User | null> {
     const auth = req.headers.authorization;
     if (!auth || !auth.startsWith('Bearer ')) return null;
     const token = auth.slice('Bearer '.length).trim();
-    return this.tokens[token] ?? null;
+    return this.verifyBearerToken(token);
   }
 
   async checkHealth(): Promise<IntegrationCheck> {
@@ -2350,7 +2355,7 @@ test('Multi-turn chat always sends recent history to the model while isolating t
       capturedPrompts.push(params.prompt);
       return {
         text: `Grounded test response (${capturedPrompts.length})`,
-        model: 'gemini-test-mock',
+        model: 'gemini-helium',
         inputTokens: 120,
         outputTokens: 32,
         latencyMs: 12,
@@ -3645,8 +3650,8 @@ test('Gemini configurable model allowlist rejects unsupported model names explic
     config: {
       mode: 'DEMO',
       allowDemoIdentity: true,
-      geminiDefaultModel: 'custom-gemini-pro',
-      geminiAllowedModels: ['custom-gemini-pro', 'gemini-helium'],
+      geminiDefaultModel: 'gemini-4-hydrogen',
+      geminiAllowedModels: ['gemini-4-hydrogen', 'gemini-helium'],
     },
     isGeminiAvailable: () => false,
   });
@@ -3654,17 +3659,25 @@ test('Gemini configurable model allowlist rejects unsupported model names explic
     const okRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
-      body: JSON.stringify({ query: 'VPN timeout', model: 'custom-gemini-pro', searchMode: 'hybrid' }),
+      body: JSON.stringify({ query: 'VPN timeout', model: 'gemini-4-hydrogen', searchMode: 'hybrid' }),
     });
     assert.equal(okRes.status, 200);
 
     const badRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
-      body: JSON.stringify({ query: 'VPN timeout', model: 'unapproved-shadow-model', searchMode: 'hybrid' }),
+      body: JSON.stringify({ query: 'VPN timeout', model: 'gemini-2.0-flash', searchMode: 'hybrid' }),
     });
     assert.equal(badRes.status, 400);
     assert.equal((await badRes.json()).error.code, 'UNSUPPORTED_MODEL');
+
+    const unknownRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', model: 'unapproved-shadow-model', searchMode: 'hybrid' }),
+    });
+    assert.equal(unknownRes.status, 400);
+    assert.equal((await unknownRes.json()).error.code, 'UNSUPPORTED_MODEL');
   } finally {
     await srv.close();
   }
@@ -3684,6 +3697,597 @@ test('Document worker rejects path-traversal DOCX entries, enforces worker timeo
     /timed out/i,
   );
 });
+
+test('CSRF production protection rejects forged X-Forwarded-Host, X-Forwarded-Proto, cross-origin mutations, and missing APP_URL while allowing valid APP_URL', async () => {
+  const repo = new DemoRepository({ seed: true });
+  const provider = new StubLiveAuthProvider({ 'oidc-csrf-tok': liveAdmin });
+  const secret = 'prod-csrf-hardening-secret-32-chars-minimum-ok';
+
+  // Helper to obtain a live cookie session via savePersistedOidcSession
+  const { savePersistedOidcSession } = await import('../services/oidcSession');
+
+  // Case A: production with fixed APP_URL
+  const prodAppUrl = 'https://trusted.nexus.example';
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: prodAppUrl,
+      trustProxy: 1,
+      databaseUrl: '',
+      oidcClientId: 'nexus-client',
+      oidcSessionSecret: secret,
+    },
+    liveAuthProvider: provider,
+    repository: repo,
+    isGeminiAvailable: () => true,
+  });
+
+  try {
+    const sid = await savePersistedOidcSession({
+      token: 'oidc-csrf-tok',
+      userId: liveAdmin.id,
+      sessionTimeoutMinutes: 60,
+      secretOverride: secret,
+      requireExplicitSecret: true,
+    });
+    const cookieHeader = `oidc_session=${encodeURIComponent(sid)}`;
+
+    // 1. Forged X-Forwarded-Host + X-Forwarded-Proto matching attacker Origin must be rejected (403 CSRF_ORIGIN_REJECTED)
+    const forgedFwdRes = await fetch(`${srv.baseUrl}/api/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        Origin: 'https://evil-forwarded.example',
+        'X-Forwarded-Host': 'evil-forwarded.example',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ title: 'Forged forward header attempt' }),
+    });
+    assert.equal(forgedFwdRes.status, 403);
+    assert.equal((await forgedFwdRes.json()).error.code, 'CSRF_ORIGIN_REJECTED');
+
+    // 2. Cross-origin mutation rejected on logout and API mutations
+    const crossOriginLogout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Origin: 'https://attacker.example',
+        'X-Forwarded-Host': 'attacker.example',
+      },
+    });
+    assert.equal(crossOriginLogout.status, 403);
+    assert.equal((await crossOriginLogout.json()).error.code, 'CSRF_ORIGIN_REJECTED');
+
+    // 3. Spoofed X-Forwarded-Proto=http cannot poison CSRF check against https APP_URL
+    const validSameOriginWithSpoofedProto = await fetch(`${srv.baseUrl}/api/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        Origin: prodAppUrl,
+        'X-Forwarded-Host': 'evil-ignored.example',
+        'X-Forwarded-Proto': 'http',
+      },
+      body: JSON.stringify({ title: 'Valid APP_URL mutation' }),
+    });
+    assert.equal(validSameOriginWithSpoofedProto.status, 201);
+
+    // 4. Valid same-origin logout clears session
+    const validLogout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Origin: prodAppUrl,
+      },
+    });
+    assert.equal(validLogout.status, 200);
+  } finally {
+    clearAllOidcTestStores();
+    await srv.close();
+  }
+
+  // Case B: production without APP_URL configured -> must FAIL CLOSED (403)
+  const unconfiguredSrv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: '',
+      trustProxy: 1,
+      databaseUrl: '',
+      oidcClientId: 'nexus-client',
+      oidcSessionSecret: secret,
+    },
+    liveAuthProvider: provider,
+    repository: repo,
+    isGeminiAvailable: () => true,
+  });
+  try {
+    const sid2 = await savePersistedOidcSession({
+      token: 'oidc-csrf-tok',
+      userId: liveAdmin.id,
+      sessionTimeoutMinutes: 60,
+      secretOverride: secret,
+      requireExplicitSecret: true,
+    });
+    const failClosedRes = await fetch(`${unconfiguredSrv.baseUrl}/api/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `oidc_session=${encodeURIComponent(sid2)}`,
+        Origin: 'https://spoofed.example',
+        'X-Forwarded-Host': 'spoofed.example',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({ title: 'Should fail closed without APP_URL' }),
+    });
+    assert.equal(failClosedRes.status, 403);
+    assert.equal((await failClosedRes.json()).error.code, 'CSRF_ORIGIN_REJECTED');
+  } finally {
+    clearAllOidcTestStores();
+    await unconfiguredSrv.close();
+  }
+});
+
+test('Production mode emits Content-Security-Policy and browser security headers without breaking iframe control', async () => {
+  const srv = await startTestServer({
+    config: {
+      mode: 'DEMO',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      cspFrameAncestors: "'self' https://portal.apex.example",
+      allowDemoIdentity: true,
+    },
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/health/live`);
+    assert.equal(res.status, 200);
+    const csp = res.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("default-src 'self'"), csp);
+    assert.ok(csp.includes("script-src 'self'"), csp);
+    assert.ok(csp.includes("object-src 'none'"), csp);
+    assert.ok(csp.includes('https://fonts.googleapis.com'), csp);
+    assert.ok(csp.includes('https://fonts.gstatic.com'), csp);
+    assert.ok(csp.includes("frame-ancestors 'self' https://portal.apex.example"), csp);
+    assert.equal(res.headers.get('x-frame-options'), null);
+    assert.equal(res.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+    assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin-allow-popups');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(res.headers.get('x-permitted-cross-domain-policies'), 'none');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  } finally {
+    await srv.close();
+  }
+});
+
+function startMockRedisTcpServer(): Promise<{
+  port: number;
+  counters: Map<string, number>;
+  evalCalls: string[];
+  close: () => Promise<void>;
+}> {
+  const counters = new Map<string, number>();
+  const evalCalls: string[] = [];
+
+  function parseCommands(buf: Buffer): Array<{ cmd: string[]; consumed: number }> {
+    const out: Array<{ cmd: string[]; consumed: number }> = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      if (buf[offset] !== 0x2a) break; // '*'
+      const firstCr = buf.indexOf('\r\n', offset);
+      if (firstCr === -1) break;
+      const argCount = Number(buf.toString('utf8', offset + 1, firstCr));
+      let cur = firstCr + 2;
+      const args: string[] = [];
+      let incomplete = false;
+      for (let i = 0; i < argCount; i += 1) {
+        if (buf[cur] !== 0x24) {
+          incomplete = true;
+          break;
+        }
+        const lenCr = buf.indexOf('\r\n', cur);
+        if (lenCr === -1) {
+          incomplete = true;
+          break;
+        }
+        const len = Number(buf.toString('utf8', cur + 1, lenCr));
+        const valStart = lenCr + 2;
+        const valEnd = valStart + len;
+        if (buf.length < valEnd + 2) {
+          incomplete = true;
+          break;
+        }
+        args.push(buf.toString('utf8', valStart, valEnd));
+        cur = valEnd + 2;
+      }
+      if (incomplete || args.length < argCount) break;
+      out.push({ cmd: args, consumed: cur });
+      offset = cur;
+    }
+    return out;
+  }
+
+  return new Promise((resolve) => {
+    const server = net.createServer((socket) => {
+      let pending = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        const cmds = parseCommands(pending);
+        if (cmds.length === 0) return;
+        const lastConsumed = cmds[cmds.length - 1].consumed;
+        pending = pending.subarray(lastConsumed);
+        for (const { cmd } of cmds) {
+          const name = (cmd[0] ?? '').toUpperCase();
+          if (name === 'PING') {
+            socket.write('+PONG\r\n');
+          } else if (name === 'AUTH' || name === 'SELECT') {
+            socket.write('+OK\r\n');
+          } else if (name === 'EVAL') {
+            const key = cmd[3] ?? 'unknown';
+            const windowMs = Number(cmd[4] ?? 60_000);
+            evalCalls.push(key);
+            const next = (counters.get(key) ?? 0) + 1;
+            counters.set(key, next);
+            socket.write(`*2\r\n:${next}\r\n:${windowMs}\r\n`);
+          } else {
+            socket.write('-ERR unknown command\r\n');
+          }
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      resolve({
+        port: addr.port,
+        counters,
+        evalCalls,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+test('Distributed Redis rate limiter enforces independent quotas for chat, embeddings, upload, and agent routes', async () => {
+  const redis = await startMockRedisTcpServer();
+  const srv = await startTestServer({
+    config: {
+      mode: 'DEMO',
+      allowDemoIdentity: true,
+      rateLimitBackend: 'redis',
+      redisUrl: `redis://127.0.0.1:${redis.port}`,
+      rateLimitWindowMs: 60_000,
+      rateLimitMax: 50,
+      rateLimitChatMax: 2,
+      rateLimitEmbeddingsMax: 2,
+      rateLimitUploadMax: 2,
+      rateLimitAgentMax: 1,
+    },
+    isGeminiAvailable: () => false,
+  });
+
+  try {
+    const readyRes = await fetch(`${srv.baseUrl}/api/health/ready`);
+    const readyBody = await readyRes.json();
+    assert.equal(readyBody.integrations.rateLimiter.status, 'connected');
+
+    // 1. Exhaust chat quota (2 allowed, 3rd returns 429)
+    for (let i = 0; i < 2; i += 1) {
+      const r = await fetch(`${srv.baseUrl}/api/chat/query`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+        body: JSON.stringify({ query: 'VPN timeout', searchMode: 'hybrid' }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('x-ratelimit-bucket'), 'chat');
+      assert.equal(r.headers.get('x-ratelimit-backend'), 'redis');
+    }
+    const chatBlocked = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN timeout', searchMode: 'hybrid' }),
+    });
+    assert.equal(chatBlocked.status, 429);
+    assert.equal((await chatBlocked.json()).error.code, 'RATE_LIMIT_EXCEEDED');
+    assert.ok(Number(chatBlocked.headers.get('retry-after')) >= 1);
+
+    // 2. Embeddings quota (/api/search) is unaffected by exhausted chat quota and enforces its own cap
+    const searchOk = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(searchOk.status, 200);
+    assert.equal(searchOk.headers.get('x-ratelimit-bucket'), 'embeddings');
+
+    const searchOk2 = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(searchOk2.status, 200);
+
+    const searchBlocked = await fetch(`${srv.baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ query: 'VPN', mode: 'hybrid' }),
+    });
+    assert.equal(searchBlocked.status, 429);
+    assert.equal(searchBlocked.headers.get('x-ratelimit-bucket'), 'embeddings');
+
+    // 3. Agent quota is independent (limit 1 -> 1st succeeds, 2nd returns 429)
+    const agentOk = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        agentId: 'knowledge-research',
+        objective: 'Summarize VPN setup steps',
+        departmentFilter: 'All',
+      }),
+    });
+    assert.equal(agentOk.status, 201);
+    assert.equal(agentOk.headers.get('x-ratelimit-bucket'), 'agent');
+
+    const agentBlocked = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({
+        agentId: 'knowledge-research',
+        objective: 'Summarize VPN setup steps',
+        departmentFilter: 'All',
+      }),
+    });
+    assert.equal(agentBlocked.status, 429);
+
+    // 4. Upload quota is independent
+    const uploadPayload = {
+      knowledgeBaseId: 'kb-it-ops',
+      title: 'Quota Check Doc',
+      description: 'Quota test',
+      department: 'Information Technology',
+      category: 'Policy',
+      tags: ['quota'],
+      owner: 'Admin',
+      classification: 'Internal',
+      fileName: 'quota-1.txt',
+      fileSizeBytes: 24,
+      contentType: 'text/plain',
+      content: 'IT quota check content 1.',
+    };
+    const up1 = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify(uploadPayload),
+    });
+    assert.equal(up1.status, 201);
+    assert.equal(up1.headers.get('x-ratelimit-bucket'), 'upload');
+    const up2 = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ ...uploadPayload, fileName: 'quota-2.txt' }),
+    });
+    assert.equal(up2.status, 201);
+    const up3 = await fetch(`${srv.baseUrl}/api/documents/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nexus-User-Id': 'user-admin' },
+      body: JSON.stringify({ ...uploadPayload, fileName: 'quota-3.txt' }),
+    });
+    assert.equal(up3.status, 429);
+    assert.ok(redis.evalCalls.some((k) => k.includes(':chat:')));
+    assert.ok(redis.evalCalls.some((k) => k.includes(':embeddings:')));
+    assert.ok(redis.evalCalls.some((k) => k.includes(':upload:')));
+    assert.ok(redis.evalCalls.some((k) => k.includes(':agent:')));
+  } finally {
+    await srv.close();
+    await redis.close();
+  }
+});
+
+test('Mid-flight authorization revocation redacts in-flight conversations and aborts/redacts active agent executions', async () => {
+  const repo = new DemoRepository({ seed: true });
+  const hrUser: User = {
+    id: 'user-midflight-hr',
+    name: 'Midflight HR User',
+    email: 'midflight-hr@apex.example',
+    role: 'Department User',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Confidential',
+    isSimulatedIdentity: false,
+  };
+  const hrApprover: User = {
+    id: 'user-midflight-approver',
+    name: 'Midflight AI Operator',
+    email: 'midflight-op@apex.example',
+    role: 'AI Operator',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Confidential',
+    isSimulatedIdentity: false,
+  };
+  await repo.upsertUser(hrUser);
+  await repo.upsertUser(hrApprover);
+
+  const hrSecretToken = 'CONFIDENTIAL_SALARY_MATRIX_XYZ_991';
+  const hrDocId = 'doc-hr-midflight-secret';
+  const now = new Date().toISOString();
+  await repo.saveDocument({
+    id: hrDocId,
+    knowledgeBaseId: 'kb-hr-people',
+    title: 'HR Midflight Compensation Policy',
+    description: 'Internal executive compensation benchmarks',
+    department: 'Human Resources',
+    category: 'Compensation',
+    tags: ['salary', 'hr'],
+    owner: 'HR Lead',
+    ownerId: hrUser.id,
+    classification: 'Confidential',
+    fileType: 'txt',
+    fileName: 'hr-midflight.txt',
+    fileSizeBytes: 128,
+    version: '1.0',
+    uploadTimestamp: now,
+    updatedAt: now,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: 'HR-MID-99',
+    contentPreview: hrSecretToken,
+    rawText: `${hrSecretToken} applies to senior directors.`,
+    pipeline: [],
+    isDemoData: false,
+  });
+  await repo.replaceDocumentChunks(hrDocId, [
+    {
+      id: 'chk-hr-midflight-1',
+      documentId: hrDocId,
+      knowledgeBaseId: 'kb-hr-people',
+      documentTitle: 'HR Midflight Compensation Policy',
+      department: 'Human Resources',
+      classification: 'Confidential',
+      fileType: 'txt',
+      sourceReference: 'HR-MID-99',
+      section: 'Section 1',
+      chunkIndex: 0,
+      text: `${hrSecretToken} applies to senior directors and requires CFO review.`,
+      tokenEstimate: 24,
+      embeddingSource: 'gemini-embedding-2',
+      embeddingModel: LIVE_EMBEDDING_MODEL,
+      embeddingDimensions: 8,
+      embedding: [0.9, 0.1, 0.1, 0, 0, 0, 0, 0],
+      isDemoData: false,
+      updatedAt: now,
+    },
+  ]);
+
+  let llmCallPhase: 'chat' | 'agent-revoke' | 'agent-approval' = 'chat';
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', databaseUrl: '', embeddingDimensions: 8 },
+    liveAuthProvider: new StubLiveAuthProvider({
+      'tok-hr': hrUser,
+      'tok-op': hrApprover,
+    }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [[0.9, 0.1, 0.1, 0, 0, 0, 0, 0]],
+    generateResponse: async () => {
+      if (llmCallPhase === 'chat') {
+        // Revoke HR user's department access WHILE chat LLM generation is in-flight!
+        await repo.upsertUser({
+          ...hrUser,
+          allowedDepartments: ['Operations'],
+          maxClassification: 'Public',
+        });
+        return {
+          text: `Sensitive benchmark output: ${hrSecretToken}`,
+          model: 'gemini-helium',
+          inputTokens: 40,
+          outputTokens: 20,
+          latencyMs: 15,
+        };
+      }
+      if (llmCallPhase === 'agent-revoke') {
+        // Escalate target document classification to Restricted WHILE agent LLM generation is in-flight!
+        const existingDoc = await repo.getDocumentById(hrDocId);
+        if (existingDoc) {
+          await repo.saveDocument({ ...existingDoc, classification: 'Restricted' });
+        }
+        return {
+          text: `Sensitive agent finding: ${hrSecretToken}`,
+          model: 'gemini-helium',
+          inputTokens: 40,
+          outputTokens: 20,
+          latencyMs: 15,
+        };
+      }
+      return {
+        text: `Authorized agent summary: ${hrSecretToken}`,
+        model: 'gemini-helium',
+        inputTokens: 40,
+        outputTokens: 20,
+        latencyMs: 15,
+      };
+    },
+  });
+
+  try {
+    // 1. Mid-flight revocation during active /api/chat/query
+    const chatRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-hr' },
+      body: JSON.stringify({ query: 'HR Midflight Compensation Policy review', searchMode: 'hybrid' }),
+    });
+    assert.equal(chatRes.status, 200);
+    const chatBody = await chatRes.json();
+    assert.equal(chatBody.assistantMessage.evidenceRedacted, true);
+    assert.equal(chatBody.assistantMessage.citations.length, 0);
+    assert.equal(chatBody.assistantMessage.content.includes(hrSecretToken), false);
+
+    // Persisted conversation must NOT contain leaked evidence
+    const persistedConv = await repo.getConversationById(chatBody.conversation.id);
+    assert.ok(persistedConv);
+    assert.equal(JSON.stringify(persistedConv).includes(hrSecretToken), false);
+
+    // 2. Restore hrUser access & test mid-flight revocation during active /api/agents/run
+    await repo.upsertUser(hrUser);
+    llmCallPhase = 'agent-revoke';
+    const revokedAgentRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-hr' },
+      body: JSON.stringify({
+        agentId: 'policy-compliance',
+        objective: 'Review HR midflight compensation policy',
+        targetDocumentId: hrDocId,
+        departmentFilter: 'Human Resources',
+      }),
+    });
+    assert.equal(revokedAgentRes.status, 201);
+    const revokedAgent = (await revokedAgentRes.json()).execution;
+    assert.equal(revokedAgent.status, 'Failed');
+    assert.equal(revokedAgent.citations.length, 0);
+    assert.equal(revokedAgent.pendingApproval, undefined);
+    assert.equal(revokedAgent.finalOutput.includes(hrSecretToken), false);
+
+    // 3. Restore doc classification, run Waiting-for-approval agent, then downgrade approver before decision
+    const escalatedDoc = await repo.getDocumentById(hrDocId);
+    await repo.saveDocument({ ...escalatedDoc!, classification: 'Confidential' });
+    llmCallPhase = 'agent-approval';
+    const waitingRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-op' },
+      body: JSON.stringify({
+        agentId: 'policy-compliance',
+        objective: 'Prepare HR compensation approval ticket',
+        targetDocumentId: hrDocId,
+        departmentFilter: 'Human Resources',
+      }),
+    });
+    assert.equal(waitingRes.status, 201);
+    const waitingExec = (await waitingRes.json()).execution;
+    assert.equal(waitingExec.status, 'Waiting for approval');
+
+    // Escalate doc classification AFTER Waiting-for-approval -> GET redacts evidence & decision fails 403
+    await repo.saveDocument({ ...escalatedDoc!, classification: 'Restricted' });
+    const getRedactedRes = await fetch(`${srv.baseUrl}/api/agents/runs/${waitingExec.id}`, {
+      headers: { Authorization: 'Bearer tok-op' },
+    });
+    assert.equal(getRedactedRes.status, 200);
+    const redactedExec = (await getRedactedRes.json()).execution;
+    assert.equal(redactedExec.citations.length, 0);
+    assert.equal(redactedExec.finalOutput.includes(hrSecretToken), false);
+
+    const decisionRes = await fetch(`${srv.baseUrl}/api/agents/runs/${waitingExec.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-op' },
+      body: JSON.stringify({ decision: 'Approved' }),
+    });
+    assert.equal(decisionRes.status, 403);
+    assert.equal((await decisionRes.json()).error.code, 'FORBIDDEN');
+  } finally {
+    await srv.close();
+  }
+});
+
 
 
 

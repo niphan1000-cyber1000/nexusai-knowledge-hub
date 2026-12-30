@@ -285,6 +285,17 @@ export class DemoRepository implements KnowledgeRepository {
     return found ? { ...found } : null;
   }
 
+  async upsertUser(user: User): Promise<User> {
+    const idx = this.users.findIndex((u) => u.id === user.id);
+    const copy = { ...user, allowedDepartments: [...user.allowedDepartments] };
+    if (idx === -1) {
+      this.users.push(copy);
+    } else {
+      this.users[idx] = copy;
+    }
+    return { ...copy };
+  }
+
   async getSettings(): Promise<ApplicationSettings> {
     return this.settings;
   }

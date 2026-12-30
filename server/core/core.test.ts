@@ -64,7 +64,11 @@ import {
 import {
   assertSupportedGenerationModel,
   assertCompatibleEmbeddingModel,
+  embedTextsWithGemini,
   extractUsageFromProviderPayload,
+  isKnownSupportedGeminiGenerationModel,
+  isKnownSupportedGeminiEmbeddingModel,
+  REQUIRED_PGVECTOR_DIMENSIONS,
 } from '../services/gemini';
 import {
   createPkcePair,
@@ -74,13 +78,16 @@ import {
   decryptOidcToken,
   encryptOidcToken,
   hashOidcSessionId,
+  isAllowedCookieMutationOrigin,
   isSafePublicHttpsUrl,
   validateOAuthRedirectUri,
 } from '../services/oidcSession';
 import {
   assertLiveSsoSessionSecret,
+  assertSupportedGeminiConfig,
   isOidcSessionSecretValid,
   isTrustedAppUrlValid,
+  loadRuntimeConfig,
   MIN_OIDC_SESSION_SECRET_LENGTH,
 } from '../services/config';
 import {
@@ -1332,5 +1339,139 @@ test('validateOAuthRedirectUri and isTrustedAppUrlValid enforce HTTPS production
   assert.equal(isTrustedAppUrlValid('http://hub.apex.example', 'production'), false);
   assert.equal(isTrustedAppUrlValid('https://hub.apex.example', 'production'), true);
 });
+
+test('Supported Gemini model catalog rejects deprecated and placeholder models and enforces 768d finite embeddings', async () => {
+  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-helium'), true);
+  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-hydrogen'), true);
+  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-3.5-flash-lite'), true);
+  assert.equal(isKnownSupportedGeminiGenerationModel('gemini-4-neon'), true);
+  assert.equal(isKnownSupportedGeminiEmbeddingModel('gemini-embedding-2'), true);
+
+  for (const badModel of ['gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-pro', 'gemini-2.0-flash', 'gemini-pending', 'custom-gemini-pro']) {
+    assert.equal(isKnownSupportedGeminiGenerationModel(badModel), false, `Expected ${badModel} to be rejected`);
+    assert.throws(
+      () => assertSupportedGenerationModel(badModel, [badModel, 'gemini-helium']),
+      (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
+    );
+  }
+
+  assert.throws(
+    () =>
+      assertSupportedGeminiConfig(
+        loadRuntimeConfig({
+          geminiDefaultModel: 'gemini-2.0-flash',
+          geminiAllowedModels: ['gemini-helium', 'gemini-2.0-flash'],
+        }),
+      ),
+    (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
+  );
+
+  // embedTextsWithGemini passes 768 by default and verifies exact vector(768) + finite numbers
+  let seenDim: number | undefined;
+  const mockOkClient = {
+    models: {
+      embedContent: async (args: { config?: { outputDimensionality?: number } }) => {
+        seenDim = args.config?.outputDimensionality;
+        return { embeddings: [{ values: new Array(REQUIRED_PGVECTOR_DIMENSIONS).fill(0.05) }] };
+      },
+    },
+  } as unknown as NonNullable<Parameters<typeof embedTextsWithGemini>[2]>['client'];
+
+  const vecs = await embedTextsWithGemini(['Enterprise policy test'], undefined, { client: mockOkClient });
+  assert.equal(seenDim, 768);
+  assert.equal(vecs.length, 1);
+  assert.equal(vecs[0].length, 768);
+
+  const mockMismatchClient = {
+    models: {
+      embedContent: async () => ({ embeddings: [{ values: new Array(1536).fill(0.05) }] }),
+    },
+  } as unknown as NonNullable<Parameters<typeof embedTextsWithGemini>[2]>['client'];
+
+  await assert.rejects(
+    () => embedTextsWithGemini(['Dimension mismatch test'], 768, { client: mockMismatchClient, maxRetries: 0 }),
+    (err: Error & { code?: string }) => err.code === 'EMBEDDING_DIMENSION_MISMATCH',
+  );
+
+  const mockNaNClient = {
+    models: {
+      embedContent: async () => {
+        const vals = new Array(768).fill(0.05);
+        vals[10] = Number.NaN;
+        return { embeddings: [{ values: vals }] };
+      },
+    },
+  } as unknown as NonNullable<Parameters<typeof embedTextsWithGemini>[2]>['client'];
+
+  await assert.rejects(
+    () => embedTextsWithGemini(['Non-finite vector test'], 768, { client: mockNaNClient, maxRetries: 0 }),
+    (err: Error & { code?: string }) => err.code === 'EMBEDDING_INVALID_RESPONSE',
+  );
+});
+
+test('isAllowedCookieMutationOrigin compares production mutations strictly against APP_URL and ignores forged proxy headers', () => {
+  const makeReq = (headers: Record<string, string>) =>
+    ({
+      headers,
+      socket: { encrypted: false },
+    }) as unknown as Parameters<typeof isAllowedCookieMutationOrigin>[0];
+
+  // Valid APP_URL origin passes even if X-Forwarded-Host / Host are spoofed
+  assert.equal(
+    isAllowedCookieMutationOrigin(
+      makeReq({
+        origin: 'https://app.nexus.example',
+        host: 'attacker.example',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'http',
+      }),
+      { appUrl: 'https://app.nexus.example', nodeEnv: 'production' },
+    ),
+    true,
+  );
+
+  // Forged X-Forwarded-Host matching Origin is REJECTED in production
+  assert.equal(
+    isAllowedCookieMutationOrigin(
+      makeReq({
+        origin: 'https://attacker.example',
+        host: 'attacker.example',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'https',
+      }),
+      { appUrl: 'https://app.nexus.example', nodeEnv: 'production' },
+    ),
+    false,
+  );
+
+  // Missing APP_URL in production fails closed even when Host + X-Forwarded-* look consistent
+  assert.equal(
+    isAllowedCookieMutationOrigin(
+      makeReq({
+        origin: 'https://app.nexus.example',
+        host: 'app.nexus.example',
+        'x-forwarded-host': 'app.nexus.example',
+        'x-forwarded-proto': 'https',
+      }),
+      { appUrl: '', nodeEnv: 'production' },
+    ),
+    false,
+  );
+
+  // Non-production dev mode without APP_URL ignores forged X-Forwarded-Host/Proto and rejects non-loopback hosts
+  assert.equal(
+    isAllowedCookieMutationOrigin(
+      makeReq({
+        origin: 'https://evil.example',
+        host: 'evil.example',
+        'x-forwarded-host': 'evil.example',
+        'x-forwarded-proto': 'https',
+      }),
+      { appUrl: '', nodeEnv: 'development' },
+    ),
+    false,
+  );
+});
+
 
 
