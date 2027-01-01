@@ -2,14 +2,13 @@
 
 ## Ordering
 
-1. `001_init_pgvector.sql` — Original minimal reference blueprint (kept for history; superseded by `002` for new databases).
-2. `002_full_enterprise_schema.sql` — Complete idempotent enterprise schema (15 core tables including `users`, `knowledge_bases`, `documents`, `document_chunks` with `vector(768)` + HNSW + GIN `tsvector`, `conversations`, `messages`, `citations`, `agent_executions`, `evaluation_datasets`, `evaluation_runs`, `governance_findings`, `ai_traces`, `audit_events`, `application_settings`, and `schema_migrations`).
-3. `003_thai_pg_trgm_and_english_fts.sql` — Idempotent upgrade enabling `pg_trgm`, adding `idx_chunks_trgm_gin` for Thai/multilingual substring search, and indexing `document_chunks.tsv` on `'english'`.
-4. `004_oidc_sessions_and_retention.sql` — Adds `oidc_sessions` (encrypted OIDC access tokens keyed by HMAC-SHA256 session ID digest) and separates `audit_retention_days` vs `chat_retention_days` in `application_settings`.
-5. `005_oauth_pending_states_and_agent_lifecycle.sql` — Adds `oauth_pending_states` (distributed single-use PKCE state/nonce store with TTL) and `agent_executions.failure_reason`.
-6. `006_auth_pagination_indexes.sql` — Adds authorization and pagination performance indexes.
+1. `002_full_enterprise_schema.sql` — Complete idempotent enterprise schema (15 core tables including `users`, `knowledge_bases`, `documents`, `document_chunks` with `vector(768)` + HNSW + GIN `tsvector`, `conversations`, `messages`, `citations`, `agent_executions`, `evaluation_datasets`, `evaluation_runs`, `governance_findings`, `ai_traces`, `audit_events`, `application_settings`, and `schema_migrations`).
+2. `003_thai_pg_trgm_and_english_fts.sql` — Idempotent upgrade enabling `pg_trgm`, adding `idx_chunks_trgm_gin` for Thai/multilingual substring search, and indexing `document_chunks.tsv` on `'english'`.
+3. `004_oidc_sessions_and_retention.sql` — Adds `oidc_sessions` (encrypted OIDC access tokens keyed by HMAC-SHA256 session ID digest) and separates `audit_retention_days` vs `chat_retention_days` in `application_settings`.
+4. `005_oauth_pending_states_and_agent_lifecycle.sql` — Adds `oauth_pending_states` (distributed single-use PKCE state/nonce store with TTL) and `agent_executions.failure_reason`.
+5. `006_auth_pagination_indexes.sql` — Adds authorization and pagination performance indexes.
 
-For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005` -> `006`** in order (do **not** run legacy `001` first). Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes (migration `006` indexes are optional performance enhancements and not strictly required for startup).
+For a fresh PostgreSQL 16 + `pgvector` database, apply **`002` -> `003` -> `004` -> `005` -> `006`** in order. Readiness checks require migrations `004` and `005`, extensions `vector` and `pg_trgm`, all 17 tables, and all required indexes (migration `006` indexes are optional performance enhancements and not strictly required for startup).
 
 ## Running Migrations
 

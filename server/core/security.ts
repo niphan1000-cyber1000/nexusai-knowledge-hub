@@ -209,9 +209,29 @@ export interface PiiFinding {
   redactedSamples: string[];
 }
 
+function normalizeThaiNumerals(input: string): string {
+  const thaiDigits = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
+  return input.replace(/[๐-๙]/g, (match) => String(thaiDigits.indexOf(match)));
+}
+
+export function isThaiNationalId(value: string): boolean {
+  const normalized = normalizeThaiNumerals(value);
+  const d = normalized.replace(/\D/g, '');
+  if (d.length !== 13) return false;
+  const sum = [...d.slice(0, 12)].reduce((s, c, i) => s + Number(c) * (13 - i), 0);
+  return (11 - (sum % 11)) % 10 === Number(d[12]);
+}
+
 export function scanPii(text: string): PiiFinding[] {
   const findings: PiiFinding[] = [];
-  const rules: Array<{ type: PiiFinding['type']; regex: RegExp; redact: (m: string) => string }> = [
+  const normalizedText = normalizeThaiNumerals(text);
+
+  const rules: Array<{
+    type: PiiFinding['type'];
+    regex: RegExp;
+    filter?: (m: string) => boolean;
+    redact: (m: string) => string;
+  }> = [
     {
       type: 'Email',
       regex: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
@@ -227,12 +247,13 @@ export function scanPii(text: string): PiiFinding[] {
     },
     {
       type: 'Thai Phone',
-      regex: /\b0[689][-\s]?\d{4}[-\s]?\d{4}\b|\b0[689]\d{8}\b/g,
+      regex: /\b(?:\+66|0)[23456789][-\s]?\d{3,4}[-\s]?\d{4}\b|\b(?:\+66|0)[23456789]\d{7,8}\b/g,
       redact: (m) => `***-***-${m.replace(/\D/g, '').slice(-4)}`,
     },
     {
       type: 'Thai National ID',
       regex: /\b\d{1}[-\s]?\d{4}[-\s]?\d{5}[-\s]?\d{2}[-\s]?\d{1}\b/g,
+      filter: (m) => isThaiNationalId(m),
       redact: (m) => `x-xxxx-xxxxx-${m.replace(/\D/g, '').slice(-3)}`,
     },
     {
@@ -253,13 +274,16 @@ export function scanPii(text: string): PiiFinding[] {
   ];
 
   for (const rule of rules) {
-    const matches = text.match(rule.regex);
-    if (matches && matches.length > 0) {
-      findings.push({
-        type: rule.type,
-        count: matches.length,
-        redactedSamples: Array.from(new Set(matches)).slice(0, 3).map(rule.redact),
-      });
+    const rawMatches = normalizedText.match(rule.regex);
+    if (rawMatches && rawMatches.length > 0) {
+      const filtered = rule.filter ? rawMatches.filter(rule.filter) : rawMatches;
+      if (filtered.length > 0) {
+        findings.push({
+          type: rule.type,
+          count: filtered.length,
+          redactedSamples: Array.from(new Set(filtered)).slice(0, 3).map(rule.redact),
+        });
+      }
     }
   }
   return findings;

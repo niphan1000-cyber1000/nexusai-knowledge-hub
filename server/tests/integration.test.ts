@@ -5798,3 +5798,65 @@ test('Security fix: POST /api/agents/runs/:id/cancel redacts deleted document ev
   }
 });
 
+test('Regression: PATCH and DELETE /api/documents/:id reject modification when user lacks Knowledge Base read access', async () => {
+  const repo = new DemoRepository({ seed: true, initialMode: 'LIVE' });
+  const restrictedUser: User = {
+    id: 'user-restricted-mgr',
+    name: 'Restricted Manager',
+    email: 'restricted@apex.example',
+    role: 'Knowledge Manager',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Restricted',
+    isSimulatedIdentity: false,
+  };
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-rest': restrictedUser }),
+    repository: repo,
+  });
+  try {
+    const docs = await repo.listDocuments();
+    const itRestrictedDoc = docs.find((d) => d.department === 'Information Technology' && d.classification === 'Restricted');
+    if (itRestrictedDoc) {
+      const patchRes = await fetch(`${srv.baseUrl}/api/documents/${itRestrictedDoc.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer tok-rest',
+        },
+        body: JSON.stringify({ title: 'Hacked Title' }),
+      });
+      assert.equal(patchRes.status, 403);
+
+      const delRes = await fetch(`${srv.baseUrl}/api/documents/${itRestrictedDoc.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer tok-rest' },
+      });
+      assert.equal(delRes.status, 403);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Regression: /auth/callback handles database state consumption failure gracefully without crashing', async () => {
+  const repo = new DemoRepository({ seed: true, initialMode: 'LIVE' });
+  (repo as any).consumeOAuthStateRecord = async () => {
+    throw new Error('Database connection terminated');
+  };
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({}),
+    repository: repo,
+  });
+  try {
+    const callbackRes = await fetch(`${srv.baseUrl}/auth/callback?code=test-code&state=test-state`, {
+      redirect: 'manual',
+    });
+    assert.ok(callbackRes.status >= 400);
+  } finally {
+    await srv.close();
+  }
+});
+

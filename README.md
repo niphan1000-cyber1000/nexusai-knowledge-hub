@@ -29,12 +29,13 @@ npm run dev       # Start dev server on http://localhost:3000
 
 ### Live PostgreSQL + pgvector Setup
 1. Provision PostgreSQL 16+ with `pgvector` and `pg_trgm`.
-2. Apply ordered migrations `002` through `005` (see [`database/migrations/README.md`](database/migrations/README.md)):
+2. Apply ordered migrations `002` through `006` (see [`database/migrations/README.md`](database/migrations/README.md)):
    ```bash
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_full_enterprise_schema.sql
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/003_thai_pg_trgm_and_english_fts.sql
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/004_oidc_sessions_and_retention.sql
    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/005_oauth_pending_states_and_agent_lifecycle.sql
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/006_auth_pagination_indexes.sql
    ```
 3. Run live PG verification (`REQUIRE_LIVE_PG_TESTS=true` fails if skipped):
    ```bash
@@ -44,4 +45,5 @@ npm run dev       # Start dev server on http://localhost:3000
 ## Documentation
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): System diagram, honest Verification Matrix, JWKS rotation, and external blockers.
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md): Multi-stage Docker build, production env vars, health probes, and graceful shutdown.
-- [`database/migrations/README.md`](database/migrations/README.md): Ordered schema migrations `002`–`005` and rollback instructions.
+- [`database/migrations/README.md`](database/migrations/README.md): Ordered schema migrations `002`–`006` and rollback instructions.
+
