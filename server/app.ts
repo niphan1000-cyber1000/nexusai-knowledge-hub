@@ -414,6 +414,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   const multipartUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+    defParamCharset: 'utf8',
   });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/api/documents/upload') {
@@ -870,33 +871,33 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       return;
     }
 
-    const incomingState = typeof req.query.state === 'string' ? req.query.state : undefined;
-    const code = typeof req.query.code === 'string' ? req.query.code : undefined;
-    const pending = await consumePersistedOAuthState(
-      {
-        incomingState,
-        cookieNonce,
-        secretOverride: config.oidcSessionSecret,
-        requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
-      },
-      repository,
-    );
-    if (!pending || !code) {
-      sendCallbackHtml(req, res, 400, false, 'Invalid or expired OAuth sign-in state.');
-      return;
-    }
-    if (
-      !validateOAuthRedirectUri(pending.redirectUri, {
-        appUrl: config.appUrl,
-        nodeEnv: config.nodeEnv,
-        callbackPath: '/auth/callback',
-      })
-    ) {
-      sendCallbackHtml(req, res, 400, false, 'Untrusted OAuth redirect origin.');
-      return;
-    }
-
     try {
+      const incomingState = typeof req.query.state === 'string' ? req.query.state : undefined;
+      const code = typeof req.query.code === 'string' ? req.query.code : undefined;
+      const pending = await consumePersistedOAuthState(
+        {
+          incomingState,
+          cookieNonce,
+          secretOverride: config.oidcSessionSecret,
+          requireExplicitSecret: config.mode === 'LIVE' && Boolean(config.oidcClientId),
+        },
+        repository,
+      );
+      if (!pending || !code) {
+        sendCallbackHtml(req, res, 400, false, 'Invalid or expired OAuth sign-in state.');
+        return;
+      }
+      if (
+        !validateOAuthRedirectUri(pending.redirectUri, {
+          appUrl: config.appUrl,
+          nodeEnv: config.nodeEnv,
+          callbackPath: '/auth/callback',
+        })
+      ) {
+        sendCallbackHtml(req, res, 400, false, 'Untrusted OAuth redirect origin.');
+        return;
+      }
+
       const { tokenUrl } = await resolveOidcEndpoints({
         issuer: config.oidcIssuer,
         authorizeUrl: config.oidcAuthorizeUrl,
@@ -1695,8 +1696,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       sendError(res, 404, 'DOCUMENT_NOT_FOUND', 'The requested document could not be found.');
       return;
     }
-    if (!canManageDocument(user, doc.department, doc.classification)) {
-      sendError(res, 403, 'FORBIDDEN', 'You are not authorized to modify this document.');
+    const kb = await repository.getKnowledgeBaseById(doc.knowledgeBaseId);
+    if (!canManageDocument(user, doc.department, doc.classification) || (kb && !canReadKnowledgeBase(user, kb))) {
+      sendError(res, 403, 'FORBIDDEN', 'You are not authorized to modify this document or its knowledge base.');
       return;
     }
     const parsed = UpdateDocumentMetadataSchema.safeParse(req.body);
@@ -1710,7 +1712,6 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       sendError(res, 403, 'FORBIDDEN', 'Cannot reassign document outside your authorization scope.');
       return;
     }
-    const kb = await repository.getKnowledgeBaseById(doc.knowledgeBaseId);
     if (kb && !isDocumentWithinKnowledgeBasePolicy({ department: nextDept, classification: nextClass }, kb)) {
       sendError(
         res,
@@ -1771,8 +1772,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       sendError(res, 404, 'DOCUMENT_NOT_FOUND', 'The requested document could not be found.');
       return;
     }
-    if (!canManageDocument(user, doc.department, doc.classification)) {
-      sendError(res, 403, 'FORBIDDEN', 'You are not authorized to delete this document.');
+    const kb = await repository.getKnowledgeBaseById(doc.knowledgeBaseId);
+    if (!canManageDocument(user, doc.department, doc.classification) || (kb && !canReadKnowledgeBase(user, kb))) {
+      sendError(res, 403, 'FORBIDDEN', 'You are not authorized to delete this document or its knowledge base.');
       return;
     }
     await repository.deleteDocument(doc.id);

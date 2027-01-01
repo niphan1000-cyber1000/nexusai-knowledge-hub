@@ -204,7 +204,7 @@ export function scanPromptInjection(text: string): InjectionScanResult {
 }
 
 export interface PiiFinding {
-  type: 'Email' | 'Phone' | 'SSN-like' | 'API Key' | 'Credit Card';
+  type: 'Email' | 'Phone' | 'SSN-like' | 'API Key' | 'Credit Card' | 'Thai National ID' | 'Thai Phone';
   count: number;
   redactedSamples: string[];
 }
@@ -224,6 +224,16 @@ export function scanPii(text: string): PiiFinding[] {
       type: 'Phone',
       regex: /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g,
       redact: (m) => `***-***-${m.replace(/\D/g, '').slice(-4)}`,
+    },
+    {
+      type: 'Thai Phone',
+      regex: /\b0[689][-\s]?\d{4}[-\s]?\d{4}\b|\b0[689]\d{8}\b/g,
+      redact: (m) => `***-***-${m.replace(/\D/g, '').slice(-4)}`,
+    },
+    {
+      type: 'Thai National ID',
+      regex: /\b\d{1}[-\s]?\d{4}[-\s]?\d{5}[-\s]?\d{2}[-\s]?\d{1}\b/g,
+      redact: (m) => `x-xxxx-xxxxx-${m.replace(/\D/g, '').slice(-3)}`,
     },
     {
       type: 'SSN-like',
