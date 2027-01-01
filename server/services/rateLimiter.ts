@@ -677,6 +677,20 @@ export class DistributedRateLimiter {
       };
     }
 
+    if (this.backend === 'memory') {
+      if (this.isProductionOrLive) {
+        const msg = 'Production or LIVE mode requires distributed rate limiting (RATE_LIMIT_BACKEND=redis with REDIS_URL or RATE_LIMIT_BACKEND=gateway), but memory rate limiter is configured.';
+        return {
+          check: {
+            status: 'unavailable',
+            label: 'Memory Rate Limiter in Production/LIVE',
+            detail: msg,
+          },
+          issues: [msg],
+        };
+      }
+    }
+
     return {
       check: {
         status: 'demo-local',
