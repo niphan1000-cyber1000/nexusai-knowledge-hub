@@ -242,12 +242,7 @@ export function scanPii(text: string): PiiFinding[] {
     },
     {
       type: 'Phone',
-      regex: /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g,
-      redact: (m) => `***-***-${m.replace(/\D/g, '').slice(-4)}`,
-    },
-    {
-      type: 'Thai Phone',
-      regex: /\b(?:\+66|0)[23456789][-\s]?\d{3,4}[-\s]?\d{4}\b|\b(?:\+66|0)[23456789]\d{7,8}\b/g,
+      regex: /\b(?:\+66|0)(?:[23456789]\d{1,2}[-\s]?\d{3,4}[-\s]?\d{3,4}|[23456789]\d{7,8})\b|\b(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g,
       redact: (m) => `***-***-${m.replace(/\D/g, '').slice(-4)}`,
     },
     {
