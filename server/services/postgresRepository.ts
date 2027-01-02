@@ -873,6 +873,24 @@ export class PostgresRepository implements KnowledgeRepository {
     return res.rows.map(mapDocumentRow);
   }
 
+  async listDocumentAuthSummaries(): Promise<
+    Array<Pick<DocumentRecord, 'id' | 'knowledgeBaseId' | 'title' | 'department' | 'classification'>>
+  > {
+    const res = await this.runQuery(
+      `SELECT id, knowledge_base_id, title, department, classification
+         FROM documents
+        WHERE is_demo_data = FALSE
+        ORDER BY updated_at DESC, id DESC`,
+    );
+    return res.rows.map((row) => ({
+      id: String(row.id),
+      knowledgeBaseId: String(row.knowledge_base_id),
+      title: String(row.title),
+      department: row.department as Department,
+      classification: row.classification as DataClassification,
+    }));
+  }
+
   async listAuthorizedDocumentsPage(
     scope: AuthorizationScope,
     filters?: DocumentListFilters,
@@ -1838,15 +1856,28 @@ export class PostgresRepository implements KnowledgeRepository {
     return Number(res.rows[0]?.total ?? 0);
   }
 
-  async listPendingAgentApprovals(limit = 100): Promise<AgentExecution[]> {
-    const safeLimit = clampPagination({ limit, offset: 0 }, 100, 500).limit;
+  async listPendingAgentApprovals(decidedLimit = 100): Promise<AgentExecution[]> {
+    const safeLimit = clampPagination({ limit: decidedLimit, offset: 0 }, 100, 500).limit;
     const res = await this.runQuery(
-      `SELECT *
-         FROM agent_executions
-        WHERE is_demo_data = FALSE
-          AND pending_approval IS NOT NULL
-        ORDER BY started_at DESC, id DESC
-        LIMIT $1`,
+      `(
+         SELECT *
+           FROM agent_executions
+          WHERE is_demo_data = FALSE
+            AND pending_approval IS NOT NULL
+            AND approval_decision IS NULL
+            AND pending_approval->>'decision' IS NULL
+       )
+       UNION ALL
+       (
+         SELECT *
+           FROM agent_executions
+          WHERE is_demo_data = FALSE
+            AND pending_approval IS NOT NULL
+            AND (approval_decision IS NOT NULL OR pending_approval->>'decision' IS NOT NULL)
+          ORDER BY started_at DESC, id DESC
+          LIMIT $1
+       )
+       ORDER BY started_at DESC, id DESC`,
       [safeLimit],
     );
     return res.rows.map(mapAgentExecutionRow);

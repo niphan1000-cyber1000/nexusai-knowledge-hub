@@ -468,7 +468,7 @@ export function filterAuthorizedEvaluations(params: {
   allDatasets: EvaluationDataset[];
   allRuns: EvaluationRun[];
   allKbs: KnowledgeBase[];
-  allDocs: DocumentRecord[];
+  allDocs: Array<Pick<DocumentRecord, 'title' | 'knowledgeBaseId' | 'department' | 'classification'>>;
 }): { datasets: EvaluationDataset[]; runs: EvaluationRun[] } {
   const { user, allDatasets, allRuns, allKbs, allDocs } = params;
   if (!hasPermission(user, 'evaluation:read')) {
@@ -491,7 +491,10 @@ export function filterAuthorizedEvaluations(params: {
   });
 
   const datasetMap = new Map(allDatasets.map((ds) => [ds.id, ds]));
-  const docsByTitle = new Map<string, DocumentRecord[]>();
+  const docsByTitle = new Map<
+    string,
+    Array<Pick<DocumentRecord, 'title' | 'knowledgeBaseId' | 'department' | 'classification'>>
+  >();
   for (const d of allDocs) {
     const list = docsByTitle.get(d.title) ?? [];
     list.push(d);

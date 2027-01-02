@@ -2,7 +2,8 @@
  * Staging Deployment Smoke Test for NexusAI Knowledge Hub.
  *
  * Verifies a running staging deployment end-to-end over HTTP/HTTPS:
- *  1. Health probes (/api/health/live, /api/health/ready) return expected JSON and are not rate-limited.
+ *  1. Health probes: /api/health/live bypasses rate limiting; /api/health/ready is protected by
+ *     preauth_ip rate limiting (X-RateLimit-Bucket: preauth_ip) and returns expected JSON.
  *  2. Required browser security headers (CSP, HSTS, COOP, CORP, nosniff, X-Permitted-Cross-Domain-Policies)
  *     are present and X-Frame-Options is omitted.
  *  3. Unknown /api and /api/* routes return JSON errors (never SPA HTML fallback).
@@ -62,7 +63,11 @@ async function main(): Promise<void> {
     integrations?: Record<string, { status?: string; label?: string }>;
   };
   assert.equal(readyJson.status, 'ready');
-  assert.equal(readyRes.headers.get('x-ratelimit-bucket'), null, 'Health ready probe should bypass API quotas');
+  assert.equal(
+    readyRes.headers.get('x-ratelimit-bucket'),
+    'preauth_ip',
+    'Health ready probe must be protected by preauth_ip rate limiting',
+  );
   if (expectedRlBackend) {
     const rlStatus = readyJson.integrations?.rateLimiter?.status;
     assert.equal(rlStatus, 'connected', `Expected rateLimiter.status=connected, got ${rlStatus}`);

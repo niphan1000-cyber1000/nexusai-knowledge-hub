@@ -10,6 +10,10 @@ import { hasPermission, type Permission } from '../core/security';
 export interface TokenVerifyOptions {
   expectedNonce?: string;
   allowedAudiences?: string[];
+  /** When true, enforces strict OIDC ID token aud and azp rules (never applied to access tokens). */
+  isIdToken?: boolean;
+  /** Expected OIDC_CLIENT_ID required when isIdToken is true. */
+  expectedClientId?: string;
 }
 
 export interface AuthProvider {

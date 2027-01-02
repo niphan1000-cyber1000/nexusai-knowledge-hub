@@ -1248,12 +1248,22 @@ test('[MOCKED PG] Phase 3 Part B SQL contracts omit raw_text/evidence_redacted/h
   assert.match(selectClause, /referenced_document_ids/i);
   assert.match(selectClause, /pending_approval_status/i);
 
-  // 8. Approval count and listPendingAgentApprovals
+  // 8. Approval count, listPendingAgentApprovals (ALL undecided + LIMIT decided), and listDocumentAuthSummaries (no raw_text)
   const waitingCount = await repo.countWaitingAgentApprovals(scope);
   assert.equal(waitingCount, 2);
   await repo.listPendingAgentApprovals(100);
   const pendingQuery = pool.queries[pool.queries.length - 1];
   assert.match(pendingQuery.text, /pending_approval IS NOT NULL/i);
+  assert.match(pendingQuery.text, /UNION ALL/i);
+  assert.match(pendingQuery.text, /approval_decision IS NULL/i);
+  assert.match(pendingQuery.text, /pending_approval->>'decision' IS NULL/i);
   assert.match(pendingQuery.text, /LIMIT \$1/i);
+  assert.equal(pendingQuery.values[0], 100);
+
+  await repo.listDocumentAuthSummaries();
+  const docAuthQuery = pool.queries[pool.queries.length - 1];
+  assert.equal(/\braw_text\b/i.test(docAuthQuery.text), false);
+  assert.equal(/SELECT \*/i.test(docAuthQuery.text), false);
+  assert.match(docAuthQuery.text, /SELECT id, knowledge_base_id, title, department, classification/i);
 });
 

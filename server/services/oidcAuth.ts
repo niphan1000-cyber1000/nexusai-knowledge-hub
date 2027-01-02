@@ -35,6 +35,7 @@ export interface OidcRoleMappingRule {
 export interface OidcAuthProviderOptions {
   issuer?: string;
   audience?: string;
+  clientId?: string;
   jwksUri?: string;
   roleClaim?: string;
   roleMappings?: OidcRoleMappingRule[];
@@ -87,6 +88,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
 
   private readonly issuer: string | undefined;
   private readonly audience: string | undefined;
+  private readonly clientId: string | undefined;
   private readonly jwksUri: string | undefined;
   private readonly roleClaim: string;
   private readonly roleMappings: OidcRoleMappingRule[];
@@ -104,6 +106,7 @@ export class OidcJwtAuthProvider implements AuthProvider {
   constructor(options: OidcAuthProviderOptions = {}) {
     this.issuer = options.issuer?.trim() || undefined;
     this.audience = options.audience?.trim() || undefined;
+    this.clientId = options.clientId?.trim() || undefined;
     this.jwksUri = options.jwksUri?.trim() || undefined;
     this.roleClaim = options.roleClaim?.trim() || 'roles';
     this.roleMappings = options.roleMappings ?? [];
@@ -199,7 +202,12 @@ export class OidcJwtAuthProvider implements AuthProvider {
 
   async verifyToken(
     token: string,
-    opts?: { expectedNonce?: string; allowedAudiences?: string[] },
+    opts?: {
+      expectedNonce?: string;
+      allowedAudiences?: string[];
+      isIdToken?: boolean;
+      expectedClientId?: string;
+    },
   ): Promise<Record<string, unknown> | null> {
     if (!this.isConfigured() || !this.issuer || !this.audience) return null;
     const parts = token.split('.');
@@ -236,12 +244,42 @@ export class OidcJwtAuthProvider implements AuthProvider {
     const nowSec = Math.floor(Date.now() / 1000);
     if (typeof payload.iss !== 'string' || payload.iss !== this.issuer) return null;
 
-    const allowedAudiences = opts?.allowedAudiences?.length ? opts.allowedAudiences : [this.audience];
     const aud = payload.aud;
-    const audOk =
-      (typeof aud === 'string' && allowedAudiences.includes(aud)) ||
-      (Array.isArray(aud) && aud.some((item) => typeof item === 'string' && allowedAudiences.includes(item)));
-    if (!audOk) return null;
+    if (opts?.isIdToken) {
+      const requiredClientId = (opts.expectedClientId ?? this.clientId)?.trim();
+      if (!requiredClientId) return null;
+
+      let audValues: string[];
+      if (typeof aud === 'string' && aud.trim()) {
+        audValues = [aud];
+      } else if (Array.isArray(aud) && aud.length > 0 && aud.every((item) => typeof item === 'string' && item.trim())) {
+        audValues = aud as string[];
+      } else {
+        return null;
+      }
+
+      // ID token aud MUST contain OIDC_CLIENT_ID (an API audience alone is insufficient).
+      if (!audValues.includes(requiredClientId)) return null;
+
+      // Reject any additional audience beyond OIDC_CLIENT_ID and configured OIDC_AUDIENCE.
+      const allowedIdAudiences = new Set(
+        opts.allowedAudiences?.length
+          ? [...opts.allowedAudiences, requiredClientId]
+          : [requiredClientId, this.audience],
+      );
+      if (audValues.some((value) => !allowedIdAudiences.has(value))) return null;
+
+      // Per OIDC Core 3.1.3.7: multi-audience ID tokens MUST carry azp, and if azp is present it MUST equal client_id.
+      const hasAzp = payload.azp !== undefined;
+      if (audValues.length > 1 && !hasAzp) return null;
+      if (hasAzp && (typeof payload.azp !== 'string' || payload.azp !== requiredClientId)) return null;
+    } else {
+      const allowedAudiences = opts?.allowedAudiences?.length ? opts.allowedAudiences : [this.audience];
+      const audOk =
+        (typeof aud === 'string' && allowedAudiences.includes(aud)) ||
+        (Array.isArray(aud) && aud.some((item) => typeof item === 'string' && allowedAudiences.includes(item)));
+      if (!audOk) return null;
+    }
 
     if (typeof payload.exp !== 'number' || payload.exp + this.clockSkewSeconds <= nowSec) return null;
     if (typeof payload.nbf === 'number' && payload.nbf - this.clockSkewSeconds > nowSec) return null;
@@ -302,7 +340,12 @@ export class OidcJwtAuthProvider implements AuthProvider {
 
   async verifyBearerToken(
     token: string,
-    opts?: { expectedNonce?: string; allowedAudiences?: string[] },
+    opts?: {
+      expectedNonce?: string;
+      allowedAudiences?: string[];
+      isIdToken?: boolean;
+      expectedClientId?: string;
+    },
   ): Promise<User | null> {
     const claims = await this.verifyToken(token, opts);
     if (!claims || !this.issuer) return null;
@@ -428,6 +471,7 @@ export function createOidcProviderFromEnv(
 ): OidcAuthProviderOptions & { provider: OidcJwtAuthProvider } {
   const issuer = process.env.OIDC_ISSUER?.trim() || undefined;
   const audience = process.env.OIDC_AUDIENCE?.trim() || undefined;
+  const clientId = process.env.OIDC_CLIENT_ID?.trim() || undefined;
   const jwksUri = process.env.OIDC_JWKS_URI?.trim() || undefined;
   const roleClaim = process.env.OIDC_ROLE_CLAIM?.trim() || 'roles';
 
@@ -448,6 +492,7 @@ export function createOidcProviderFromEnv(
   const options: OidcAuthProviderOptions = {
     issuer,
     audience,
+    clientId,
     jwksUri,
     roleClaim,
     roleMappings,

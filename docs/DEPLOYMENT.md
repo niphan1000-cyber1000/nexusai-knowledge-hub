@@ -8,7 +8,7 @@ The production container starts with `NODE_ENV=production` and defaults to `APP_
 | --- | --- | --- |
 | Fixed HTTPS Origin & CSRF Trust | `APP_URL=https://your-host.example.com` | **Mandatory in `production`.** Cookie-authenticated CSRF origin checks (`POST`, `PUT`, `PATCH`, `DELETE`, `/api/auth/logout`) compare `Origin` **exclusively** against `APP_URL`. Requests without a matching `APP_URL` fail closed (`403 CSRF_ORIGIN_REJECTED`). Forged `Host`, `X-Forwarded-Host`, and `X-Forwarded-Proto` headers are never trusted for CSRF or OIDC redirects. |
 | Reverse Proxy & `TRUST_PROXY` | `TRUST_PROXY=1` (or exact hop count `N`) | **Defaults to `false`** to prevent `X-Forwarded-For` spoofing when no proxy is present. Production logs a startup warning if unset. Cloud Run or single load balancer deployments **must** set `TRUST_PROXY=1`, otherwise all users share one IP quota. Never set `TRUST_PROXY=true` in direct internet-facing deployments without an upstream proxy stripping untrusted headers. |
-| PostgreSQL 16 + `pgvector` + `pg_trgm` | `DATABASE_URL`, migrations `002`–`005` applied, `EMBEDDING_DIMENSIONS=768` | `/api/health/ready` returns `200`/`503` with minimal `{ status, mode, timestamp }` to anonymous callers and detailed diagnostics only to authenticated users with `settings:read`. |
+| PostgreSQL 16 + `pgvector` + `pg_trgm` | `DATABASE_URL`, migrations `002`–`006` applied (`004`/`005` enforced by readiness; `006` optional indexes), `EMBEDDING_DIMENSIONS=768` | `/api/health/ready` returns `200`/`503` with minimal `{ status, mode, timestamp }` to anonymous callers and detailed diagnostics only to authenticated users with `settings:read`. |
 | OIDC / Entra ID Verification | `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ROLE_MAPPINGS_JSON` | Invalid `OIDC_ROLE_MAPPINGS_JSON` fails startup in `LIVE` mode. Unmapped role claims fail closed (`401`). Duplicate email with new `sub` fails closed (`409 OIDC_EMAIL_CONFLICT`). |
 | OIDC SSO Session Encryption | `OIDC_CLIENT_ID`, `OIDC_SESSION_SECRET` (32+ chars) | Required when SSO is enabled in `LIVE` mode. Stores encrypted PKCE pending states (`oauth_pending_states`) and encrypted tokens (`oidc_sessions`) in PostgreSQL. |
 | Gemini API & Vector Compatibility | `GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_ALLOWED_MODELS`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-2` | Startup and API routes validate configured models against the explicit supported generation/embedding model allowlists (`SUPPORTED_GEMINI_GENERATION_MODELS` and `SUPPORTED_GEMINI_EMBEDDING_MODELS`), block deprecated/placeholder IDs, and restrict requests to `GEMINI_ALLOWED_MODELS` (`400 UNSUPPORTED_MODEL`). Verify live model access and `vector(768)` compatibility via `npm run smoke:gemini`. |
@@ -181,7 +181,7 @@ docker run -d \
 ### Health Probes & Graceful Shutdown
 
 - **Liveness probe:** `GET /api/health/live` returns `200 OK` when the Express process is responsive (also wired to Docker `HEALTHCHECK`).
-- **Readiness probe:** `GET /api/health/ready` returns `200 OK` only when OIDC configuration, OIDC session secret/origin (if SSO enabled), PostgreSQL (`002`–`005` + extensions + indexes + `vector(768)`), Gemini API + model allowlist validation, and configured rate limiter (`redis` PING if `RATE_LIMIT_BACKEND=redis`) all pass; otherwise returns `503`.
+- **Readiness probe:** `GET /api/health/ready` returns `200 OK` only when OIDC configuration, OIDC session secret/origin (if SSO enabled), PostgreSQL (`REQUIRED_SCHEMA_VERSIONS` `004`/`005` + extensions + required indexes + `vector(768)`; apply `002`–`006` for full index coverage), Gemini API + model allowlist validation, and configured rate limiter (`redis` PING if `RATE_LIMIT_BACKEND=redis`) all pass; otherwise returns `503`.
 - **Graceful shutdown:** Sending `SIGTERM` or `SIGINT` aborts in-flight AI agent `AbortController` runs, terminates active document parser `worker_threads`, closes the HTTP listener, and drains the `pg.Pool` cleanly within a 10-second force-exit guard.
 
 ---
@@ -197,14 +197,14 @@ Complete every item below on Staging before promoting an image digest to Product
 - [ ] Run live Gemini verification (`npm run smoke:gemini`) with `DATABASE_URL` and `GEMINI_API_KEY` set to prove configured models appear in `models.list()`, generation succeeds, and embeddings match PostgreSQL `vector(768)`.
 
 ### Database, Redis, Gateway & Auth Rollout
-- [ ] Migrations `002`–`005` applied cleanly with `ON_ERROR_STOP=1`.
+- [ ] Migrations `002`–`006` applied cleanly with `ON_ERROR_STOP=1` (`004`/`005` required by readiness; `006` adds pagination/authorization indexes).
 - [ ] Staging Redis reachable via TLS (`rediss://`, with `REDIS_TLS_CA_PATH` if private CA) and verified via `TEST_REDIS_URL="$REDIS_URL" TEST_REDIS_TLS_URL="$REDIS_URL" REQUIRE_LIVE_REDIS_TESTS=true npm run test:redis-live`.
 - [ ] If using `RATE_LIMIT_BACKEND=gateway` without Redis, verify edge gateway strips client `x-nexus-gateway-secret` and injects `GATEWAY_SHARED_SECRET`.
 - [ ] `OIDC_SESSION_SECRET` >= 32 random chars provisioned in secrets manager; Entra ID / OIDC app registration includes exact `${APP_URL}/auth/callback` redirect URI and emits `tid` claim for tenant quota isolation.
 
 ### Post-Deploy Staging Smoke Verification
 - [ ] Run `STAGING_BASE_URL=https://staging.example.com npm run smoke:staging` (and with `STAGING_BEARER_TOKEN=... -- --exercise-ai` when verifying authenticated RAG + JSON `404` on `/api`, `/api/`, `/api/*`).
-- [ ] `GET /api/health/ready` returns HTTP `200` with `database.status = connected`, `embeddings.status = configured`, `rateLimiter.status = connected`, and `auth.status = connected/configured`, and neither health probe emits `X-RateLimit-Bucket`.
+- [ ] `GET /api/health/live` omits `X-RateLimit-Bucket`, and `GET /api/health/ready` returns HTTP `200` with `X-RateLimit-Bucket: preauth_ip`, `database.status = connected`, `embeddings.status = configured`, `rateLimiter.status = connected`, and `auth.status = connected/configured`.
 - [ ] Browser security headers verified on `GET /`: `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors`), `Strict-Transport-Security`, `Cross-Origin-Opener-Policy: same-origin-allow-popups`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, with zero CSP violations in Chromium DevTools.
 - [ ] CSRF smoke test: forged `X-Forwarded-Host: attacker.example` + cross-origin `Origin` on a cookie-authenticated `POST` returns `403 CSRF_ORIGIN_REJECTED`.
 - [ ] End-to-end SSO login popup (`PKCE` + `nonce`), Thai/English PDF+DOCX upload, `gemini-embedding-2` (`768d`) vector search, multi-turn SSE streaming chat, human-approved AI agent execution, and mid-flight revocation redaction verified.

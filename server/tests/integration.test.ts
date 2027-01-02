@@ -6443,5 +6443,312 @@ test('Phase 3 Part B: deterministic tie-breaker pagination, real KPI/documentCou
   }
 });
 
+test('Task 1a & 1b integration: /api/governance/findings keeps old pending approval past 100 decided items and eval/overview routes skip listDocuments()', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const now = '2026-12-28T12:00:00.000Z';
+
+  const kmUser: User = {
+    id: 'u-t1-km',
+    name: 'KM User',
+    email: 't1-km@apex.example',
+    role: 'Knowledge Manager',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Internal',
+    isSimulatedIdentity: false,
+  };
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-t1-hr',
+    name: 'T1 HR KB',
+    description: '',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+  await repo.saveEvaluationDataset({
+    id: 'ds-t1-hr',
+    name: 'T1 DS',
+    description: '',
+    ownerId: 'other-user',
+    knowledgeBaseId: 'kb-t1-hr',
+    testCases: [],
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+  await repo.saveEvaluationRun({
+    id: 'er-t1-hr',
+    datasetId: 'ds-t1-hr',
+    datasetName: 'T1 DS',
+    ownerId: 'other-user',
+    model: 'gemini-helium',
+    evaluationMethod: 'heuristic-lexical-overlap',
+    passThreshold: 0.7,
+    startedAt: now,
+    completedAt: now,
+    totalCases: 0,
+    passedCases: 0,
+    passRate: 1,
+    aggregate: {
+      retrievalRelevance: 1,
+      contextRelevance: 1,
+      groundedness: 1,
+      citationAccuracy: 1,
+      answerCompleteness: 1,
+      answerRelevance: 1,
+      unsupportedClaimRate: 0,
+      avgLatencyMs: 10,
+      totalTokens: 10,
+      totalEstimatedCostUsd: 0,
+    },
+    results: [],
+    isDemoData: false,
+  });
+
+  // 1 older undecided approval
+  await repo.saveAgentExecution({
+    id: 'run-t1-old-pending',
+    agentId: 'it-support',
+    agentName: 'Old Pending Agent',
+    ownerId: kmUser.id,
+    department: 'Human Resources',
+    objective: 'Old pending item',
+    status: 'Waiting for approval',
+    mode: 'LIVE',
+    isSimulated: false,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    durationMs: 10,
+    stepsUsed: 1,
+    maxSteps: 5,
+    steps: [],
+    citations: [],
+    finalOutput: 'Waiting',
+    pendingApproval: {
+      id: 'app-t1-old',
+      actionTitle: 'Old Pending Action',
+      actionDescription: 'Awaiting review',
+      riskLevel: 'High',
+      proposedPayload: {},
+    },
+    isDemoData: false,
+  });
+
+  for (let i = 1; i <= 105; i += 1) {
+    const ts = new Date(Date.parse('2026-02-01T00:00:00.000Z') + i * 60_000).toISOString();
+    await repo.saveAgentExecution({
+      id: `run-t1-dec-${String(i).padStart(3, '0')}`,
+      agentId: 'it-support',
+      agentName: 'Decided Agent',
+      ownerId: kmUser.id,
+      department: 'Human Resources',
+      objective: `Decided ${i}`,
+      status: 'Completed',
+      mode: 'LIVE',
+      isSimulated: false,
+      startedAt: ts,
+      durationMs: 10,
+      stepsUsed: 1,
+      maxSteps: 5,
+      steps: [],
+      citations: [],
+      finalOutput: 'Done',
+      pendingApproval: {
+        id: `app-t1-dec-${i}`,
+        actionTitle: `Decided ${i}`,
+        actionDescription: 'Done',
+        riskLevel: 'Low',
+        proposedPayload: {},
+        decision: 'Approved',
+        decidedBy: liveAdmin.email,
+        decidedAt: ts,
+      },
+      isDemoData: false,
+    });
+  }
+
+  let listDocumentsCalls = 0;
+  let listDocumentAuthSummariesCalls = 0;
+  const origListDocs = repo.listDocuments.bind(repo);
+  const origListAuthSummaries = repo.listDocumentAuthSummaries.bind(repo);
+  repo.listDocuments = async () => {
+    listDocumentsCalls += 1;
+    return origListDocs();
+  };
+  repo.listDocumentAuthSummaries = async () => {
+    listDocumentAuthSummariesCalls += 1;
+    return origListAuthSummaries();
+  };
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({
+      'tok-t1-admin': liveAdmin,
+      'tok-t1-km': kmUser,
+    }),
+    repository: repo,
+  });
+
+  try {
+    const govRes = await fetch(`${srv.baseUrl}/api/governance/findings`, {
+      headers: { Authorization: 'Bearer tok-t1-admin' },
+    });
+    assert.equal(govRes.status, 200);
+    const govBody = await govRes.json();
+    assert.equal(govBody.approvals.length, 101);
+    assert.equal(govBody.approvals.some((a: { executionId: string }) => a.executionId === 'run-t1-old-pending'), true);
+
+    const [evalRes, ovRes] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/evaluations`, { headers: { Authorization: 'Bearer tok-t1-km' } }),
+      fetch(`${srv.baseUrl}/api/dashboard/overview`, { headers: { Authorization: 'Bearer tok-t1-km' } }),
+    ]);
+    assert.equal(evalRes.status, 200);
+    assert.equal(ovRes.status, 200);
+    assert.equal(listDocumentsCalls, 0, 'Non-admin/auditor eval and overview routes must NOT call listDocuments()');
+    assert.equal(listDocumentAuthSummariesCalls, 2, 'Expected narrow listDocumentAuthSummaries() on both routes');
+    const evalBody = await evalRes.json();
+    assert.equal(evalBody.runs.length, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks and supports both access_token and id_token session paths', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'kid-t3-int', use: 'sig', alg: 'RS256' };
+  const issuer = 'https://login.apex.example/v2';
+  const apiAudience = 'api://nexus-t3';
+  const clientId = 'web-nexus-t3';
+  const sessionSecret = 'task3-oidc-session-secret-minimum-32-chars-ok!';
+
+  const signJwt = (claims: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-t3-int', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${header}.${payload}`);
+    signer.end();
+    return `${header}.${payload}.${signer.sign(privateKey).toString('base64url')}`;
+  };
+
+  const oidcProvider = new OidcJwtAuthProvider({
+    issuer,
+    audience: apiAudience,
+    clientId,
+    jwksUri: `${issuer}/keys`,
+    roleMappings: [{ claimValue: 'Admin', role: 'Platform Administrator', maxClassification: 'Restricted' }],
+    fetchJwks: async () => ({ keys: [jwk as { kty: string; kid: string; use: string; alg: string }] }),
+  });
+
+  let nextTokens: { id_token?: string; access_token?: string } = {};
+  let lastNonce = '';
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      databaseUrl: '',
+      oidcIssuer: issuer,
+      oidcAudience: apiAudience,
+      oidcClientId: clientId,
+      oidcClientSecret: 'secret-value',
+      oidcAuthorizeUrl: `${issuer}/authorize`,
+      oidcTokenUrl: `${issuer}/token`,
+      oidcJwksUri: `${issuer}/keys`,
+      oidcSessionSecret: sessionSecret,
+    },
+    liveAuthProvider: oidcProvider,
+    repository: new DemoRepository({ seed: true }),
+    isGeminiAvailable: () => true,
+    exchangeOidcCode: async () => nextTokens,
+  });
+
+  const runCallback = async (tokenBuilder: (nonce: string) => { id_token?: string; access_token?: string }) => {
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/url`);
+    assert.equal(loginRes.status, 200);
+    const body = (await loginRes.json()) as { url: string };
+    const loc = new URL(body.url);
+    lastNonce = loc.searchParams.get('nonce') ?? '';
+    const state = loc.searchParams.get('state') ?? '';
+    const loginCookies = loginRes.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    nextTokens = tokenBuilder(lastNonce);
+    return fetch(`${srv.baseUrl}/auth/callback?code=code-1&state=${encodeURIComponent(state)}`, {
+      headers: { Cookie: loginCookies },
+    });
+  };
+
+  const base = (nonce: string, overrides: Record<string, unknown>) => {
+    const now = Math.floor(Date.now() / 1000);
+    return signJwt({
+      iss: issuer,
+      sub: 'sub-t3-user',
+      email: 't3user@apex.example',
+      name: 'T3 User',
+      roles: ['Admin'],
+      iat: now,
+      nbf: now - 5,
+      exp: now + 300,
+      nonce,
+      ...overrides,
+    });
+  };
+
+  try {
+    // 1. Valid access_token session path (id_token aud=clientId, access_token aud=apiAudience)
+    const accessCb = await runCallback((nonce) => ({
+      id_token: base(nonce, { aud: clientId }),
+      access_token: base(nonce, { aud: apiAudience }),
+    }));
+    assert.equal(accessCb.status, 200);
+    const accessSessionCookie = accessCb.headers.getSetCookie().find((c) => c.startsWith('oidc_session='))?.split(';')[0];
+    assert.ok(accessSessionCookie);
+    const meAccess = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Cookie: accessSessionCookie },
+    });
+    assert.equal(meAccess.status, 200);
+
+    // 2. Valid id_token session path (opaque non-JWT access_token, id_token aud=[clientId, apiAudience] with azp=clientId)
+    const idCb = await runCallback((nonce) => ({
+      id_token: base(nonce, { aud: [clientId, apiAudience], azp: clientId }),
+      access_token: 'opaque-access-token',
+    }));
+    assert.equal(idCb.status, 200);
+    const idSessionCookie = idCb.headers.getSetCookie().find((c) => c.startsWith('oidc_session='))?.split(';')[0];
+    assert.ok(idSessionCookie);
+    const meId = await fetch(`${srv.baseUrl}/api/session/me`, {
+      headers: { Cookie: idSessionCookie },
+    });
+    assert.equal(meId.status, 200);
+
+    // 3. Invalid ID tokens must all return 401 and NOT emit oidc_session
+    const badCases: Array<[string, Record<string, unknown>]> = [
+      ['api aud only (missing clientId)', { aud: apiAudience }],
+      ['multi aud missing azp', { aud: [clientId, apiAudience] }],
+      ['multi aud wrong azp', { aud: [clientId, apiAudience], azp: 'wrong-client' }],
+      ['foreign extra audience', { aud: [clientId, 'https://other.api'], azp: clientId }],
+    ];
+    for (const [label, overrides] of badCases) {
+      const cb = await runCallback((nonce) => ({
+        id_token: base(nonce, overrides),
+        access_token: base(nonce, { aud: apiAudience }),
+      }));
+      assert.equal(cb.status, 401, `Expected 401 for ${label}`);
+      const hasSession = cb.headers.getSetCookie().some((c) => c.startsWith('oidc_session='));
+      assert.equal(hasSession, false, `Must not set session cookie for ${label}`);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+
+
 
 

@@ -961,6 +961,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         verifiedUser = await liveAuthProvider.verifyBearerToken(tokenResponse.id_token, {
           expectedNonce: pending.oidcNonce,
           allowedAudiences: allowedIdAudiences,
+          isIdToken: true,
+          expectedClientId: config.oidcClientId,
         });
         if (!verifiedUser) {
           sendCallbackHtml(req, res, 401, false, 'OIDC ID token verification or role mapping failed.');
@@ -1158,8 +1160,14 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     const [{ kbMap: scopedKbMap, docMap: scopedDocMap }, evalAuthMaps] = await Promise.all([
       repository.getAuthorizationMapsByDocumentIds(referencedDocIds),
       needsFullEvalAuth
-        ? Promise.all([repository.listKnowledgeBases(), repository.listDocuments()])
-        : Promise.resolve([[], []] as [KnowledgeBase[], DocumentRecord[]]),
+        ? Promise.all([repository.listKnowledgeBases(), repository.listDocumentAuthSummaries()])
+        : Promise.resolve([
+            [],
+            [],
+          ] as [
+            KnowledgeBase[],
+            Array<Pick<DocumentRecord, 'id' | 'knowledgeBaseId' | 'title' | 'department' | 'classification'>>,
+          ]),
     ]);
 
     const { runs: evalRuns } = canReadEvals
@@ -2866,11 +2874,16 @@ Please rephrase your request as a factual question about authorized Apex Global 
   // ---------------------------------------------------------------------------
   app.get('/api/evaluations', requirePermission('evaluation:read'), asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
+    const isPrivileged = user.role === 'Platform Administrator' || user.role === 'Security Auditor';
     const [allDatasets, allRuns, allKbs, allDocs] = await Promise.all([
       repository.listEvaluationDatasets(),
       repository.listEvaluationRuns(),
-      repository.listKnowledgeBases(),
-      repository.listDocuments(),
+      isPrivileged ? Promise.resolve([] as KnowledgeBase[]) : repository.listKnowledgeBases(),
+      isPrivileged
+        ? Promise.resolve(
+            [] as Array<Pick<DocumentRecord, 'id' | 'knowledgeBaseId' | 'title' | 'department' | 'classification'>>,
+          )
+        : repository.listDocumentAuthSummaries(),
     ]);
     const filtered = filterAuthorizedEvaluations({
       user,

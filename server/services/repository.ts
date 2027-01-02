@@ -111,6 +111,11 @@ export interface AuthorizationMaps {
   docMap: Map<string, DocumentRecord>;
 }
 
+export type DocumentAuthorizationSummary = Pick<
+  DocumentRecord,
+  'id' | 'knowledgeBaseId' | 'title' | 'department' | 'classification'
+>;
+
 export function compareDescTimestampId(aTs: string, aId: string, bTs: string, bId: string): number {
   const diff = Date.parse(bTs) - Date.parse(aTs);
   if (Number.isFinite(diff) && diff !== 0) return diff;
@@ -213,6 +218,7 @@ export interface KnowledgeRepository {
 
   // Documents & chunks
   listDocuments(): Promise<DocumentRecord[]>;
+  listDocumentAuthSummaries(): Promise<DocumentAuthorizationSummary[]>;
   listAuthorizedDocumentsPage(
     scope: AuthorizationScope,
     filters?: DocumentListFilters,
@@ -256,7 +262,7 @@ export interface KnowledgeRepository {
     pagination?: PaginationParams,
   ): Promise<PagedResult<AgentExecutionSummaryWithRefs>>;
   countWaitingAgentApprovals(scope: AuthorizationScope): Promise<number>;
-  listPendingAgentApprovals(limit?: number): Promise<AgentExecution[]>;
+  listPendingAgentApprovals(decidedLimit?: number): Promise<AgentExecution[]>;
   getAgentExecutionById(id: string): Promise<AgentExecution | null>;
   saveAgentExecution(execution: AgentExecution): Promise<AgentExecution>;
   decideAgentApproval(id: string, decision: 'Approved' | 'Rejected', decider: User, note: string): Promise<AgentExecution>;
@@ -471,6 +477,16 @@ export class DemoRepository implements KnowledgeRepository {
 
   async listDocuments(): Promise<DocumentRecord[]> {
     return this.documents;
+  }
+
+  async listDocumentAuthSummaries(): Promise<DocumentAuthorizationSummary[]> {
+    return this.documents.map((d) => ({
+      id: d.id,
+      knowledgeBaseId: d.knowledgeBaseId,
+      title: d.title,
+      department: d.department,
+      classification: d.classification,
+    }));
   }
 
   async listAuthorizedDocumentsPage(
@@ -745,12 +761,17 @@ export class DemoRepository implements KnowledgeRepository {
     ).length;
   }
 
-  async listPendingAgentApprovals(limit = 100): Promise<AgentExecution[]> {
-    const safeLimit = clampPagination({ limit, offset: 0 }, 100, 500).limit;
-    return this.agentExecutions
-      .filter((r) => Boolean(r.pendingApproval))
+  async listPendingAgentApprovals(decidedLimit = 100): Promise<AgentExecution[]> {
+    const safeLimit = clampPagination({ limit: decidedLimit, offset: 0 }, 100, 500).limit;
+    const withApproval = this.agentExecutions.filter((r) => Boolean(r.pendingApproval));
+    const undecided = withApproval.filter((r) => !r.pendingApproval?.decision);
+    const decided = withApproval
+      .filter((r) => Boolean(r.pendingApproval?.decision))
       .sort((a, b) => compareDescTimestampId(a.startedAt, a.id, b.startedAt, b.id))
       .slice(0, safeLimit);
+    return [...undecided, ...decided].sort((a, b) =>
+      compareDescTimestampId(a.startedAt, a.id, b.startedAt, b.id),
+    );
   }
 
   async getAgentExecutionById(id: string): Promise<AgentExecution | null> {

@@ -887,6 +887,88 @@ if (!TEST_DATABASE_URL) {
       assert.ok(maps.kbMap.has(hrIntKbId));
       assert.ok(maps.kbMap.has(hrConfKbId));
       assert.equal('rawText' in (maps.docMap.get(createdDocIds[0]) ?? {}), false);
+
+      // 6. Task 1a: 1 pending approval older than 100 decided approvals MUST still be returned
+      const oldPendingRunId = `run-p3l-oldpend-${suffix}`;
+      createdRunIds.push(oldPendingRunId);
+      await repo.saveAgentExecution({
+        id: oldPendingRunId,
+        agentId: 'it-support',
+        agentName: 'Old Pending Agent',
+        ownerId: hrUser.id,
+        department: 'Human Resources',
+        objective: 'Must never be evicted by decided items',
+        status: 'Waiting for approval',
+        mode: 'LIVE',
+        isSimulated: false,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        durationMs: 10,
+        stepsUsed: 1,
+        maxSteps: 5,
+        steps: [],
+        citations: [],
+        finalOutput: 'Pending',
+        pendingApproval: {
+          id: `appr-old-${suffix}`,
+          actionTitle: 'Old Pending Gate',
+          actionDescription: 'Still awaiting approval',
+          riskLevel: 'High',
+          proposedPayload: {},
+        },
+        isDemoData: false,
+      });
+
+      const decidedRunIds: string[] = [];
+      for (let i = 1; i <= 105; i += 1) {
+        const dId = `run-p3l-dec-${suffix}-${String(i).padStart(3, '0')}`;
+        const ts = new Date(Date.parse('2026-02-01T00:00:00.000Z') + i * 60_000).toISOString();
+        decidedRunIds.push(dId);
+        createdRunIds.push(dId);
+        await repo.saveAgentExecution({
+          id: dId,
+          agentId: 'it-support',
+          agentName: 'Decided Agent',
+          ownerId: hrUser.id,
+          department: 'Human Resources',
+          objective: `Decided ${i}`,
+          status: 'Completed',
+          mode: 'LIVE',
+          isSimulated: false,
+          startedAt: ts,
+          durationMs: 10,
+          stepsUsed: 1,
+          maxSteps: 5,
+          steps: [],
+          citations: [],
+          finalOutput: 'Done',
+          pendingApproval: {
+            id: `appr-dec-${suffix}-${i}`,
+            actionTitle: `Decided ${i}`,
+            actionDescription: 'Already decided',
+            riskLevel: 'Low',
+            proposedPayload: {},
+            decision: 'Approved',
+            decidedBy: adminUser.email,
+            decidedAt: ts,
+          },
+          isDemoData: false,
+        });
+      }
+
+      const allApprovals = await repo.listPendingAgentApprovals(100);
+      assert.equal(allApprovals.some((r) => r.id === oldPendingRunId), true, 'Old pending approval must still be returned');
+      assert.equal(allApprovals.some((r) => r.id === decidedRunIds[104]), true, 'Newest decided item must be included');
+      assert.equal(allApprovals.some((r) => r.id === decidedRunIds[0]), false, 'Decided item beyond LIMIT 100 must be excluded');
+      const returnedDecidedCount = allApprovals.filter((r) => Boolean(r.pendingApproval?.decision)).length;
+      assert.equal(returnedDecidedCount, 100);
+
+      // 7. Task 1b: listDocumentAuthSummaries omits rawText
+      const authSummaries = await repo.listDocumentAuthSummaries();
+      const matchedSummary = authSummaries.find((s) => s.id === createdDocIds[0]);
+      assert.ok(matchedSummary);
+      assert.equal('rawText' in matchedSummary, false);
+      assert.equal(matchedSummary.knowledgeBaseId, hrIntKbId);
+      assert.equal(matchedSummary.classification, 'Internal');
     } finally {
       for (const id of createdConvIds) await repo.deleteConversation(id).catch(() => undefined);
       for (const id of createdRunIds) await pool.query('DELETE FROM agent_executions WHERE id = $1', [id]).catch(() => undefined);

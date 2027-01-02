@@ -55,6 +55,11 @@ export function AgentsPage() {
   const [execHasMore, setExecHasMore] = useState(false);
   const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
+  const [docSearch, setDocSearch] = useState('');
+  const [docTotal, setDocTotal] = useState(0);
+  const [docHasMore, setDocHasMore] = useState(false);
+  const [loadingDocs, setLoadingDocs] = useState(false);
+  const [selectedDocOption, setSelectedDocOption] = useState<DocumentRecord | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId>('it-support');
   const [objective, setObjective] = useState('Analyze recurring VPN MFA timeout issues and draft an escalation checklist.');
   const [targetDocId, setTargetDocId] = useState('');
@@ -63,6 +68,30 @@ export function AgentsPage() {
   const [running, setRunning] = useState(false);
   const [decisionNote, setDecisionNote] = useState('');
   const { showToast, refreshContext, currentUser } = useAppContext();
+
+  const DOC_PAGE_SIZE = 25;
+
+  const loadTargetDocuments = async (query: string, offset: number, append: boolean) => {
+    setLoadingDocs(true);
+    try {
+      const dRes = await api.getDocuments({
+        q: query.trim() || undefined,
+        limit: DOC_PAGE_SIZE,
+        offset,
+      });
+      setDocs((prev) => {
+        if (!append) return dRes.documents;
+        const seen = new Set(prev.map((d) => d.id));
+        return [...prev, ...dRes.documents.filter((d) => !seen.has(d.id))];
+      });
+      setDocTotal(dRes.total);
+      setDocHasMore(dRes.hasMore);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load target documents.', 'error');
+    } finally {
+      setLoadingDocs(false);
+    }
+  };
 
   const loadRunDetail = async (runId: string) => {
     setActiveRunId(runId);
@@ -78,17 +107,15 @@ export function AgentsPage() {
   };
 
   const load = async () => {
+    setTargetDocId('');
+    setSelectedDocOption(null);
     try {
-      const [aRes, dRes] = await Promise.all([
-        api.getAgents({ limit: 25, offset: 0 }),
-        api.getDocuments({ limit: 100, offset: 0 }),
-      ]);
+      const aRes = await api.getAgents({ limit: 25, offset: 0 });
       setAgents(aRes.agents);
       setExecutions(aRes.executions);
       setExecTotal(aRes.total);
       setExecHasMore(aRes.hasMore);
       setRunDetails({});
-      setDocs(dRes.documents);
       if (aRes.executions[0]) {
         await loadRunDetail(aRes.executions[0].id);
       } else {
@@ -121,6 +148,13 @@ export function AgentsPage() {
   useEffect(() => {
     void load();
   }, [currentUser?.id]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadTargetDocuments(docSearch, 0, false);
+    }, docSearch.trim() ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [currentUser?.id, docSearch]);
 
   const handleRun = async (e: FormEvent) => {
     e.preventDefault();
@@ -237,17 +271,58 @@ export function AgentsPage() {
                     {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
                   </select>
                 </label>
-                <label className="block">
-                  <span className="text-slate-300 font-medium">Target Document (optional)</span>
+                <div className="block space-y-1.5">
+                  <label htmlFor="agent-target-doc-search" className="text-slate-300 font-medium block">
+                    Target Document (optional)
+                  </label>
+                  <input
+                    id="agent-target-doc-search"
+                    type="search"
+                    value={docSearch}
+                    onChange={(e) => setDocSearch(e.target.value)}
+                    placeholder="Search document title..."
+                    aria-label="Search target documents"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100 placeholder:text-slate-500"
+                  />
                   <select
+                    aria-label="Target Document"
                     value={targetDocId}
-                    onChange={(e) => setTargetDocId(e.target.value)}
-                    className="mt-1 w-full h-9 px-2.5 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setTargetDocId(nextId);
+                      const found = docs.find((d) => d.id === nextId) ?? null;
+                      setSelectedDocOption(nextId ? found : null);
+                    }}
+                    className="w-full h-9 px-2.5 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
                   >
                     <option value="">All matching docs</option>
-                    {docs.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+                    {selectedDocOption && !docs.some((d) => d.id === selectedDocOption.id) && (
+                      <option key={selectedDocOption.id} value={selectedDocOption.id}>
+                        {selectedDocOption.title} (selected)
+                      </option>
+                    )}
+                    {docs.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.title}
+                      </option>
+                    ))}
                   </select>
-                </label>
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                    <span>
+                      {loadingDocs ? 'Searching...' : `Showing ${docs.length} of ${docTotal}`}
+                    </span>
+                    {docHasMore && (
+                      <button
+                        type="button"
+                        disabled={loadingDocs}
+                        onClick={() => void loadTargetDocuments(docSearch, docs.length, true)}
+                        className="text-cyan-400 hover:text-cyan-300 disabled:opacity-50 cursor-pointer"
+                      >
+                        Load more
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
               {selectedDef && (
                 <div className="text-[11px] text-slate-400 bg-[#0A101D] border border-slate-800 rounded-lg p-2.5">

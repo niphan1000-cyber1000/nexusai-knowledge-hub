@@ -2068,4 +2068,249 @@ test('Phase 3 Part B: DemoRepository scoped methods match pure security.ts helpe
   }
 });
 
+test('Task 1a & 1b: listPendingAgentApprovals keeps undecided item older than 100 decided items and listDocumentAuthSummaries preserves eval auth', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const oldTs = '2026-01-01T00:00:00.000Z';
+
+  // 1 older undecided approval
+  await repo.saveAgentExecution(
+    makePendingAgentRun({
+      id: 'run-old-pending',
+      startedAt: oldTs,
+      status: 'Waiting for approval',
+      isDemoData: false,
+    }),
+  );
+
+  // 105 newer decided approvals
+  for (let i = 1; i <= 105; i += 1) {
+    const ts = new Date(Date.parse('2026-02-01T00:00:00.000Z') + i * 60_000).toISOString();
+    await repo.saveAgentExecution(
+      makePendingAgentRun({
+        id: `run-decided-${String(i).padStart(3, '0')}`,
+        startedAt: ts,
+        status: 'Completed',
+        isDemoData: false,
+        pendingApproval: {
+          id: `app-dec-${i}`,
+          actionTitle: `Decided ${i}`,
+          actionDescription: 'Done',
+          riskLevel: 'Low',
+          proposedPayload: {},
+          decision: 'Approved',
+          decidedBy: adminUser.email,
+          decidedAt: ts,
+        },
+      }),
+    );
+  }
+
+  const approvals = await repo.listPendingAgentApprovals(100);
+  assert.equal(approvals.length, 101, 'Must return 1 undecided + latest 100 decided');
+  assert.equal(approvals.some((r) => r.id === 'run-old-pending'), true, 'Older pending item must not be dropped');
+  assert.equal(approvals.some((r) => r.id === 'run-decided-105'), true, 'Newest decided item must be included');
+  assert.equal(approvals.some((r) => r.id === 'run-decided-001'), false, 'Oldest decided item beyond 100 must be trimmed');
+
+  // Task 1b: listDocumentAuthSummaries matches listDocuments in filterAuthorizedEvaluations without rawText
+  await repo.saveKnowledgeBase({
+    id: 'kb-eval-hr',
+    name: 'HR Eval KB',
+    description: '',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 1,
+    chunkCount: 1,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: oldTs,
+    updatedAt: oldTs,
+    isDemoData: false,
+  });
+  await repo.saveDocument({
+    id: 'doc-eval-hr',
+    knowledgeBaseId: 'kb-eval-hr',
+    title: 'HR Eval Source',
+    description: '',
+    department: 'Human Resources',
+    category: 'Policy',
+    tags: [],
+    owner: adminUser.email,
+    classification: 'Internal',
+    fileType: 'md',
+    fileName: 'hr-eval.md',
+    fileSizeBytes: 50,
+    version: '1.0',
+    uploadTimestamp: oldTs,
+    updatedAt: oldTs,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: 'HR-EV-1',
+    contentPreview: 'preview',
+    rawText: 'HUGE_RAW_TEXT_EXCLUDED',
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  const authSummaries = await repo.listDocumentAuthSummaries();
+  assert.equal(authSummaries.length, 1);
+  assert.equal('rawText' in authSummaries[0], false);
+  const fullDocs = await repo.listDocuments();
+  const kbs = await repo.listKnowledgeBases();
+  const ds = [
+    {
+      id: 'ds-hr',
+      name: 'HR DS',
+      description: '',
+      ownerId: adminUser.id,
+      knowledgeBaseId: 'kb-eval-hr',
+      testCases: [],
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      isDemoData: false,
+    },
+  ];
+  const runs = [
+    {
+      id: 'er-1',
+      datasetId: 'ds-hr',
+      datasetName: 'HR DS',
+      ownerId: adminUser.id,
+      model: 'gemini-helium',
+      evaluationMethod: 'heuristic-lexical-overlap' as const,
+      passThreshold: 0.7,
+      startedAt: oldTs,
+      completedAt: oldTs,
+      totalCases: 1,
+      passedCases: 1,
+      passRate: 1,
+      aggregate: {
+        retrievalRelevance: 1,
+        contextRelevance: 1,
+        groundedness: 1,
+        citationAccuracy: 1,
+        answerCompleteness: 1,
+        answerRelevance: 1,
+        unsupportedClaimRate: 0,
+        avgLatencyMs: 10,
+        totalTokens: 50,
+        totalEstimatedCostUsd: 0,
+      },
+      results: [
+        {
+          testCaseId: 'tc-1',
+          question: 'Q',
+          expectedAnswer: 'A',
+          generatedAnswer: 'A',
+          expectedSourceTitles: ['HR Eval Source'],
+          retrievedSourceTitles: ['HR Eval Source'],
+          retrievedContextPreview: 'A',
+          retrievalRelevance: 1,
+          contextRelevance: 1,
+          groundedness: 1,
+          citationAccuracy: 1,
+          answerCompleteness: 1,
+          answerRelevance: 1,
+          unsupportedClaimRate: 0,
+          latencyMs: 10,
+          estimatedTokens: 50,
+          estimatedCostUsd: 0,
+          passed: true,
+          failureReasons: [],
+        },
+      ],
+      isDemoData: false,
+    },
+  ];
+  const kmUser: User = { ...deptUser, id: 'u-km-eval', role: 'Knowledge Manager' };
+  const withFull = filterAuthorizedEvaluations({ user: kmUser, allDatasets: ds, allRuns: runs, allKbs: kbs, allDocs: fullDocs });
+  const withSummary = filterAuthorizedEvaluations({ user: kmUser, allDatasets: ds, allRuns: runs, allKbs: kbs, allDocs: authSummaries });
+  assert.deepEqual(withSummary, withFull);
+  assert.equal(withSummary.runs.length, 1);
+});
+
+test('Task 3: OIDC ID token enforces strict aud/azp/allowedAudiences rules without altering access token validation', async () => {
+  const cryptoMod = await import('node:crypto');
+  const { publicKey, privateKey } = cryptoMod.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'kid-t3', use: 'sig', alg: 'RS256' };
+
+  const issuer = 'https://idp.apex.example';
+  const apiAudience = 'api://nexusai-hub';
+  const clientId = 'client-nexus-web';
+
+  const signJwt = (claims: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'kid-t3', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const signer = cryptoMod.createSign('RSA-SHA256');
+    signer.update(`${header}.${payload}`);
+    signer.end();
+    return `${header}.${payload}.${signer.sign(privateKey).toString('base64url')}`;
+  };
+
+  const now = Math.floor(Date.now() / 1000);
+  const baseClaims = (overrides: Record<string, unknown> = {}) => ({
+    iss: issuer,
+    sub: 'user-t3',
+    email: 't3@apex.example',
+    roles: ['Admin'],
+    iat: now,
+    nbf: now - 5,
+    exp: now + 300,
+    nonce: 'nonce-123',
+    ...overrides,
+  });
+
+  const provider = new OidcJwtAuthProvider({
+    issuer,
+    audience: apiAudience,
+    clientId,
+    jwksUri: `${issuer}/.well-known/jwks.json`,
+    roleMappings: [{ claimValue: 'Admin', role: 'Platform Administrator', maxClassification: 'Restricted' }],
+    fetchJwks: async () => ({ keys: [jwk as { kty: string; kid: string; use: string; alg: string }] }),
+  });
+
+  const idOpts = {
+    expectedNonce: 'nonce-123',
+    allowedAudiences: [clientId, apiAudience],
+    isIdToken: true,
+    expectedClientId: clientId,
+  };
+
+  // Valid ID tokens
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId })), idOpts));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, azp: clientId })), idOpts));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience], azp: clientId })), idOpts));
+
+  // Invalid ID tokens (must all fail closed)
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience] })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience], azp: 'other-client' })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, azp: 'other-client' })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, 'https://foreign.api'], azp: clientId })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, nonce: 'wrong' })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, exp: now - 120 })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, nbf: now + 120 })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iss: 'https://evil.example' })), idOpts), null);
+
+  // Missing clientId fails closed when isIdToken is true
+  const noClientProvider = new OidcJwtAuthProvider({
+    issuer,
+    audience: apiAudience,
+    jwksUri: `${issuer}/.well-known/jwks.json`,
+    fetchJwks: async () => ({ keys: [jwk as { kty: string; kid: string; use: string; alg: string }] }),
+  });
+  assert.equal(
+    await noClientProvider.verifyToken(signJwt(baseClaims({ aud: clientId })), { isIdToken: true }),
+    null,
+  );
+
+  // Access token path remains unaffected (isIdToken omitted/false)
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience }))));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: [apiAudience, 'https://other.api'] }))));
+});
+
+
+
 
