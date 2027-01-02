@@ -1669,6 +1669,7 @@ test('OIDC interactive PKCE popup SSO issues HttpOnly session cookie, enforces C
           aud: clientId,
           sub: 'entra-user-sso-1',
           nonce: issuedNonce,
+          iat: now,
           exp: now + 300,
           email: 'sso.admin@apex.example',
           name: 'SSO Admin',
@@ -2294,7 +2295,7 @@ test('LIVE OIDC session persists encrypted token in repository store across call
     exchangeOidcCode: async () => {
       const now = Math.floor(Date.now() / 1000);
       const idToken = signRs256Jwt(
-        { iss: issuer, aud: clientId, sub: 'pg-oidc-sub-1', nonce: issuedNonce, exp: now + 300, email: 'pg.sso@apex.example', name: 'PG SSO', roles: ['Nexus.Admin'] },
+        { iss: issuer, aud: clientId, sub: 'pg-oidc-sub-1', nonce: issuedNonce, iat: now, exp: now + 300, email: 'pg.sso@apex.example', name: 'PG SSO', roles: ['Nexus.Admin'] },
         privateKey,
         { kid: 'pg-oidc-k1' },
       );
@@ -3614,7 +3615,7 @@ test('OIDC distributed oauth_pending_states enforces replay protection, survives
       const now = Math.floor(Date.now() / 1000);
       return {
         id_token: signRs256Jwt(
-          { iss: issuer, aud: clientId, sub: 'restart-sub', nonce: issuedNonce, exp: now + 300, email: 'restart@apex.example', roles: ['Nexus.Admin'] },
+          { iss: issuer, aud: clientId, sub: 'restart-sub', nonce: issuedNonce, iat: now, exp: now + 300, email: 'restart@apex.example', roles: ['Nexus.Admin'] },
           privateKey,
           { kid: 'restart-k1' },
         ),
@@ -4999,6 +5000,7 @@ test('Phase 1 #1: production /auth/callback emits per-response CSP nonce matchin
         sub: 'sub-csp-1',
         email: 'csp-admin@apex.example',
         roles: ['Nexus.Admin'],
+        iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 300,
         ...(nonce ? { nonce } : {}),
       }),
@@ -6647,6 +6649,37 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
     fetchJwks: async () => ({ keys: [jwk as { kty: string; kid: string; use: string; alg: string }] }),
   });
 
+  let savedSessionCount = 0;
+  type OidcRec = {
+    sessionIdHash: string;
+    userId: string | null;
+    tokenCiphertext: string;
+    createdAt: string;
+    lastActiveAt: string;
+    maxExpiresAt: string;
+  };
+  const inMemorySessions = new Map<string, OidcRec>();
+  const repo = new DemoRepository({ seed: true }) as DemoRepository & {
+    saveOidcSessionRecord: (rec: OidcRec) => Promise<void>;
+    getOidcSessionRecord: (h: string) => Promise<OidcRec | null>;
+    touchOidcSessionRecord: (h: string, ts: string) => Promise<void>;
+    deleteOidcSessionRecord: (h: string) => Promise<void>;
+    purgeExpiredOidcSessions: (cutoff: string) => Promise<number>;
+  };
+  repo.saveOidcSessionRecord = async (rec) => {
+    savedSessionCount += 1;
+    inMemorySessions.set(rec.sessionIdHash, rec);
+  };
+  repo.getOidcSessionRecord = async (h) => inMemorySessions.get(h) ?? null;
+  repo.touchOidcSessionRecord = async (h, ts) => {
+    const row = inMemorySessions.get(h);
+    if (row) row.lastActiveAt = ts;
+  };
+  repo.deleteOidcSessionRecord = async (h) => {
+    inMemorySessions.delete(h);
+  };
+  repo.purgeExpiredOidcSessions = async () => 0;
+
   let nextTokens: { id_token?: string; access_token?: string } = {};
   let lastNonce = '';
   const srv = await startTestServer({
@@ -6665,7 +6698,7 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
       oidcSessionSecret: sessionSecret,
     },
     liveAuthProvider: oidcProvider,
-    repository: new DemoRepository({ seed: true }),
+    repository: repo,
     isGeminiAvailable: () => true,
     exchangeOidcCode: async () => nextTokens,
   });
@@ -6684,9 +6717,9 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
     });
   };
 
-  const base = (nonce: string, overrides: Record<string, unknown>) => {
+  const base = (nonce: string, overrides: Record<string, unknown>, omitIat = false) => {
     const now = Math.floor(Date.now() / 1000);
-    return signJwt({
+    const claims: Record<string, unknown> = {
       iss: issuer,
       sub: 'sub-t3-user',
       email: 't3user@apex.example',
@@ -6697,7 +6730,9 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
       exp: now + 300,
       nonce,
       ...overrides,
-    });
+    };
+    if (omitIat) delete claims.iat;
+    return signJwt(claims);
   };
 
   try {
@@ -6714,9 +6749,10 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
     });
     assert.equal(meAccess.status, 200);
 
-    // 2. Valid id_token session path (opaque non-JWT access_token, id_token aud=[clientId, apiAudience] with azp=clientId)
+    // 2. Valid id_token session path (opaque non-JWT access_token, id_token aud=[clientId, apiAudience] with azp=clientId, iat within skew)
+    const nowSec = Math.floor(Date.now() / 1000);
     const idCb = await runCallback((nonce) => ({
-      id_token: base(nonce, { aud: [clientId, apiAudience], azp: clientId }),
+      id_token: base(nonce, { aud: [clientId, apiAudience], azp: clientId, iat: nowSec + 10 }),
       access_token: 'opaque-access-token',
     }));
     assert.equal(idCb.status, 200);
@@ -6727,22 +6763,31 @@ test('Task 3 integration: /auth/callback enforces strict ID token aud/azp checks
     });
     assert.equal(meId.status, 200);
 
-    // 3. Invalid ID tokens must all return 401 and NOT emit oidc_session
-    const badCases: Array<[string, Record<string, unknown>]> = [
+    // 3. Invalid ID tokens must all return 401, NOT emit oidc_session, and NOT create a persisted session
+    assert.equal(savedSessionCount, 2, 'Expected exactly 2 persisted sessions from the 2 valid logins');
+    const sessionsBeforeInvalid = savedSessionCount;
+    const badCases: Array<[string, Record<string, unknown>, boolean?]> = [
       ['api aud only (missing clientId)', { aud: apiAudience }],
       ['multi aud missing azp', { aud: [clientId, apiAudience] }],
       ['multi aud wrong azp', { aud: [clientId, apiAudience], azp: 'wrong-client' }],
       ['foreign extra audience', { aud: [clientId, 'https://other.api'], azp: clientId }],
+      ['missing iat', { aud: clientId }, true],
+      ['string iat', { aud: clientId, iat: String(nowSec) }],
+      ['null iat', { aud: clientId, iat: null }],
+      ['NaN iat (serialized null)', { aud: clientId, iat: Number.NaN }],
+      ['Infinity iat (serialized null)', { aud: clientId, iat: Number.POSITIVE_INFINITY }],
+      ['future iat beyond clock skew', { aud: clientId, iat: nowSec + 60 }],
     ];
-    for (const [label, overrides] of badCases) {
+    for (const [label, overrides, omitIat] of badCases) {
       const cb = await runCallback((nonce) => ({
-        id_token: base(nonce, overrides),
+        id_token: base(nonce, overrides, omitIat),
         access_token: base(nonce, { aud: apiAudience }),
       }));
       assert.equal(cb.status, 401, `Expected 401 for ${label}`);
       const hasSession = cb.headers.getSetCookie().some((c) => c.startsWith('oidc_session='));
       assert.equal(hasSession, false, `Must not set session cookie for ${label}`);
     }
+    assert.equal(savedSessionCount, sessionsBeforeInvalid, 'No session must be created for invalid ID tokens');
   } finally {
     await srv.close();
   }

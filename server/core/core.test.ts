@@ -2278,12 +2278,27 @@ test('Task 3: OIDC ID token enforces strict aud/azp/allowedAudiences rules witho
     expectedClientId: clientId,
   };
 
-  // Valid ID tokens
+  // Valid ID tokens (including iat within clock skew)
   assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId })), idOpts));
   assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, azp: clientId })), idOpts));
   assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience], azp: clientId })), idOpts));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: now + 15 })), idOpts));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: now + 30 })), idOpts));
 
   // Invalid ID tokens (must all fail closed)
+  const claimsWithoutIat = baseClaims({ aud: clientId });
+  delete (claimsWithoutIat as { iat?: unknown }).iat;
+  assert.equal(await provider.verifyToken(signJwt(claimsWithoutIat), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: String(now) })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: null })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: true })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: {} })), idOpts), null);
+  // JSON.stringify serializes NaN and Infinity to null; verify those tokens fail closed as well.
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: Number.NaN })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: Number.POSITIVE_INFINITY })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: Number.NEGATIVE_INFINITY })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: now + 31 })), idOpts), null);
+  assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: clientId, iat: now + 300 })), idOpts), null);
   assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience })), idOpts), null);
   assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience] })), idOpts), null);
   assert.equal(await provider.verifyToken(signJwt(baseClaims({ aud: [clientId, apiAudience], azp: 'other-client' })), idOpts), null);
@@ -2306,9 +2321,14 @@ test('Task 3: OIDC ID token enforces strict aud/azp/allowedAudiences rules witho
     null,
   );
 
-  // Access token path remains unaffected (isIdToken omitted/false)
+  // Access token path remains unaffected (isIdToken omitted/false), including missing/string/future iat
+  const accessNoIat = baseClaims({ aud: apiAudience });
+  delete (accessNoIat as { iat?: unknown }).iat;
   assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience }))));
   assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: [apiAudience, 'https://other.api'] }))));
+  assert.ok(await provider.verifyToken(signJwt(accessNoIat)));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience, iat: 'not-a-number' }))));
+  assert.ok(await provider.verifyToken(signJwt(baseClaims({ aud: apiAudience, iat: now + 300 }))));
 });
 
 

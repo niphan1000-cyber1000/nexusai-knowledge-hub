@@ -273,6 +273,10 @@ export class OidcJwtAuthProvider implements AuthProvider {
       const hasAzp = payload.azp !== undefined;
       if (audValues.length > 1 && !hasAzp) return null;
       if (hasAzp && (typeof payload.azp !== 'string' || payload.azp !== requiredClientId)) return null;
+
+      // ID tokens MUST carry a finite numeric iat not in the future beyond configured clock skew.
+      if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) return null;
+      if (payload.iat > nowSec + this.clockSkewSeconds) return null;
     } else {
       const allowedAudiences = opts?.allowedAudiences?.length ? opts.allowedAudiences : [this.audience];
       const audOk =
