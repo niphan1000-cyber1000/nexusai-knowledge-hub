@@ -197,8 +197,12 @@ export function SettingsPage() {
                     className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
                   >
                     {!['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'].includes(settings.aiModel.defaultModel) && (
-                      <option value={settings.aiModel.defaultModel} disabled>
-                        {settings.aiModel.defaultModel} (deprecated / unsupported)
+                      <option
+                        value={settings.aiModel.defaultModel}
+                        disabled={/^(models\/)?gemini-4-argon(?:$|-)/i.test(settings.aiModel.defaultModel)}
+                      >
+                        {settings.aiModel.defaultModel}
+                        {/^(models\/)?gemini-4-argon(?:$|-)/i.test(settings.aiModel.defaultModel) ? ' (deprecated)' : ''}
                       </option>
                     )}
                     <option value="gemini-helium">gemini-helium</option>
