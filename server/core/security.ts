@@ -378,6 +378,50 @@ export function canAccessAgentExecution(
   return false;
 }
 
+export interface AuthorizationScope {
+  userId: string;
+  role: User['role'];
+  isUnrestrictedDeptRole: boolean;
+  isAdmin: boolean;
+  canSeeAllAgentRuns: boolean;
+  allowedDepartments: Department[];
+  allowedClassifications: DataClassification[];
+}
+
+export function buildAuthorizationScope(user: User): AuthorizationScope {
+  const maxRank = CLASSIFICATION_RANK[user.maxClassification];
+  const allowedClassifications = (Object.keys(CLASSIFICATION_RANK) as DataClassification[]).filter(
+    (cls) => CLASSIFICATION_RANK[cls] <= maxRank,
+  );
+  return {
+    userId: user.id,
+    role: user.role,
+    isUnrestrictedDeptRole: user.role === 'Platform Administrator' || user.role === 'Security Auditor',
+    isAdmin: user.role === 'Platform Administrator',
+    canSeeAllAgentRuns:
+      user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator',
+    allowedDepartments: [...user.allowedDepartments],
+    allowedClassifications,
+  };
+}
+
+export function clampPagination(
+  params?: { limit?: number; offset?: number },
+  defaultLimit = 25,
+  maxLimit = 100,
+): { limit: number; offset: number } {
+  const rawLimit = params?.limit;
+  const rawOffset = params?.offset;
+  const parsedLimit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.floor(rawLimit) : defaultLimit;
+  const parsedOffset =
+    typeof rawOffset === 'number' && Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0;
+  return {
+    limit: Math.max(1, Math.min(maxLimit, parsedLimit)),
+    offset: Math.max(0, parsedOffset),
+  };
+}
+
 export function canCancelAgentExecution(user: User, run: Pick<AgentExecution, 'ownerId'>): boolean {
   if (user.role === 'Platform Administrator' || user.role === 'AI Operator') return true;
   return Boolean(run.ownerId) && run.ownerId === user.id;

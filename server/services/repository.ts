@@ -6,11 +6,13 @@ import crypto from 'node:crypto';
 import type {
   AIRequestTrace,
   AgentExecution,
+  AgentExecutionSummary,
   AppMode,
   ApplicationSettings,
   AuditEvent,
   AuditLogQueryResult,
   Conversation,
+  ConversationSummary,
   DocumentChunk,
   DocumentRecord,
   EvaluationDataset,
@@ -18,6 +20,7 @@ import type {
   GovernanceFinding,
   IntegrationCheck,
   KnowledgeBase,
+  PagedResult,
   RetentionPurgePreview,
   RetrievalMetadata,
   RetrievalParams,
@@ -36,7 +39,12 @@ import {
   SEED_USERS,
   buildSeedDocumentsAndChunks,
 } from '../data/seed';
-import { sanitizeMetadataForLog } from '../core/security';
+import {
+  type AuthorizationScope,
+  clampPagination,
+  sanitizeMetadataForLog,
+  stripRawDocumentText,
+} from '../core/security';
 import { applyAgentCancellation, applyApprovalDecision, isTerminalAgentStatus } from '../core/agentStateMachine';
 import { PostgresRepository, type PostgresRepositoryOptions } from './postgresRepository';
 
@@ -65,6 +73,56 @@ export interface HybridDbSearchResult {
   chunksConsidered: number;
   authorizedChunks: number;
   retrievalBackend: NonNullable<RetrievalMetadata['retrievalBackend']>;
+}
+
+export interface PaginationParams {
+  limit?: number;
+  offset?: number;
+}
+
+export interface DocumentListFilters {
+  knowledgeBaseId?: string;
+  department?: string;
+  classification?: string;
+  status?: string;
+  q?: string;
+}
+
+export interface AuthorizedDocumentStats {
+  totalDocuments: number;
+  indexedChunks: number;
+  failedDocuments: number;
+  byKnowledgeBase: Record<string, { documentCount: number; chunkCount: number }>;
+}
+
+export interface ConversationSummaryWithRefs {
+  summary: ConversationSummary;
+  referencedDocumentIds: string[];
+  hasInvalidCitationDocId: boolean;
+}
+
+export interface AgentExecutionSummaryWithRefs {
+  summary: AgentExecutionSummary;
+  referencedDocumentIds: string[];
+}
+
+export interface AuthorizationMaps {
+  kbMap: Map<string, KnowledgeBase>;
+  docMap: Map<string, DocumentRecord>;
+}
+
+export function compareDescTimestampId(aTs: string, aId: string, bTs: string, bId: string): number {
+  const diff = Date.parse(bTs) - Date.parse(aTs);
+  if (Number.isFinite(diff) && diff !== 0) return diff;
+  if (bId > aId) return 1;
+  if (bId < aId) return -1;
+  return 0;
+}
+
+export function hasAnyScopeAccess(scope: AuthorizationScope): boolean {
+  if (scope.allowedClassifications.length === 0) return false;
+  if (!scope.isUnrestrictedDeptRole && scope.allowedDepartments.length === 0) return false;
+  return true;
 }
 
 export interface RetentionPolicyDays {
@@ -147,12 +205,22 @@ export interface KnowledgeRepository {
 
   // Knowledge bases
   listKnowledgeBases(): Promise<KnowledgeBase[]>;
+  listAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<KnowledgeBase[]>;
+  countAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<number>;
   getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null>;
   saveKnowledgeBase(kb: KnowledgeBase): Promise<KnowledgeBase>;
   deleteKnowledgeBase(id: string): Promise<{ deleted: boolean; removedDocumentIds: string[] }>;
 
   // Documents & chunks
   listDocuments(): Promise<DocumentRecord[]>;
+  listAuthorizedDocumentsPage(
+    scope: AuthorizationScope,
+    filters?: DocumentListFilters,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<Omit<DocumentRecord, 'rawText'>>>;
+  getAuthorizedDocumentStats(scope: AuthorizationScope): Promise<AuthorizedDocumentStats>;
+  listDocumentsByKnowledgeBaseId(kbId: string): Promise<Omit<DocumentRecord, 'rawText'>[]>;
+  getAuthorizationMapsByDocumentIds(docIds: readonly string[]): Promise<AuthorizationMaps>;
   getDocumentById(id: string): Promise<DocumentRecord | null>;
   saveDocument(doc: DocumentRecord): Promise<DocumentRecord>;
   saveDocumentAndChunks(doc: DocumentRecord, chunks: DocumentChunk[]): Promise<DocumentRecord>;
@@ -173,12 +241,22 @@ export interface KnowledgeRepository {
 
   // Conversations
   listConversations(): Promise<Conversation[]>;
+  listAuthorizedConversationsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<ConversationSummaryWithRefs>>;
   getConversationById(id: string): Promise<Conversation | null>;
   saveConversation(conv: Conversation): Promise<Conversation>;
   deleteConversation(id: string): Promise<boolean>;
 
   // Agents (atomic approval/cancellation state machine)
   listAgentExecutions(): Promise<AgentExecution[]>;
+  listAuthorizedAgentExecutionsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<AgentExecutionSummaryWithRefs>>;
+  countWaitingAgentApprovals(scope: AuthorizationScope): Promise<number>;
+  listPendingAgentApprovals(limit?: number): Promise<AgentExecution[]>;
   getAgentExecutionById(id: string): Promise<AgentExecution | null>;
   saveAgentExecution(execution: AgentExecution): Promise<AgentExecution>;
   decideAgentApproval(id: string, decision: 'Approved' | 'Rejected', decider: User, note: string): Promise<AgentExecution>;
@@ -322,9 +400,48 @@ export class DemoRepository implements KnowledgeRepository {
     });
   }
 
+  private canScopeReadKb(scope: AuthorizationScope, kb: Pick<KnowledgeBase, 'department' | 'classification'>): boolean {
+    if (!scope.allowedClassifications.includes(kb.classification)) return false;
+    return scope.isUnrestrictedDeptRole || scope.allowedDepartments.includes(kb.department);
+  }
+
+  private canScopeReadDocAndKb(
+    scope: AuthorizationScope,
+    kb: Pick<KnowledgeBase, 'department' | 'classification'>,
+    doc: Pick<DocumentRecord, 'department' | 'classification'>,
+  ): boolean {
+    if (!this.canScopeReadKb(scope, kb)) return false;
+    if (!scope.allowedClassifications.includes(doc.classification)) return false;
+    return scope.isUnrestrictedDeptRole || scope.allowedDepartments.includes(doc.department);
+  }
+
   async listKnowledgeBases(): Promise<KnowledgeBase[]> {
     this.recomputeKbCounts();
     return this.knowledgeBases;
+  }
+
+  async listAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<KnowledgeBase[]> {
+    if (!hasAnyScopeAccess(scope)) return [];
+    return this.knowledgeBases
+      .filter((kb) => this.canScopeReadKb(scope, kb))
+      .sort((a, b) => compareDescTimestampId(a.updatedAt, a.id, b.updatedAt, b.id))
+      .map((kb) => {
+        const visibleDocs = this.documents.filter(
+          (d) => d.knowledgeBaseId === kb.id && this.canScopeReadDocAndKb(scope, kb, d),
+        );
+        return {
+          ...kb,
+          documentCount: visibleDocs.length,
+          chunkCount: visibleDocs
+            .filter((d) => d.processingStatus === 'Indexed')
+            .reduce((sum, d) => sum + d.chunkCount, 0),
+        };
+      });
+  }
+
+  async countAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<number> {
+    if (!hasAnyScopeAccess(scope)) return 0;
+    return this.knowledgeBases.filter((kb) => this.canScopeReadKb(scope, kb)).length;
   }
 
   async getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null> {
@@ -354,6 +471,103 @@ export class DemoRepository implements KnowledgeRepository {
 
   async listDocuments(): Promise<DocumentRecord[]> {
     return this.documents;
+  }
+
+  async listAuthorizedDocumentsPage(
+    scope: AuthorizationScope,
+    filters?: DocumentListFilters,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<Omit<DocumentRecord, 'rawText'>>> {
+    const { limit, offset } = clampPagination(pagination);
+    if (!hasAnyScopeAccess(scope)) {
+      return { items: [], total: 0, limit, offset, hasMore: false };
+    }
+    const kbMap = new Map(this.knowledgeBases.map((kb) => [kb.id, kb]));
+    let docs = this.documents.filter((d) => {
+      const kb = kbMap.get(d.knowledgeBaseId);
+      return kb ? this.canScopeReadDocAndKb(scope, kb, d) : false;
+    });
+    if (filters?.knowledgeBaseId && filters.knowledgeBaseId !== 'all') {
+      docs = docs.filter((d) => d.knowledgeBaseId === filters.knowledgeBaseId);
+    }
+    if (filters?.department && filters.department !== 'All') {
+      docs = docs.filter((d) => d.department === filters.department);
+    }
+    if (filters?.classification && filters.classification !== 'All') {
+      docs = docs.filter((d) => d.classification === filters.classification);
+    }
+    if (filters?.status && filters.status !== 'All') {
+      docs = docs.filter((d) => d.processingStatus === filters.status);
+    }
+    if (filters?.q?.trim()) {
+      const needle = filters.q.toLowerCase().trim();
+      docs = docs.filter(
+        (d) =>
+          d.title.toLowerCase().includes(needle) ||
+          d.description.toLowerCase().includes(needle) ||
+          d.fileName.toLowerCase().includes(needle) ||
+          d.tags.some((t) => t.toLowerCase().includes(needle)),
+      );
+    }
+    docs.sort((a, b) => compareDescTimestampId(a.updatedAt, a.id, b.updatedAt, b.id));
+    const total = docs.length;
+    const items = docs.slice(offset, offset + limit).map(stripRawDocumentText);
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
+  }
+
+  async getAuthorizedDocumentStats(scope: AuthorizationScope): Promise<AuthorizedDocumentStats> {
+    if (!hasAnyScopeAccess(scope)) {
+      return { totalDocuments: 0, indexedChunks: 0, failedDocuments: 0, byKnowledgeBase: {} };
+    }
+    const kbMap = new Map(this.knowledgeBases.map((kb) => [kb.id, kb]));
+    let totalDocuments = 0;
+    let indexedChunks = 0;
+    let failedDocuments = 0;
+    const byKnowledgeBase: Record<string, { documentCount: number; chunkCount: number }> = {};
+
+    for (const d of this.documents) {
+      const kb = kbMap.get(d.knowledgeBaseId);
+      if (!kb || !this.canScopeReadDocAndKb(scope, kb, d)) continue;
+      totalDocuments += 1;
+      const chunkInc = d.processingStatus === 'Indexed' ? d.chunkCount : 0;
+      indexedChunks += chunkInc;
+      if (d.processingStatus === 'Failed') failedDocuments += 1;
+      const entry = byKnowledgeBase[d.knowledgeBaseId] ?? { documentCount: 0, chunkCount: 0 };
+      entry.documentCount += 1;
+      entry.chunkCount += chunkInc;
+      byKnowledgeBase[d.knowledgeBaseId] = entry;
+    }
+
+    return { totalDocuments, indexedChunks, failedDocuments, byKnowledgeBase };
+  }
+
+  async listDocumentsByKnowledgeBaseId(kbId: string): Promise<Omit<DocumentRecord, 'rawText'>[]> {
+    return this.documents
+      .filter((d) => d.knowledgeBaseId === kbId)
+      .sort((a, b) => compareDescTimestampId(a.updatedAt, a.id, b.updatedAt, b.id))
+      .map(stripRawDocumentText);
+  }
+
+  async getAuthorizationMapsByDocumentIds(docIds: readonly string[]): Promise<AuthorizationMaps> {
+    const idSet = new Set(docIds.map((id) => id.trim()).filter(Boolean));
+    const docMap = new Map<string, DocumentRecord>();
+    const kbIds = new Set<string>();
+    if (idSet.size === 0) {
+      return { kbMap: new Map(), docMap };
+    }
+    for (const d of this.documents) {
+      if (idSet.has(d.id)) {
+        docMap.set(d.id, stripRawDocumentText(d));
+        kbIds.add(d.knowledgeBaseId);
+      }
+    }
+    const kbMap = new Map<string, KnowledgeBase>();
+    for (const kb of this.knowledgeBases) {
+      if (kbIds.has(kb.id)) {
+        kbMap.set(kb.id, kb);
+      }
+    }
+    return { kbMap, docMap };
   }
 
   async getDocumentById(id: string): Promise<DocumentRecord | null> {
@@ -411,6 +625,48 @@ export class DemoRepository implements KnowledgeRepository {
     return this.conversations;
   }
 
+  async listAuthorizedConversationsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<ConversationSummaryWithRefs>> {
+    const { limit, offset } = clampPagination(pagination);
+    const authorized = this.conversations
+      .filter((c) => scope.isAdmin || (Boolean(c.ownerId) && c.ownerId === scope.userId))
+      .sort((a, b) => compareDescTimestampId(a.updatedAt, a.id, b.updatedAt, b.id));
+    const total = authorized.length;
+    const slice = authorized.slice(offset, offset + limit);
+    const items: ConversationSummaryWithRefs[] = slice.map((c) => {
+      const refIds = new Set<string>();
+      let hasInvalidCitationDocId = false;
+      for (const m of c.messages) {
+        for (const cit of m.citations ?? []) {
+          if (!cit.documentId || !cit.documentId.trim()) {
+            hasInvalidCitationDocId = true;
+          } else {
+            refIds.add(cit.documentId);
+          }
+        }
+      }
+      return {
+        summary: {
+          id: c.id,
+          title: c.title,
+          ownerId: c.ownerId,
+          knowledgeBaseId: c.knowledgeBaseId,
+          departmentFilter: c.departmentFilter,
+          model: c.model,
+          createdAt: c.createdAt,
+          updatedAt: c.updatedAt,
+          messageCount: c.messages.length,
+          isDemoData: c.isDemoData,
+        },
+        referencedDocumentIds: Array.from(refIds),
+        hasInvalidCitationDocId,
+      };
+    });
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
+  }
+
   async getConversationById(id: string): Promise<Conversation | null> {
     return this.conversations.find((c) => c.id === id) ?? null;
   }
@@ -433,6 +689,68 @@ export class DemoRepository implements KnowledgeRepository {
 
   async listAgentExecutions(): Promise<AgentExecution[]> {
     return this.agentExecutions;
+  }
+
+  async listAuthorizedAgentExecutionsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<AgentExecutionSummaryWithRefs>> {
+    const { limit, offset } = clampPagination(pagination);
+    const authorized = this.agentExecutions
+      .filter((r) => scope.canSeeAllAgentRuns || (Boolean(r.ownerId) && r.ownerId === scope.userId))
+      .sort((a, b) => compareDescTimestampId(a.startedAt, a.id, b.startedAt, b.id));
+    const total = authorized.length;
+    const slice = authorized.slice(offset, offset + limit);
+    const items: AgentExecutionSummaryWithRefs[] = slice.map((r) => {
+      const refIds = new Set<string>();
+      for (const cit of r.citations ?? []) {
+        refIds.add(cit.documentId ? cit.documentId : '');
+      }
+      const pendingApprovalStatus: AgentExecutionSummary['pendingApprovalStatus'] = !r.pendingApproval
+        ? 'None'
+        : r.pendingApproval.decision ?? 'Pending';
+      return {
+        summary: {
+          id: r.id,
+          agentId: r.agentId,
+          agentName: r.agentName,
+          ownerId: r.ownerId,
+          department: r.department,
+          objective: r.objective,
+          targetDocumentId: r.targetDocumentId,
+          status: r.status,
+          mode: r.mode,
+          isSimulated: r.isSimulated,
+          startedAt: r.startedAt,
+          completedAt: r.completedAt,
+          durationMs: r.durationMs,
+          stepsUsed: r.stepsUsed,
+          maxSteps: r.maxSteps,
+          failureReason: r.failureReason,
+          severityEstimate: r.severityEstimate,
+          pendingApprovalStatus,
+          isDemoData: r.isDemoData,
+        },
+        referencedDocumentIds: Array.from(refIds),
+      };
+    });
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
+  }
+
+  async countWaitingAgentApprovals(scope: AuthorizationScope): Promise<number> {
+    return this.agentExecutions.filter(
+      (r) =>
+        (scope.canSeeAllAgentRuns || (Boolean(r.ownerId) && r.ownerId === scope.userId)) &&
+        r.status === 'Waiting for approval',
+    ).length;
+  }
+
+  async listPendingAgentApprovals(limit = 100): Promise<AgentExecution[]> {
+    const safeLimit = clampPagination({ limit, offset: 0 }, 100, 500).limit;
+    return this.agentExecutions
+      .filter((r) => Boolean(r.pendingApproval))
+      .sort((a, b) => compareDescTimestampId(a.startedAt, a.id, b.startedAt, b.id))
+      .slice(0, safeLimit);
   }
 
   async getAgentExecutionById(id: string): Promise<AgentExecution | null> {

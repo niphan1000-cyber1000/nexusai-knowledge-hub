@@ -36,6 +36,9 @@ const CLASSIFICATIONS: DataClassification[] = ['Public', 'Internal', 'Confidenti
 export function KnowledgeBasePage() {
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
+  const [docTotal, setDocTotal] = useState<number>(0);
+  const [docHasMore, setDocHasMore] = useState<boolean>(false);
+  const [loadingMoreDocs, setLoadingMoreDocs] = useState<boolean>(false);
   const [selectedKb, setSelectedKb] = useState<string>('all');
   const [departmentFilter, setDepartmentFilter] = useState<string>('All');
   const [statusFilter, setStatusFilter] = useState<string>('All');
@@ -83,10 +86,14 @@ export function KnowledgeBasePage() {
           department: departmentFilter,
           status: statusFilter,
           q: searchTerm,
+          limit: 25,
+          offset: 0,
         }),
       ]);
       setKbs(kbRes.knowledgeBases);
       setDocs(docRes.documents);
+      setDocTotal(docRes.total);
+      setDocHasMore(docRes.hasMore);
       if (!uploadForm.knowledgeBaseId && kbRes.knowledgeBases[0]) {
         setUploadForm((f) => ({ ...f, knowledgeBaseId: kbRes.knowledgeBases[0].id }));
       }
@@ -94,6 +101,32 @@ export function KnowledgeBasePage() {
       showToast(err instanceof Error ? err.message : 'Failed to load knowledge base.', 'error');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMoreDocs = async () => {
+    if (loadingMoreDocs || !docHasMore) return;
+    setLoadingMoreDocs(true);
+    try {
+      const docRes = await api.getDocuments({
+        knowledgeBaseId: selectedKb,
+        department: departmentFilter,
+        status: statusFilter,
+        q: searchTerm,
+        limit: 25,
+        offset: docs.length,
+      });
+      setDocs((prev) => {
+        const seen = new Set(prev.map((d) => d.id));
+        const next = docRes.documents.filter((d) => !seen.has(d.id));
+        return [...prev, ...next];
+      });
+      setDocTotal(docRes.total);
+      setDocHasMore(docRes.hasMore);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load more documents.', 'error');
+    } finally {
+      setLoadingMoreDocs(false);
     }
   };
 
@@ -513,6 +546,24 @@ export function KnowledgeBasePage() {
               </div>
             </Panel>
           ))}
+        </div>
+      )}
+
+      {!loading && docTotal > 0 && (
+        <div className="flex items-center justify-between text-xs text-slate-400">
+          <span>
+            Showing {docs.length} of {docTotal} documents
+          </span>
+          {docHasMore && (
+            <button
+              type="button"
+              onClick={() => void handleLoadMoreDocs()}
+              disabled={loadingMoreDocs}
+              className="px-3.5 py-1.5 rounded-lg bg-[#0D1424] border border-slate-700 hover:border-slate-500 text-slate-200 disabled:opacity-50 cursor-pointer"
+            >
+              {loadingMoreDocs ? 'Loading...' : 'Load more'}
+            </button>
+          )}
         </div>
       )}
 

@@ -34,8 +34,10 @@ import type {
   ApplicationSettings,
   Citation,
   Conversation,
+  DocumentRecord,
   EvaluationCaseResult,
   IntegrationStatus,
+  KnowledgeBase,
   OverviewDashboardData,
   SessionContext,
   User,
@@ -43,12 +45,14 @@ import type {
 import { AGENT_DEFINITIONS } from './data/seed';
 import { estimateTokens } from './core/retrieval';
 import {
+  buildAuthorizationScope,
   buildContentSecurityPolicy,
   canAccessAgentExecution,
   canAccessConversation,
   canCancelAgentExecution,
   canManageDocument,
   canReadKnowledgeBase,
+  clampPagination,
   filterAuthorizedEvaluations,
   hasPermission,
   isAuthorizedForDocument,
@@ -65,7 +69,9 @@ import {
   buildDemoRagSynthesis,
   formatConversationHistoryForPrompt,
   reauthorizeAgentExecution,
+  reauthorizeAgentExecutionSummary,
   reauthorizeConversation,
+  reauthorizeConversationSummary,
   reauthorizeMessage,
 } from './core/conversation';
 import {
@@ -270,6 +276,31 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
       kbMap: new Map(allKbs.map((kb) => [kb.id, kb])),
       docMap: new Map(allDocs.map((d) => [d.id, d])),
     };
+  }
+
+  function parsePaginationQuery(query: Record<string, unknown>, defaultLimit = 25, maxLimit = 100) {
+    const toNumber = (value: unknown): number | undefined => {
+      if (typeof value === 'string' && value.trim() !== '') {
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : undefined;
+      }
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      return undefined;
+    };
+    return clampPagination(
+      { limit: toNumber(query.limit), offset: toNumber(query.offset) },
+      defaultLimit,
+      maxLimit,
+    );
+  }
+
+  function collectAgentRunDocumentIds(run: { targetDocumentId?: string; citations?: Array<{ documentId?: string }> }): string[] {
+    const ids: string[] = [];
+    if (run.targetDocumentId) ids.push(run.targetDocumentId);
+    for (const cit of run.citations ?? []) {
+      if (cit.documentId) ids.push(cit.documentId);
+    }
+    return ids;
   }
 
   async function resolveCurrentUser(staleUser: User): Promise<User> {
@@ -1085,41 +1116,64 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   app.get('/api/dashboard/overview', requireAuth, asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
+    const scope = buildAuthorizationScope(user);
     const canReadEvals = hasPermission(user, 'evaluation:read');
-    const [allKbs, allDocs, allConvs, allRuns, allEvalDatasets, allEvalRuns] = await Promise.all([
-      repository.listKnowledgeBases(),
-      repository.listDocuments(),
-      repository.listConversations(),
-      repository.listAgentExecutions(),
+    const canSeeGov = user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator';
+    const isDemo = config.mode === 'DEMO';
+
+    const [
+      kbCount,
+      docStats,
+      recentDocsPage,
+      recentConvsPage,
+      recentRunsPage,
+      waitingApprovalsCount,
+      allEvalDatasets,
+      allEvalRuns,
+      findings,
+      traces,
+    ] = await Promise.all([
+      repository.countAuthorizedKnowledgeBases(scope),
+      repository.getAuthorizedDocumentStats(scope),
+      repository.listAuthorizedDocumentsPage(scope, undefined, { limit: 5, offset: 0 }),
+      repository.listAuthorizedConversationsPage(scope, { limit: 5, offset: 0 }),
+      repository.listAuthorizedAgentExecutionsPage(scope, { limit: 4, offset: 0 }),
+      isDemo ? Promise.resolve(0) : repository.countWaitingAgentApprovals(scope),
       canReadEvals ? repository.listEvaluationDatasets() : Promise.resolve([]),
       canReadEvals ? repository.listEvaluationRuns() : Promise.resolve([]),
+      canSeeGov ? repository.listGovernanceFindings() : Promise.resolve([]),
+      canSeeGov ? repository.listTraces() : Promise.resolve([]),
     ]);
 
-    const authorizedKbs = allKbs.filter((kb) => canReadKnowledgeBase(user, kb));
-    const kbMap = new Map(authorizedKbs.map((kb) => [kb.id, kb]));
-    const allKbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
-    const allDocMap = new Map(allDocs.map((d) => [d.id, d]));
-    const authorizedDocs = allDocs.filter((d) => {
-      const kb = kbMap.get(d.knowledgeBaseId);
-      return kb ? isAuthorizedForKbAndDocument(user, kb, d) : false;
-    });
-    const authorizedConvs = allConvs.filter((c) => canAccessConversation(user, c));
-    const authorizedRuns = allRuns.filter((r) => canAccessAgentExecution(user, r));
-    const { runs: evalRuns } = filterAuthorizedEvaluations({
-      user,
-      allDatasets: allEvalDatasets,
-      allRuns: allEvalRuns,
-      allKbs,
-      allDocs,
-    });
+    const referencedDocIds: string[] = [];
+    for (const item of recentConvsPage.items) {
+      referencedDocIds.push(...item.referencedDocumentIds);
+    }
+    for (const item of recentRunsPage.items) {
+      if (item.summary.targetDocumentId) referencedDocIds.push(item.summary.targetDocumentId);
+      referencedDocIds.push(...item.referencedDocumentIds);
+    }
 
-    const canSeeGov = user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator';
-    const findings = canSeeGov ? await repository.listGovernanceFindings() : [];
-    const traces = canSeeGov ? await repository.listTraces() : [];
+    const needsFullEvalAuth = canReadEvals && allEvalRuns.length > 0 && !scope.isUnrestrictedDeptRole;
+    const [{ kbMap: scopedKbMap, docMap: scopedDocMap }, evalAuthMaps] = await Promise.all([
+      repository.getAuthorizationMapsByDocumentIds(referencedDocIds),
+      needsFullEvalAuth
+        ? Promise.all([repository.listKnowledgeBases(), repository.listDocuments()])
+        : Promise.resolve([[], []] as [KnowledgeBase[], DocumentRecord[]]),
+    ]);
 
-    const totalChunks = authorizedDocs
-      .filter((d) => d.processingStatus === 'Indexed')
-      .reduce((sum, d) => sum + d.chunkCount, 0);
+    const { runs: evalRuns } = canReadEvals
+      ? filterAuthorizedEvaluations({
+          user,
+          allDatasets: allEvalDatasets,
+          allRuns: allEvalRuns,
+          allKbs: evalAuthMaps[0],
+          allDocs: evalAuthMaps[1],
+        })
+      : { runs: [] };
+
+    const totalChunks = docStats.indexedChunks;
+    const totalAuthorizedDocs = docStats.totalDocuments;
 
     const retrievalTraces = traces.filter((t) => t.retrievalDurationMs > 0);
     const genTraces = traces.filter((t) => t.generationDurationMs > 0);
@@ -1133,7 +1187,6 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     const totalCost = Number(traces.reduce((s, t) => s + t.estimatedCostUsd, 0).toFixed(5));
     const latestEval = evalRuns[0];
     const openAlerts = findings.filter((f) => f.status === 'Open' || f.status === 'In Remediation').length;
-    const isDemo = config.mode === 'DEMO';
 
     const relativeShortDay = (daysAgo: number): string => {
       const d = new Date(Date.now() - daysAgo * 86_400_000);
@@ -1166,7 +1219,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         ]
       : (() => {
           const actions: OverviewDashboardData['recommendedActions'] = [];
-          const pendingApprovals = authorizedRuns.filter((r) => r.status === 'Waiting for approval').length;
+          const pendingApprovals = waitingApprovalsCount;
           if (pendingApprovals > 0) {
             actions.push({
               id: 'live-pending-approvals',
@@ -1176,7 +1229,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
               priority: 'Medium',
             });
           }
-          const failedDocs = authorizedDocs.filter((d) => d.processingStatus === 'Failed').length;
+          const failedDocs = docStats.failedDocuments;
           if (failedDocs > 0) {
             actions.push({
               id: 'live-failed-docs',
@@ -1210,7 +1263,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
               });
             }
           }
-          if (canReadEvals && authorizedDocs.length > 0 && evalRuns.length === 0) {
+          if (canReadEvals && totalAuthorizedDocs > 0 && evalRuns.length === 0) {
             actions.push({
               id: 'live-eval-baseline',
               title: 'Run baseline evaluation dataset',
@@ -1228,9 +1281,9 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
         ? 'Fictional demonstration metrics for Apex Global Technologies. Seeded demo baselines apply in DEMO mode only.'
         : 'LIVE mode active. Displays only authorized live PostgreSQL records without demo seed data.',
       kpis: {
-        totalDocuments: authorizedDocs.length,
+        totalDocuments: totalAuthorizedDocs,
         indexedChunks: totalChunks,
-        knowledgeBases: authorizedKbs.length,
+        knowledgeBases: kbCount,
         totalAiQueries: isDemo
           ? 148 + traces.filter((t) => t.operationType === 'rag-chat' || t.operationType === 'semantic-search').length
           : traces.filter((t) => t.operationType === 'rag-chat' || t.operationType === 'semantic-search').length,
@@ -1266,7 +1319,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
             { date: relativeShortDay(3), documents: 2, chunks: 7 },
             { date: relativeShortDay(2), documents: 0, chunks: 0 },
             { date: relativeShortDay(1), documents: 1, chunks: 4 },
-            { date: relativeShortDay(0), documents: Math.max(1, authorizedDocs.length - 9), chunks: Math.max(2, totalChunks - 22) },
+            { date: relativeShortDay(0), documents: Math.max(1, totalAuthorizedDocs - 9), chunks: Math.max(2, totalChunks - 22) },
           ]
         : [],
       tokenUsageByModel: isDemo
@@ -1309,14 +1362,25 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
               : []),
           ]
         : [],
-      recentDocuments: authorizedDocs.slice(0, 5).map(stripRawDocumentText),
-      recentConversations: authorizedConvs.slice(0, 5).map((c) => ({
-        id: c.id,
-        title: c.title,
-        updatedAt: c.updatedAt,
-        messageCount: c.messages.length,
-        departmentFilter: c.departmentFilter,
-      })),
+      recentDocuments: recentDocsPage.items,
+      recentConversations: recentConvsPage.items.map((item) => {
+        const reauth = reauthorizeConversationSummary(
+          item.summary,
+          item.referencedDocumentIds,
+          item.hasInvalidCitationDocId,
+          user,
+          scopedKbMap,
+          scopedDocMap,
+        );
+        return {
+          id: reauth.id,
+          title: reauth.title,
+          updatedAt: reauth.updatedAt,
+          messageCount: reauth.messageCount,
+          departmentFilter: reauth.departmentFilter,
+          ...(reauth.hasRedactedEvidence ? { hasRedactedEvidence: true } : {}),
+        };
+      }),
       topTopics: isDemo
         ? [
             { topic: 'VPN MFA Timeout Resolution', queries: 34, department: 'Information Technology' },
@@ -1327,9 +1391,15 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
           ]
         : [],
       recentAlerts: findings.slice(0, 4),
-      recentAgentExecutions: authorizedRuns
-        .slice(0, 4)
-        .map((r) => reauthorizeAgentExecution(r, user, allKbMap, allDocMap)),
+      recentAgentExecutions: recentRunsPage.items.map((item) =>
+        reauthorizeAgentExecutionSummary(
+          item.summary,
+          item.referencedDocumentIds,
+          user,
+          scopedKbMap,
+          scopedDocMap,
+        ),
+      ),
       recommendedActions,
       health: await getIntegrationStatus(),
     };
@@ -1342,25 +1412,8 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   app.get('/api/knowledge-bases', requireAuth, asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const [allKbs, allDocs] = await Promise.all([
-      repository.listKnowledgeBases(),
-      repository.listDocuments(),
-    ]);
-    // Recompute counts strictly from authorized documents so restricted counts never leak
-    const knowledgeBases = allKbs
-      .filter((kb) => canReadKnowledgeBase(user, kb))
-      .map((kb) => {
-        const visibleDocs = allDocs.filter(
-          (d) => d.knowledgeBaseId === kb.id && isAuthorizedForKbAndDocument(user, kb, d),
-        );
-        return {
-          ...kb,
-          documentCount: visibleDocs.length,
-          chunkCount: visibleDocs
-            .filter((d) => d.processingStatus === 'Indexed')
-            .reduce((sum, d) => sum + d.chunkCount, 0),
-        };
-      });
+    const scope = buildAuthorizationScope(user);
+    const knowledgeBases = await repository.listAuthorizedKnowledgeBases(scope);
     res.json({ knowledgeBases });
   }));
 
@@ -1427,7 +1480,7 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
     }
 
     // Reclassification policy validation: existing documents must remain compliant.
-    const existingDocs = (await repository.listDocuments()).filter((d) => d.knowledgeBaseId === existing.id);
+    const existingDocs = await repository.listDocumentsByKnowledgeBaseId(existing.id);
     const conflictingDoc = existingDocs.find(
       (d) => !isDocumentWithinKnowledgeBasePolicy(d, { department: targetDept, classification: targetClass }),
     );
@@ -1490,36 +1543,27 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   app.get('/api/documents', requireAuth, asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const { knowledgeBaseId, department, status, q } = req.query;
-    const [allKbs, allDocs] = await Promise.all([
-      repository.listKnowledgeBases(),
-      repository.listDocuments(),
-    ]);
-    const kbMap = new Map(allKbs.map((kb) => [kb.id, kb]));
-    let docs = allDocs.filter((d) => {
-      const kb = kbMap.get(d.knowledgeBaseId);
-      return kb ? isAuthorizedForKbAndDocument(user, kb, d) : isAuthorizedForDocument(user, d.department, d.classification);
+    const scope = buildAuthorizationScope(user);
+    const { knowledgeBaseId, department, classification, status, q } = req.query;
+    const pagination = parsePaginationQuery(req.query as Record<string, unknown>, 25, 100);
+    const page = await repository.listAuthorizedDocumentsPage(
+      scope,
+      {
+        knowledgeBaseId: typeof knowledgeBaseId === 'string' ? knowledgeBaseId : undefined,
+        department: typeof department === 'string' ? department : undefined,
+        classification: typeof classification === 'string' ? classification : undefined,
+        status: typeof status === 'string' ? status : undefined,
+        q: typeof q === 'string' ? q : undefined,
+      },
+      pagination,
+    );
+    res.json({
+      documents: page.items,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      hasMore: page.hasMore,
     });
-    if (typeof knowledgeBaseId === 'string' && knowledgeBaseId !== 'all') {
-      docs = docs.filter((d) => d.knowledgeBaseId === knowledgeBaseId);
-    }
-    if (typeof department === 'string' && department !== 'All') {
-      docs = docs.filter((d) => d.department === department);
-    }
-    if (typeof status === 'string' && status !== 'All') {
-      docs = docs.filter((d) => d.processingStatus === status);
-    }
-    if (typeof q === 'string' && q.trim()) {
-      const needle = q.toLowerCase().trim();
-      docs = docs.filter(
-        (d) =>
-          d.title.toLowerCase().includes(needle) ||
-          d.description.toLowerCase().includes(needle) ||
-          d.fileName.toLowerCase().includes(needle) ||
-          d.tags.some((t) => t.toLowerCase().includes(needle)),
-      );
-    }
-    res.json({ documents: docs.map(stripRawDocumentText) });
   }));
 
   app.get('/api/documents/:id', requireAuth, asyncHandler(async (req, res) => {
@@ -1861,16 +1905,33 @@ export function createApp(options: CreateAppOptions = {}): NexusAppInstance {
   // ---------------------------------------------------------------------------
   // Conversations & Enterprise RAG Chat (owner or Platform Admin; citation evidence reauthorized on every read/export/prompt)
   // ---------------------------------------------------------------------------
-  app.get('/api/conversations', requireAuth, asyncHandler(async (_req, res) => {
+  app.get('/api/conversations', requireAuth, asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const [rawConversations, { kbMap, docMap }] = await Promise.all([
-      repository.listConversations(),
-      loadAuthorizationMaps(),
-    ]);
-    const conversations = rawConversations
-      .filter((c) => canAccessConversation(user, c))
-      .map((c) => reauthorizeConversation(c, user, kbMap, docMap));
-    res.json({ conversations });
+    const scope = buildAuthorizationScope(user);
+    const pagination = parsePaginationQuery(req.query as Record<string, unknown>, 25, 100);
+    const page = await repository.listAuthorizedConversationsPage(scope, pagination);
+    const referencedDocIds: string[] = [];
+    for (const item of page.items) {
+      referencedDocIds.push(...item.referencedDocumentIds);
+    }
+    const { kbMap, docMap } = await repository.getAuthorizationMapsByDocumentIds(referencedDocIds);
+    const conversations = page.items.map((item) =>
+      reauthorizeConversationSummary(
+        item.summary,
+        item.referencedDocumentIds,
+        item.hasInvalidCitationDocId,
+        user,
+        kbMap,
+        docMap,
+      ),
+    );
+    res.json({
+      conversations,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      hasMore: page.hasMore,
+    });
   }));
 
   app.get('/api/conversations/:id', requireAuth, asyncHandler(async (req, res) => {
@@ -2677,16 +2738,28 @@ Please rephrase your request as a factual question about authorized Apex Global 
   // ---------------------------------------------------------------------------
   // AI Agents (atomic approval/cancellation state machine & live evidence reauthorization)
   // ---------------------------------------------------------------------------
-  app.get('/api/agents', requireAuth, asyncHandler(async (_req, res) => {
+  app.get('/api/agents', requireAuth, asyncHandler(async (req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const [rawExecutions, { kbMap, docMap }] = await Promise.all([
-      repository.listAgentExecutions(),
-      loadAuthorizationMaps(),
-    ]);
-    const executions = rawExecutions
-      .filter((r) => canAccessAgentExecution(user, r))
-      .map((r) => reauthorizeAgentExecution(r, user, kbMap, docMap));
-    res.json({ agents: AGENT_DEFINITIONS, executions });
+    const scope = buildAuthorizationScope(user);
+    const pagination = parsePaginationQuery(req.query as Record<string, unknown>, 25, 100);
+    const page = await repository.listAuthorizedAgentExecutionsPage(scope, pagination);
+    const referencedDocIds: string[] = [];
+    for (const item of page.items) {
+      if (item.summary.targetDocumentId) referencedDocIds.push(item.summary.targetDocumentId);
+      referencedDocIds.push(...item.referencedDocumentIds);
+    }
+    const { kbMap, docMap } = await repository.getAuthorizationMapsByDocumentIds(referencedDocIds);
+    const executions = page.items.map((item) =>
+      reauthorizeAgentExecutionSummary(item.summary, item.referencedDocumentIds, user, kbMap, docMap),
+    );
+    res.json({
+      agents: AGENT_DEFINITIONS,
+      executions,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      hasMore: page.hasMore,
+    });
   }));
 
   app.get('/api/agents/runs/:id', requireAuth, asyncHandler(async (req, res) => {
@@ -3064,13 +3137,14 @@ Please rephrase your request as a factual question about authorized Apex Global 
   // ---------------------------------------------------------------------------
   app.get('/api/governance/findings', requirePermission('governance:read'), asyncHandler(async (_req, res) => {
     const user = getAuthenticatedUser(res)!;
-    const [findings, runs, { kbMap, docMap }] = await Promise.all([
+    const [findings, pendingRuns] = await Promise.all([
       repository.listGovernanceFindings(),
-      repository.listAgentExecutions(),
-      loadAuthorizationMaps(),
+      repository.listPendingAgentApprovals(100),
     ]);
-    const approvals = runs
-      .filter((r) => canAccessAgentExecution(user, r) && r.pendingApproval)
+    const authorizedPendingRuns = pendingRuns.filter((r) => canAccessAgentExecution(user, r) && r.pendingApproval);
+    const refDocIds = authorizedPendingRuns.flatMap((r) => collectAgentRunDocumentIds(r));
+    const { kbMap, docMap } = await repository.getAuthorizationMapsByDocumentIds(refDocIds);
+    const approvals = authorizedPendingRuns
       .map((r) => reauthorizeAgentExecution(r, user, kbMap, docMap))
       .map((r) => ({
         executionId: r.id,

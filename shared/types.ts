@@ -624,6 +624,14 @@ export interface WorkspaceDefaults {
   maxDocumentSizeMb?: number;
 }
 
+export interface PagedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 export interface AuditLogQueryResult {
   logs: AuditEvent[];
   total: number;
@@ -666,10 +674,17 @@ export interface OverviewDashboardData {
   usageByCategory: Array<{ category: string; value: number }>;
   qualityTrends: Array<{ run: string; groundedness: number; citationAccuracy: number; relevance: number }>;
   recentDocuments: DocumentRecord[];
-  recentConversations: Array<{ id: string; title: string; updatedAt: string; messageCount: number; departmentFilter: string }>;
+  recentConversations: Array<{
+    id: string;
+    title: string;
+    updatedAt: string;
+    messageCount: number;
+    departmentFilter: string;
+    hasRedactedEvidence?: boolean;
+  }>;
   topTopics: Array<{ topic: string; queries: number; department: Department }>;
   recentAlerts: GovernanceFinding[];
-  recentAgentExecutions: AgentExecution[];
+  recentAgentExecutions: AgentExecutionSummary[];
   recommendedActions: Array<{ id: string; title: string; description: string; route: string; priority: RiskLevel }>;
   health: IntegrationStatus;
 }

@@ -123,12 +123,15 @@ export interface AuthorizationScope {
    - หลัง SQL ดึงผลลัพธ์ของ **เฉพาะหน้าปัจจุบัน** (สูงสุด 100 แถว, หรือ 4–5 แถวบน Dashboard) ให้ดึงเฉพาะ `document_id` ที่รายการในหน้านั้นอ้างอิงจริง:
      - **Conversations list / `overview.recentConversations`:**
        ```sql
-       SELECT DISTINCT m.conversation_id, ci.document_id
+       SELECT m.conversation_id,
+              ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(ci.document_id, '')), NULL) AS referenced_document_ids,
+              BOOL_OR(ci.document_id IS NULL OR ci.document_id = '') AS has_invalid_citation_doc_id
          FROM messages m
          INNER JOIN citations ci ON ci.message_id = m.id
         WHERE m.conversation_id = ANY($convIds::text[])
+        GROUP BY m.conversation_id
        ```
-       *(กรณีต้องการตรวจข้อความที่มี `evidence_redacted = TRUE` ที่เคยถูกบันทึกไว้ ให้รวมเงื่อนไข `OR m.evidence_redacted = TRUE` เพื่อตรวจซ้ำได้)*
+       *(หมายเหตุ: ตาราง `messages` ไม่มีคอลัมน์ `evidence_redacted` และต้องใช้ `INNER JOIN citations` เท่านั้น — ห้ามใช้ `LEFT JOIN` — เพื่อให้ข้อความที่ไม่มี citation เลยไม่ถูกนับว่า revoked ส่วน citation ที่มีอยู่แต่ `document_id` เป็น `NULL`/ว่าง หรือเอกสารถูกลบ/ถูกถอนสิทธิ์ จะถูกนับว่า revoked ตาม `reauthorizeMessage`)*
      - **Agent executions list / `overview.recentAgentExecutions` / `governance.approvals`:**
        รวบรวม `target_document_id` และ `citations[*].documentId` จากเฉพาะแถวในหน้าปัจจุบัน
    - เรียก helper `loadAuthorizationMapsByDocumentIds(docIds)` ซึ่ง query เฉพาะ:

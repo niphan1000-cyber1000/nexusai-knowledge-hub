@@ -6,10 +6,35 @@ import {
   DEPARTMENTS,
   type AgentDefinition,
   type AgentExecution,
+  type AgentExecutionSummary,
   type AgentId,
   type Department,
   type DocumentRecord,
 } from '../../shared/types';
+
+function toExecutionSummary(run: AgentExecution): AgentExecutionSummary {
+  return {
+    id: run.id,
+    agentId: run.agentId,
+    agentName: run.agentName,
+    ownerId: run.ownerId,
+    department: run.department,
+    objective: run.objective,
+    targetDocumentId: run.targetDocumentId,
+    status: run.status,
+    mode: run.mode,
+    isSimulated: run.isSimulated,
+    startedAt: run.startedAt,
+    completedAt: run.completedAt,
+    durationMs: run.durationMs,
+    stepsUsed: run.stepsUsed,
+    maxSteps: run.maxSteps,
+    failureReason: run.failureReason,
+    severityEstimate: run.severityEstimate,
+    pendingApprovalStatus: !run.pendingApproval ? 'None' : run.pendingApproval.decision ?? 'Pending',
+    isDemoData: run.isDemoData,
+  };
+}
 import { api } from '../services/api';
 import { useAppContext } from '../context/AppContext';
 import {
@@ -23,7 +48,12 @@ import {
 
 export function AgentsPage() {
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
-  const [executions, setExecutions] = useState<AgentExecution[]>([]);
+  const [executions, setExecutions] = useState<AgentExecutionSummary[]>([]);
+  const [runDetails, setRunDetails] = useState<Record<string, AgentExecution>>({});
+  const [loadingRunDetail, setLoadingRunDetail] = useState(false);
+  const [execTotal, setExecTotal] = useState(0);
+  const [execHasMore, setExecHasMore] = useState(false);
+  const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId>('it-support');
   const [objective, setObjective] = useState('Analyze recurring VPN MFA timeout issues and draft an escalation checklist.');
@@ -34,17 +64,57 @@ export function AgentsPage() {
   const [decisionNote, setDecisionNote] = useState('');
   const { showToast, refreshContext, currentUser } = useAppContext();
 
+  const loadRunDetail = async (runId: string) => {
+    setActiveRunId(runId);
+    setLoadingRunDetail(true);
+    try {
+      const res = await api.getAgentRun(runId);
+      setRunDetails((prev) => ({ ...prev, [runId]: res.execution }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load agent execution detail.', 'error');
+    } finally {
+      setLoadingRunDetail(false);
+    }
+  };
+
   const load = async () => {
     try {
-      const [aRes, dRes] = await Promise.all([api.getAgents(), api.getDocuments()]);
+      const [aRes, dRes] = await Promise.all([
+        api.getAgents({ limit: 25, offset: 0 }),
+        api.getDocuments({ limit: 100, offset: 0 }),
+      ]);
       setAgents(aRes.agents);
       setExecutions(aRes.executions);
+      setExecTotal(aRes.total);
+      setExecHasMore(aRes.hasMore);
+      setRunDetails({});
       setDocs(dRes.documents);
-      if (!activeRunId && aRes.executions[0]) {
-        setActiveRunId(aRes.executions[0].id);
+      if (aRes.executions[0]) {
+        await loadRunDetail(aRes.executions[0].id);
+      } else {
+        setActiveRunId(null);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load AI agents.', 'error');
+    }
+  };
+
+  const handleLoadMoreRuns = async () => {
+    if (loadingMoreRuns || !execHasMore) return;
+    setLoadingMoreRuns(true);
+    try {
+      const aRes = await api.getAgents({ limit: 25, offset: executions.length });
+      setExecutions((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const next = aRes.executions.filter((r) => !seen.has(r.id));
+        return [...prev, ...next];
+      });
+      setExecTotal(aRes.total);
+      setExecHasMore(aRes.hasMore);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load more executions.', 'error');
+    } finally {
+      setLoadingMoreRuns(false);
     }
   };
 
@@ -63,7 +133,10 @@ export function AgentsPage() {
         targetDocumentId: targetDocId || undefined,
         departmentFilter,
       });
-      setExecutions((prev) => [res.execution, ...prev]);
+      const summary = toExecutionSummary(res.execution);
+      setRunDetails((prev) => ({ ...prev, [res.execution.id]: res.execution }));
+      setExecutions((prev) => [summary, ...prev]);
+      setExecTotal((prev) => prev + 1);
       setActiveRunId(res.execution.id);
       showToast(`Agent completed with status: ${res.execution.status}`, res.execution.status === 'Failed' ? 'error' : 'success');
       void refreshContext();
@@ -77,7 +150,9 @@ export function AgentsPage() {
   const handleDecision = async (runId: string, decision: 'Approved' | 'Rejected') => {
     try {
       const res = await api.decideAgentApproval(runId, decision, decisionNote);
-      setExecutions((prev) => prev.map((r) => (r.id === runId ? res.execution : r)));
+      const summary = toExecutionSummary(res.execution);
+      setRunDetails((prev) => ({ ...prev, [runId]: res.execution }));
+      setExecutions((prev) => prev.map((r) => (r.id === runId ? summary : r)));
       setDecisionNote('');
       showToast(`Pending action ${decision.toLowerCase()}.`, decision === 'Approved' ? 'success' : 'info');
       void refreshContext();
@@ -89,7 +164,9 @@ export function AgentsPage() {
   const handleCancel = async (runId: string) => {
     try {
       const res = await api.cancelAgentRun(runId);
-      setExecutions((prev) => prev.map((r) => (r.id === runId ? res.execution : r)));
+      const summary = toExecutionSummary(res.execution);
+      setRunDetails((prev) => ({ ...prev, [runId]: res.execution }));
+      setExecutions((prev) => prev.map((r) => (r.id === runId ? summary : r)));
       showToast('Agent execution cancelled.', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Cancel failed.', 'error');
@@ -97,7 +174,7 @@ export function AgentsPage() {
   };
 
   const selectedDef = agents.find((a) => a.id === selectedAgentId);
-  const activeRun = executions.find((r) => r.id === activeRunId) ?? executions[0] ?? null;
+  const activeRun = activeRunId ? runDetails[activeRunId] ?? null : null;
 
   return (
     <div className="space-y-6">
@@ -190,22 +267,25 @@ export function AgentsPage() {
           </Panel>
 
           <Panel className="p-4">
-            <h2 className="text-sm font-semibold text-slate-100 mb-3">Execution History ({executions.length})</h2>
+            <h2 className="text-sm font-semibold text-slate-100 mb-3">Execution History ({execTotal || executions.length})</h2>
             <div className="space-y-2 max-h-80 overflow-y-auto">
               {executions.map((run) => (
                 <button
                   key={run.id}
                   type="button"
-                  onClick={() => setActiveRunId(run.id)}
+                  onClick={() => void loadRunDetail(run.id)}
                   className={`w-full text-left p-3 rounded-lg border transition-colors cursor-pointer ${
-                    activeRun?.id === run.id
+                    activeRunId === run.id
                       ? 'bg-cyan-500/10 border-cyan-500/35'
                       : 'bg-[#0A101D] border-slate-800 hover:border-slate-700'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-slate-100 truncate">{run.agentName}</span>
-                    <StateLabel label={run.status} tone={toneForStatus(run.status)} />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {run.hasRedactedEvidence && <StateLabel label="Redacted" tone="warning" />}
+                      <StateLabel label={run.status} tone={toneForStatus(run.status)} />
+                    </div>
                   </div>
                   <p className="text-xs text-slate-400 truncate mt-1">{run.objective}</p>
                   <p className="text-[10px] font-mono text-slate-500 mt-1">
@@ -213,13 +293,25 @@ export function AgentsPage() {
                   </p>
                 </button>
               ))}
+              {execHasMore && (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadMoreRuns()}
+                  disabled={loadingMoreRuns}
+                  className="w-full py-2 rounded-lg border border-slate-800 hover:border-slate-600 text-[11px] text-slate-300 disabled:opacity-50 cursor-pointer"
+                >
+                  {loadingMoreRuns ? 'Loading...' : `Load more (${executions.length}/${execTotal})`}
+                </button>
+              )}
             </div>
           </Panel>
         </div>
 
         {/* Execution Inspector */}
         <Panel className="lg:col-span-7 p-5 space-y-5">
-          {!activeRun ? (
+          {loadingRunDetail && !activeRun ? (
+            <div className="h-48 rounded-xl bg-slate-800/30 animate-pulse" />
+          ) : !activeRun ? (
             <p className="text-sm text-slate-400">Select or launch an agent execution to inspect its timeline.</p>
           ) : (
             <>

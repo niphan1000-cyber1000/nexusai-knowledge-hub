@@ -639,4 +639,260 @@ if (!TEST_DATABASE_URL) {
     });
     assert.equal(afterLogout, null);
   });
+
+  test('[LIVE PG] Phase 3 Part B SQL auth, tie-breaker pagination, KPI/KB totals, INNER JOIN citations, and agent summaries', async () => {
+    const { buildAuthorizationScope } = await import('../core/security');
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const sameTs = '2026-12-28T15:00:00.000Z';
+
+    const hrIntKbId = `kb-p3l-hr-${suffix}`;
+    const hrConfKbId = `kb-p3l-conf-${suffix}`;
+    const createdDocIds: string[] = [];
+    const createdConvIds: string[] = [];
+    const createdRunIds: string[] = [];
+
+    try {
+      await repo.saveKnowledgeBase({
+        id: hrIntKbId,
+        name: `P3 Live HR ${suffix}`,
+        description: 'Internal HR KB',
+        department: 'Human Resources',
+        classification: 'Internal',
+        owner: adminUser.name,
+        ownerId: adminUser.id,
+        documentCount: 0,
+        chunkCount: 0,
+        embeddingModel: LIVE_EMBEDDING_MODEL,
+        embeddingDimensions: 768,
+        vectorBackend: 'pgvector',
+        createdAt: sameTs,
+        updatedAt: sameTs,
+        isDemoData: false,
+      });
+      await repo.saveKnowledgeBase({
+        id: hrConfKbId,
+        name: `P3 Live HR Conf ${suffix}`,
+        description: 'Confidential HR KB',
+        department: 'Human Resources',
+        classification: 'Confidential',
+        owner: adminUser.name,
+        ownerId: adminUser.id,
+        documentCount: 0,
+        chunkCount: 0,
+        embeddingModel: LIVE_EMBEDDING_MODEL,
+        embeddingDimensions: 768,
+        vectorBackend: 'pgvector',
+        createdAt: sameTs,
+        updatedAt: sameTs,
+        isDemoData: false,
+      });
+
+      const makeDoc = (
+        id: string,
+        kbId: string,
+        classification: DocumentRecord['classification'],
+        status: DocumentRecord['processingStatus'] = 'Indexed',
+        chunkCount = 2,
+      ): DocumentRecord => ({
+        id,
+        knowledgeBaseId: kbId,
+        title: `Live P3 ${id}`,
+        description: '',
+        department: 'Human Resources',
+        category: 'Policy',
+        tags: [],
+        owner: adminUser.email,
+        classification,
+        fileType: 'md',
+        fileName: `${id}.md`,
+        fileSizeBytes: 50,
+        version: '1.0',
+        uploadTimestamp: sameTs,
+        updatedAt: sameTs,
+        processingStatus: status,
+        processingProgress: status === 'Failed' ? 0 : 100,
+        chunkCount,
+        sourceReference: `P3L-${id}`,
+        contentPreview: 'preview',
+        rawText: `LIVE_RAW_SECRET_${id}`,
+        pipeline: [],
+        isDemoData: false,
+      });
+
+      for (let i = 1; i <= 5; i += 1) {
+        const id = `doc-p3l-${suffix}-${i}`;
+        createdDocIds.push(id);
+        await repo.saveDocument(makeDoc(id, hrIntKbId, 'Internal', i === 5 ? 'Failed' : 'Indexed', i === 5 ? 0 : 2));
+      }
+      // Internal doc inside Confidential KB -> MUST be hidden from hrUser (Internal max)
+      const hiddenDocId = `doc-p3l-hidden-${suffix}`;
+      createdDocIds.push(hiddenDocId);
+      await repo.saveDocument(makeDoc(hiddenDocId, hrConfKbId, 'Internal', 'Indexed', 10));
+
+      const hrScope = buildAuthorizationScope(hrUser);
+      const adminScope = buildAuthorizationScope(adminUser);
+
+      // 1. Dual-layer auth + tie-breaker pagination + no rawText
+      const hrPage1 = await repo.listAuthorizedDocumentsPage(hrScope, { knowledgeBaseId: hrIntKbId }, { limit: 2, offset: 0 });
+      const hrPage2 = await repo.listAuthorizedDocumentsPage(hrScope, { knowledgeBaseId: hrIntKbId }, { limit: 2, offset: 2 });
+      const hrPage3 = await repo.listAuthorizedDocumentsPage(hrScope, { knowledgeBaseId: hrIntKbId }, { limit: 2, offset: 4 });
+      assert.equal(hrPage1.total, 5);
+      assert.equal(hrPage1.hasMore, true);
+      assert.equal(hrPage3.hasMore, false);
+      const pagedIds = [...hrPage1.items, ...hrPage2.items, ...hrPage3.items].map((d) => d.id);
+      assert.equal(pagedIds.length, 5);
+      assert.equal(new Set(pagedIds).size, 5);
+      assert.equal(pagedIds.every((id) => !id.includes('hidden')), true);
+      assert.equal([...hrPage1.items, ...hrPage2.items, ...hrPage3.items].every((d) => !('rawText' in d)), true);
+
+      // Conf KB Internal doc hidden from hrUser, visible to adminUser
+      const hrConfPage = await repo.listAuthorizedDocumentsPage(hrScope, { knowledgeBaseId: hrConfKbId }, { limit: 10, offset: 0 });
+      assert.equal(hrConfPage.total, 0);
+      const adminConfPage = await repo.listAuthorizedDocumentsPage(adminScope, { knowledgeBaseId: hrConfKbId }, { limit: 10, offset: 0 });
+      assert.equal(adminConfPage.total, 1);
+
+      // 2. Real KB documentCount / stats (not page-1 count)
+      const hrStats = await repo.getAuthorizedDocumentStats(hrScope);
+      assert.deepEqual(hrStats.byKnowledgeBase[hrIntKbId], { documentCount: 5, chunkCount: 8 });
+      assert.equal(hrStats.byKnowledgeBase[hrConfKbId], undefined);
+      const hrKbs = await repo.listAuthorizedKnowledgeBases(hrScope);
+      const matchedHrKb = hrKbs.find((k) => k.id === hrIntKbId);
+      assert.ok(matchedHrKb);
+      assert.equal(matchedHrKb.documentCount, 5);
+      assert.equal(matchedHrKb.chunkCount, 8);
+      assert.equal(hrKbs.some((k) => k.id === hrConfKbId), false);
+
+      // 3. Conversations: citation-less vs empty/null document_id citation vs owner_id NULL
+      const convNoCitId = `conv-p3l-nocit-${suffix}`;
+      const convEmptyCitId = `conv-p3l-empty-${suffix}`;
+      const convNullOwnerId = `conv-p3l-null-${suffix}`;
+      createdConvIds.push(convNoCitId, convEmptyCitId, convNullOwnerId);
+
+      const baseConv = (id: string, ownerId: string | undefined, citations: NonNullable<Conversation['messages'][number]['citations']>): Conversation => ({
+        id,
+        title: `Live P3 ${id}`,
+        ownerId: ownerId ?? '',
+        knowledgeBaseId: hrIntKbId,
+        departmentFilter: 'Human Resources',
+        model: 'gemini-helium',
+        createdAt: sameTs,
+        updatedAt: sameTs,
+        isDemoData: false,
+        messages: [
+          { id: `${id}-u`, role: 'user', content: 'q', timestamp: sameTs },
+          { id: `${id}-a`, role: 'assistant', content: 'a', timestamp: sameTs, citations },
+        ],
+      });
+
+      await repo.saveConversation(baseConv(convNoCitId, hrUser.id, []));
+      await repo.saveConversation(
+        baseConv(convEmptyCitId, hrUser.id, [
+          {
+            id: `cit-p3l-empty-${suffix}`,
+            chunkId: `chk-p3l-empty-${suffix}`,
+            documentId: '',
+            documentTitle: 'Missing Doc',
+            department: 'Human Resources',
+            sourceReference: 'MISSING',
+            snippet: 'missing',
+            score: 0.5,
+            scoreMethod: 'gemini-embedding-cosine',
+          },
+        ]),
+      );
+      await repo.saveConversation(baseConv(convNullOwnerId, undefined, []));
+
+      const hrConvs = await repo.listAuthorizedConversationsPage(hrScope, { limit: 100, offset: 0 });
+      const noCitEntry = hrConvs.items.find((c) => c.summary.id === convNoCitId);
+      const emptyCitEntry = hrConvs.items.find((c) => c.summary.id === convEmptyCitId);
+      assert.ok(noCitEntry);
+      assert.equal(noCitEntry.hasInvalidCitationDocId, false);
+      assert.deepEqual(noCitEntry.referencedDocumentIds, []);
+      assert.ok(emptyCitEntry);
+      assert.equal(emptyCitEntry.hasInvalidCitationDocId, true);
+      assert.equal(hrConvs.items.some((c) => c.summary.id === convNullOwnerId), false);
+
+      // 4. Agent summary & approval counts
+      const runId = `run-p3l-${suffix}`;
+      createdRunIds.push(runId);
+      await repo.saveAgentExecution({
+        id: runId,
+        agentId: 'it-support',
+        agentName: 'Live P3 Agent',
+        ownerId: hrUser.id,
+        department: 'Human Resources',
+        objective: 'Check summary query',
+        status: 'Waiting for approval',
+        mode: 'LIVE',
+        isSimulated: false,
+        startedAt: sameTs,
+        durationMs: 25,
+        stepsUsed: 2,
+        maxSteps: 6,
+        targetDocumentId: createdDocIds[0],
+        steps: [
+          {
+            id: 's1',
+            stepNumber: 1,
+            stage: 'Analysis',
+            title: 'Analyze',
+            detail: 'HEAVY_STEP_DETAIL',
+            durationMs: 10,
+            status: 'completed',
+            timestamp: sameTs,
+          },
+        ],
+        citations: [
+          {
+            id: `acit-${suffix}`,
+            chunkId: `achk-${suffix}`,
+            documentId: hiddenDocId,
+            documentTitle: 'Hidden',
+            department: 'Human Resources',
+            sourceReference: 'HID-REF',
+            snippet: 'HEAVY_CITATION_SNIPPET',
+            score: 0.8,
+            scoreMethod: 'gemini-embedding-cosine',
+          },
+        ],
+        finalOutput: 'HEAVY_FINAL_OUTPUT',
+        pendingApproval: {
+          id: `appr-p3l-${suffix}`,
+          actionTitle: 'Approve',
+          actionDescription: 'HEAVY_APPROVAL_DESC',
+          riskLevel: 'Medium',
+          proposedPayload: { ref: 'x' },
+        },
+        isDemoData: false,
+      });
+
+      const agentPage = await repo.listAuthorizedAgentExecutionsPage(hrScope, { limit: 100, offset: 0 });
+      const runEntry = agentPage.items.find((r) => r.summary.id === runId);
+      assert.ok(runEntry);
+      assert.equal(runEntry.summary.pendingApprovalStatus, 'Pending');
+      assert.equal(runEntry.referencedDocumentIds.includes(hiddenDocId), true);
+      assert.equal(JSON.stringify(runEntry.summary).includes('HEAVY_FINAL_OUTPUT'), false);
+      assert.equal(JSON.stringify(runEntry.summary).includes('HEAVY_STEP_DETAIL'), false);
+      assert.equal(JSON.stringify(runEntry.summary).includes('HEAVY_APPROVAL_DESC'), false);
+
+      const waitingCount = await repo.countWaitingAgentApprovals(hrScope);
+      assert.ok(waitingCount >= 1);
+      const pendingApprovals = await repo.listPendingAgentApprovals(100);
+      assert.ok(pendingApprovals.some((r) => r.id === runId));
+
+      // 5. Scoped auth maps omit raw_text
+      const maps = await repo.getAuthorizationMapsByDocumentIds([createdDocIds[0], hiddenDocId]);
+      assert.ok(maps.docMap.has(createdDocIds[0]));
+      assert.ok(maps.docMap.has(hiddenDocId));
+      assert.ok(maps.kbMap.has(hrIntKbId));
+      assert.ok(maps.kbMap.has(hrConfKbId));
+      assert.equal('rawText' in (maps.docMap.get(createdDocIds[0]) ?? {}), false);
+    } finally {
+      for (const id of createdConvIds) await repo.deleteConversation(id).catch(() => undefined);
+      for (const id of createdRunIds) await pool.query('DELETE FROM agent_executions WHERE id = $1', [id]).catch(() => undefined);
+      for (const id of createdDocIds) await repo.deleteDocument(id).catch(() => undefined);
+      await repo.deleteKnowledgeBase(hrIntKbId).catch(() => undefined);
+      await repo.deleteKnowledgeBase(hrConfKbId).catch(() => undefined);
+    }
+  });
 }

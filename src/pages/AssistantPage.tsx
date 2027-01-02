@@ -15,6 +15,7 @@ import {
   DEPARTMENTS,
   type ChatMessage,
   type Conversation,
+  type ConversationSummary,
   type Department,
   type KnowledgeBase,
   type SearchMode,
@@ -22,6 +23,22 @@ import {
 import { api } from '../services/api';
 import { useAppContext } from '../context/AppContext';
 import { PageHeader, Panel, StateLabel, formatDateTime } from '../components/ui/DataPrimitives';
+
+function toConversationSummary(conv: Conversation): ConversationSummary {
+  return {
+    id: conv.id,
+    title: conv.title,
+    ownerId: conv.ownerId,
+    knowledgeBaseId: conv.knowledgeBaseId,
+    departmentFilter: conv.departmentFilter,
+    model: conv.model,
+    createdAt: conv.createdAt,
+    updatedAt: conv.updatedAt,
+    messageCount: conv.messages.length,
+    hasRedactedEvidence: conv.messages.some((m) => m.evidenceRedacted),
+    isDemoData: conv.isDemoData,
+  };
+}
 
 const SUGGESTED_QUESTIONS = [
   'How do employees fix VPN MFA timeout errors?',
@@ -31,7 +48,12 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 export function AssistantPage() {
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationDetails, setConversationDetails] = useState<Record<string, Conversation>>({});
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [convTotal, setConvTotal] = useState(0);
+  const [convHasMore, setConvHasMore] = useState(false);
+  const [loadingMoreConvs, setLoadingMoreConvs] = useState(false);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
   const [kbId, setKbId] = useState<string>('all');
@@ -53,22 +75,71 @@ export function AssistantPage() {
     }
   }, [workspaceDefaults?.defaultModel]);
 
+  const loadConversationDetail = async (id: string, fallbackSummary?: ConversationSummary) => {
+    setActiveConvId(id);
+    if (fallbackSummary) {
+      setKbId(fallbackSummary.knowledgeBaseId || 'all');
+      setDepartmentFilter(fallbackSummary.departmentFilter || 'All');
+      if (fallbackSummary.model) setModel(fallbackSummary.model);
+    }
+    setLoadingDetail(true);
+    try {
+      const res = await api.getConversation(id);
+      const detail = res.conversation;
+      setConversationDetails((prev) => ({ ...prev, [id]: detail }));
+      setConversations((prev) =>
+        prev.map((c) => (c.id === id ? toConversationSummary(detail) : c)),
+      );
+      setKbId(detail.knowledgeBaseId || 'all');
+      setDepartmentFilter(detail.departmentFilter || 'All');
+      if (detail.model) setModel(detail.model);
+      const lastAssistant = [...detail.messages].reverse().find((m) => m.role === 'assistant');
+      setSelectedMessage(lastAssistant ?? null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load conversation detail.', 'error');
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
   const load = async () => {
     try {
-      const [cRes, kbRes] = await Promise.all([api.getConversations(), api.getKnowledgeBases()]);
+      const [cRes, kbRes] = await Promise.all([
+        api.getConversations({ limit: 25, offset: 0 }),
+        api.getKnowledgeBases(),
+      ]);
       setConversations(cRes.conversations);
+      setConvTotal(cRes.total);
+      setConvHasMore(cRes.hasMore);
+      setConversationDetails({});
       setKbs(kbRes.knowledgeBases);
-      if (!activeConvId && cRes.conversations[0]) {
-        const first = cRes.conversations[0];
-        setActiveConvId(first.id);
-        setKbId(first.knowledgeBaseId || 'all');
-        setDepartmentFilter(first.departmentFilter || 'All');
-        if (first.model) setModel(first.model);
-        const lastAssistant = [...first.messages].reverse().find((m) => m.role === 'assistant');
-        setSelectedMessage(lastAssistant ?? null);
+      if (cRes.conversations[0]) {
+        await loadConversationDetail(cRes.conversations[0].id, cRes.conversations[0]);
+      } else {
+        setActiveConvId(null);
+        setSelectedMessage(null);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load conversations.', 'error');
+    }
+  };
+
+  const handleLoadMoreConversations = async () => {
+    if (loadingMoreConvs || !convHasMore) return;
+    setLoadingMoreConvs(true);
+    try {
+      const cRes = await api.getConversations({ limit: 25, offset: conversations.length });
+      setConversations((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        const next = cRes.conversations.filter((c) => !seen.has(c.id));
+        return [...prev, ...next];
+      });
+      setConvTotal(cRes.total);
+      setConvHasMore(cRes.hasMore);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load more conversations.', 'error');
+    } finally {
+      setLoadingMoreConvs(false);
     }
   };
 
@@ -76,7 +147,7 @@ export function AssistantPage() {
     void load();
   }, [currentUser?.id]);
 
-  const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
+  const activeConv = activeConvId ? conversationDetails[activeConvId] ?? null : null;
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -85,7 +156,10 @@ export function AssistantPage() {
   const handleNewConversation = async () => {
     try {
       const res = await api.createConversation('New Enterprise Query', kbId);
-      setConversations((prev) => [res.conversation, ...prev]);
+      const summary = toConversationSummary(res.conversation);
+      setConversationDetails((prev) => ({ ...prev, [res.conversation.id]: res.conversation }));
+      setConversations((prev) => [summary, ...prev]);
+      setConvTotal((prev) => prev + 1);
       setActiveConvId(res.conversation.id);
       setSelectedMessage(null);
     } catch (err) {
@@ -98,16 +172,18 @@ export function AssistantPage() {
       await api.deleteConversation(id);
       const next = conversations.filter((c) => c.id !== id);
       setConversations(next);
+      setConvTotal((prev) => Math.max(0, prev - 1));
+      setConversationDetails((prev) => {
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
       if (activeConvId === id) {
         const nextConv = next[0] ?? null;
-        setActiveConvId(nextConv?.id ?? null);
         if (nextConv) {
-          setKbId(nextConv.knowledgeBaseId || 'all');
-          setDepartmentFilter(nextConv.departmentFilter || 'All');
-          if (nextConv.model) setModel(nextConv.model);
-          const last = [...nextConv.messages].reverse().find((m) => m.role === 'assistant');
-          setSelectedMessage(last ?? null);
+          await loadConversationDetail(nextConv.id, nextConv);
         } else {
+          setActiveConvId(null);
           setSelectedMessage(null);
         }
       }
@@ -141,11 +217,15 @@ export function AssistantPage() {
           })
         : await api.sendChatQuery(payload);
 
+      const summary = toConversationSummary(res.conversation);
+      setConversationDetails((prev) => ({ ...prev, [res.conversation.id]: res.conversation }));
       setConversations((prev) => {
         const exists = prev.some((c) => c.id === res.conversation.id);
-        return exists
-          ? prev.map((c) => (c.id === res.conversation.id ? res.conversation : c))
-          : [res.conversation, ...prev];
+        if (!exists) {
+          setConvTotal((t) => t + 1);
+          return [summary, ...prev];
+        }
+        return prev.map((c) => (c.id === res.conversation.id ? summary : c));
       });
       setActiveConvId(res.conversation.id);
       setSelectedMessage(res.assistantMessage);
@@ -176,13 +256,17 @@ export function AssistantPage() {
     try {
       const nextFb = msg.feedback === fb ? null : fb;
       await api.sendFeedback(activeConv.id, msg.id, nextFb);
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === activeConv.id
-            ? { ...c, messages: c.messages.map((m) => (m.id === msg.id ? { ...m, feedback: nextFb } : m)) }
-            : c,
-        ),
-      );
+      setConversationDetails((prev) => {
+        const current = prev[activeConv.id];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [activeConv.id]: {
+            ...current,
+            messages: current.messages.map((m) => (m.id === msg.id ? { ...m, feedback: nextFb } : m)),
+          },
+        };
+      });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Feedback update failed.', 'error');
     }
@@ -240,7 +324,7 @@ export function AssistantPage() {
         <Panel className="xl:col-span-3 flex flex-col max-h-[680px]">
           <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
             <h2 className="text-xs font-semibold text-slate-200">Conversations</h2>
-            <span className="text-[11px] font-mono text-slate-500">{conversations.length}</span>
+            <span className="text-[11px] font-mono text-slate-500">{convTotal || conversations.length}</span>
           </div>
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
             {conversations.map((c) => (
@@ -254,19 +338,15 @@ export function AssistantPage() {
               >
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveConvId(c.id);
-                    setKbId(c.knowledgeBaseId || 'all');
-                    setDepartmentFilter(c.departmentFilter || 'All');
-                    if (c.model) setModel(c.model);
-                    const last = [...c.messages].reverse().find((m) => m.role === 'assistant');
-                    setSelectedMessage(last ?? null);
-                  }}
+                  onClick={() => void loadConversationDetail(c.id, c)}
                   className="text-left min-w-0 flex-1 cursor-pointer"
                 >
-                  <p className="text-xs font-medium truncate">{c.title}</p>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <p className="text-xs font-medium truncate">{c.title}</p>
+                    {c.hasRedactedEvidence && <StateLabel label="Redacted" tone="warning" />}
+                  </div>
                   <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                    {c.messages.length} msgs · {formatDateTime(c.updatedAt)}
+                    {c.messageCount} msgs · {formatDateTime(c.updatedAt)}
                   </p>
                 </button>
                 <button
@@ -279,6 +359,16 @@ export function AssistantPage() {
                 </button>
               </div>
             ))}
+            {convHasMore && (
+              <button
+                type="button"
+                onClick={() => void handleLoadMoreConversations()}
+                disabled={loadingMoreConvs}
+                className="w-full py-2 mt-1 rounded-lg border border-slate-800 hover:border-slate-600 text-[11px] text-slate-300 disabled:opacity-50 cursor-pointer"
+              >
+                {loadingMoreConvs ? 'Loading...' : `Load more (${conversations.length}/${convTotal})`}
+              </button>
+            )}
           </div>
 
           {/* Model & Scope Controls */}
@@ -340,7 +430,9 @@ export function AssistantPage() {
         {/* Center: Main Chat Area */}
         <Panel className="xl:col-span-6 flex flex-col max-h-[680px]">
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            {!activeConv || activeConv.messages.length === 0 ? (
+            {loadingDetail && !activeConv ? (
+              <div className="h-40 rounded-xl bg-slate-800/30 animate-pulse" />
+            ) : !activeConv || (activeConv.messages ?? []).length === 0 ? (
               <div className="py-10 text-center space-y-5">
                 <div>
                   <h3 className="text-base font-semibold text-slate-100">Ask your authorized enterprise knowledge base</h3>

@@ -6,11 +6,13 @@ import type {
   AIRequestTrace,
   AgentDefinition,
   AgentExecution,
+  AgentExecutionSummary,
   AgentId,
   ApplicationSettings,
   AuditLogQueryResult,
   ChatMessage,
   Conversation,
+  ConversationSummary,
   DataClassification,
   Department,
   DocumentChunk,
@@ -140,13 +142,30 @@ export const api = {
   deleteKnowledgeBase: (id: string) =>
     request<{ deleted: boolean }>(`/api/knowledge-bases/${id}`, { method: 'DELETE' }),
 
-  getDocuments: (params?: { knowledgeBaseId?: string; department?: string; status?: string; q?: string }) => {
+  getDocuments: (params?: {
+    knowledgeBaseId?: string;
+    department?: string;
+    classification?: string;
+    status?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.knowledgeBaseId) qs.set('knowledgeBaseId', params.knowledgeBaseId);
     if (params?.department) qs.set('department', params.department);
+    if (params?.classification) qs.set('classification', params.classification);
     if (params?.status) qs.set('status', params.status);
     if (params?.q) qs.set('q', params.q);
-    return request<{ documents: DocumentRecord[] }>(`/api/documents?${qs.toString()}`);
+    if (params?.limit != null) qs.set('limit', String(params.limit));
+    if (params?.offset != null) qs.set('offset', String(params.offset));
+    return request<{
+      documents: DocumentRecord[];
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    }>(`/api/documents?${qs.toString()}`);
   },
   getDocumentDetail: (id: string) =>
     request<{ document: DocumentRecord; chunks: Array<Omit<DocumentChunk, 'embedding'>> }>(`/api/documents/${id}`),
@@ -244,7 +263,19 @@ export const api = {
       results: RetrievalResult[];
     }>('/api/search', { method: 'POST', body: JSON.stringify(body) }),
 
-  getConversations: () => request<{ conversations: Conversation[] }>('/api/conversations'),
+  getConversations: (params?: { limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit != null) qs.set('limit', String(params.limit));
+    if (params?.offset != null) qs.set('offset', String(params.offset));
+    const queryStr = qs.toString();
+    return request<{
+      conversations: ConversationSummary[];
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    }>(`/api/conversations${queryStr ? `?${queryStr}` : ''}`);
+  },
   getConversation: (id: string) => request<{ conversation: Conversation }>(`/api/conversations/${id}`),
   exportConversation: (id: string) =>
     request<{ exportedAt: string; conversation: Conversation }>(`/api/conversations/${id}/export`),
@@ -372,7 +403,21 @@ export const api = {
       body: JSON.stringify({ feedback }),
     }),
 
-  getAgents: () => request<{ agents: AgentDefinition[]; executions: AgentExecution[] }>('/api/agents'),
+  getAgents: (params?: { limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit != null) qs.set('limit', String(params.limit));
+    if (params?.offset != null) qs.set('offset', String(params.offset));
+    const queryStr = qs.toString();
+    return request<{
+      agents: AgentDefinition[];
+      executions: AgentExecutionSummary[];
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    }>(`/api/agents${queryStr ? `?${queryStr}` : ''}`);
+  },
+  getAgentRun: (id: string) => request<{ execution: AgentExecution }>(`/api/agents/runs/${id}`),
   runAgent: (body: { agentId: AgentId; objective: string; targetDocumentId?: string; departmentFilter: Department | 'All' }) =>
     request<{ execution: AgentExecution }>('/api/agents/run', { method: 'POST', body: JSON.stringify(body) }),
   decideAgentApproval: (runId: string, decision: 'Approved' | 'Rejected', note: string) =>

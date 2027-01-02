@@ -4,8 +4,10 @@
  */
 import type {
   AgentExecution,
+  AgentExecutionSummary,
   ChatMessage,
   Conversation,
+  ConversationSummary,
   DocumentRecord,
   KnowledgeBase,
   RetrievalResult,
@@ -206,6 +208,80 @@ export function reauthorizeAgentExecution(
           },
         }
       : undefined,
+  };
+}
+
+/**
+ * Reauthorizes a ConversationSummary using referenced citation document IDs.
+ * Messages with no citations are never marked revoked. Any citation with a missing/empty
+ * documentId or referencing a deleted/unauthorized document sets hasRedactedEvidence: true.
+ * Leaves conversation title unchanged.
+ */
+export function reauthorizeConversationSummary(
+  summary: ConversationSummary,
+  referencedDocIds: readonly string[],
+  hasInvalidCitationDocId: boolean,
+  user: User,
+  kbMap: ReadonlyMap<string, KnowledgeBase>,
+  docMap: ReadonlyMap<string, DocumentRecord>,
+): ConversationSummary {
+  let revoked = hasInvalidCitationDocId;
+  if (!revoked && referencedDocIds.length > 0) {
+    revoked = referencedDocIds.some((docId) => {
+      if (!docId) return true;
+      const doc = docMap.get(docId);
+      if (!doc) return true;
+      const kb = kbMap.get(doc.knowledgeBaseId);
+      if (!kb) return true;
+      return !isAuthorizedForKbAndDocument(user, kb, doc);
+    });
+  }
+  return {
+    ...summary,
+    ...(revoked ? { hasRedactedEvidence: true } : {}),
+  };
+}
+
+/**
+ * Reauthorizes an AgentExecutionSummary using the exact same rules as reauthorizeAgentExecution
+ * (including preserving existing fallback behavior when parent KB is missing).
+ * Leaves objective unchanged.
+ */
+export function reauthorizeAgentExecutionSummary(
+  summary: AgentExecutionSummary,
+  referencedDocIds: readonly string[],
+  user: User,
+  kbMap: ReadonlyMap<string, KnowledgeBase>,
+  docMap: ReadonlyMap<string, DocumentRecord>,
+): AgentExecutionSummary {
+  let revoked = false;
+  if (summary.targetDocumentId) {
+    const targetDoc = docMap.get(summary.targetDocumentId);
+    if (!targetDoc) {
+      revoked = true;
+    } else {
+      const targetKb = kbMap.get(targetDoc.knowledgeBaseId);
+      const allowed = targetKb
+        ? isAuthorizedForKbAndDocument(user, targetKb, targetDoc)
+        : isAuthorizedForDocument(user, targetDoc.department, targetDoc.classification);
+      if (!allowed) revoked = true;
+    }
+  }
+  if (!revoked && referencedDocIds.length > 0) {
+    revoked = referencedDocIds.some((docId) => {
+      if (!docId) return true;
+      const doc = docMap.get(docId);
+      if (!doc) return true;
+      const kb = kbMap.get(doc.knowledgeBaseId);
+      const allowed = kb
+        ? isAuthorizedForKbAndDocument(user, kb, doc)
+        : isAuthorizedForDocument(user, doc.department, doc.classification);
+      return !allowed;
+    });
+  }
+  return {
+    ...summary,
+    ...(revoked ? { hasRedactedEvidence: true } : {}),
   };
 }
 

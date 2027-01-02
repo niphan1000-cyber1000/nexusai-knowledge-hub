@@ -3150,12 +3150,12 @@ test('Conversation history, message detail, export, follow-up prompts, and query
       ).json();
       const convInList = listBody.conversations.find((c: { id: string }) => c.id === convId);
       assert.ok(convInList, `[${label}] Conversation should still exist for owner`);
-      const assistantInList = convInList.messages.find((m: { id: string }) => m.id === msgId);
-      assert.equal(assistantInList.evidenceRedacted, true, `[${label}] list should mark evidenceRedacted`);
-      assert.equal(assistantInList.citations.length, 0, `[${label}] list must strip unauthorized citations`);
-      assert.equal(JSON.stringify(assistantInList).includes('SECRET_SABBATICAL_ANSWER'), false);
-      assert.equal(JSON.stringify(assistantInList).includes('Confidential Sabbatical Addendum 777'), false);
-      assert.equal(JSON.stringify(assistantInList).includes('HR-SAB-777'), false);
+      assert.equal(convInList.hasRedactedEvidence, true, `[${label}] list summary should mark hasRedactedEvidence`);
+      assert.equal(convInList.messages, undefined, `[${label}] list summary must omit messages[]`);
+      const convListSerialized = JSON.stringify(convInList);
+      assert.equal(convListSerialized.includes('SECRET_SABBATICAL_ANSWER'), false, `[${label}] list leaked secret answer`);
+      assert.equal(convListSerialized.includes('Confidential Sabbatical Addendum 777'), false, `[${label}] list leaked doc title`);
+      assert.equal(convListSerialized.includes('HR-SAB-777'), false, `[${label}] list leaked source reference`);
 
       const singleRes = await fetch(`${srv.baseUrl}/api/conversations/${convId}`, {
         headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
@@ -3164,6 +3164,10 @@ test('Conversation history, message detail, export, follow-up prompts, and query
       const singleBody = await singleRes.json();
       assert.equal(singleBody.conversation.messages[1].evidenceRedacted, true);
       assert.equal(singleBody.conversation.messages[1].citations.length, 0);
+      const singleSerialized = JSON.stringify(singleBody.conversation);
+      assert.equal(singleSerialized.includes('SECRET_SABBATICAL_ANSWER'), false, `[${label}] detail leaked secret answer`);
+      assert.equal(singleSerialized.includes('Confidential Sabbatical Addendum 777'), false, `[${label}] detail leaked doc title`);
+      assert.equal(singleSerialized.includes('HR-SAB-777'), false, `[${label}] detail leaked source reference`);
 
       const msgRes = await fetch(`${srv.baseUrl}/api/conversations/${convId}/messages/${msgId}`, {
         headers: { 'X-Nexus-User-Id': activeSubjectUser.id },
@@ -5143,16 +5147,16 @@ test('Phase 1 #2: gateway mode with limit 3 rejects the 4th request with 429 eve
 
 test('Phase 1 #4: /api/health/ready hides details from anonymous/non-admin callers and 5xx errors hide internal details in JSON and SSE', async () => {
   const repo = new DemoRepository({ seed: true });
-  const originalListDocuments = repo.listDocuments.bind(repo);
+  const originalListDocumentsPage = repo.listAuthorizedDocumentsPage.bind(repo);
   let failDocs = false;
-  repo.listDocuments = async (...args) => {
+  repo.listAuthorizedDocumentsPage = async (...args) => {
     if (failDocs) {
       const err = new Error('SELECT * FROM secret_table FAILED: password=dbpass_leak') as Error & { status?: number; code?: string };
       err.status = 500;
       err.code = 'DATABASE_ERROR';
       throw err;
     }
-    return originalListDocuments(...args);
+    return originalListDocumentsPage(...args);
   };
 
   const srv = await startTestServer({
@@ -5552,15 +5556,28 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
   });
 
   try {
-    // Baseline: while both documents are authorized, content is visible.
+    // Baseline: while both documents are authorized, summary list/overview omit heavy evidence payloads
+    // while detail and governance approval endpoints return authorized content.
     const beforeOverview = await (
       await fetch(`${srv.baseUrl}/api/dashboard/overview`, {
         headers: { Authorization: 'Bearer tok-op' },
       })
     ).json();
-    const beforeOverviewStr = JSON.stringify(beforeOverview.recentAgentExecutions);
-    assert.ok(beforeOverviewStr.includes(delSecret));
-    assert.ok(beforeOverviewStr.includes(revSecret));
+    assert.equal(beforeOverview.recentAgentExecutions.length, 2);
+    for (const summary of beforeOverview.recentAgentExecutions) {
+      assert.equal(summary.hasRedactedEvidence, undefined);
+      assert.equal(summary.finalOutput, undefined);
+      assert.equal(summary.citations, undefined);
+      assert.equal(summary.steps, undefined);
+      assert.equal(summary.pendingApproval, undefined);
+    }
+
+    const beforeDetail = await (
+      await fetch(`${srv.baseUrl}/api/agents/runs/run-deleted-doc`, {
+        headers: { Authorization: 'Bearer tok-op' },
+      })
+    ).json();
+    assert.ok(JSON.stringify(beforeDetail.execution).includes(delSecret));
 
     const beforeGov = await (
       await fetch(`${srv.baseUrl}/api/governance/findings`, {
@@ -5581,20 +5598,26 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
       classification: 'Restricted',
     });
 
-    // Verify /api/agents, /api/dashboard/overview, and /api/governance/findings all redact both runs.
-    const [agentsRes, overviewRes, govRes] = await Promise.all([
+    // Verify /api/agents, /api/dashboard/overview, detail routes, and /api/governance/findings all redact both runs.
+    const [agentsRes, overviewRes, govRes, detailDelRes, detailRevRes] = await Promise.all([
       fetch(`${srv.baseUrl}/api/agents`, { headers: { Authorization: 'Bearer tok-op' } }),
       fetch(`${srv.baseUrl}/api/dashboard/overview`, { headers: { Authorization: 'Bearer tok-op' } }),
       fetch(`${srv.baseUrl}/api/governance/findings`, { headers: { Authorization: 'Bearer tok-op' } }),
+      fetch(`${srv.baseUrl}/api/agents/runs/run-deleted-doc`, { headers: { Authorization: 'Bearer tok-op' } }),
+      fetch(`${srv.baseUrl}/api/agents/runs/run-revoked-doc`, { headers: { Authorization: 'Bearer tok-op' } }),
     ]);
 
     assert.equal(agentsRes.status, 200);
     assert.equal(overviewRes.status, 200);
     assert.equal(govRes.status, 200);
+    assert.equal(detailDelRes.status, 200);
+    assert.equal(detailRevRes.status, 200);
 
     const agentsBody = await agentsRes.json();
     const overviewBody = await overviewRes.json();
     const govBody = await govRes.json();
+    const detailDelBody = await detailDelRes.json();
+    const detailRevBody = await detailRevRes.json();
 
     for (const [label, payload] of [
       ['GET /api/agents', agentsBody.executions],
@@ -5607,12 +5630,28 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
       assert.equal(serialized.includes('DEL-REF-99'), false, `${label} leaked deleted doc citation ref`);
       assert.equal(serialized.includes('REV-REF-88'), false, `${label} leaked revoked doc citation ref`);
       for (const run of payload) {
-        assert.equal(run.finalOutput, REDACTED_EVIDENCE_MESSAGE, `${label} finalOutput must be redacted`);
-        assert.deepEqual(run.citations, [], `${label} citations must be empty`);
-        assert.equal(run.pendingApproval.actionDescription, REDACTED_EVIDENCE_MESSAGE);
-        assert.deepEqual(run.pendingApproval.proposedPayload.citedSources, []);
-        assert.equal(run.pendingApproval.proposedPayload.evidenceRedacted, true);
+        assert.equal(run.hasRedactedEvidence, true, `${label} summary must set hasRedactedEvidence`);
+        assert.equal(run.steps, undefined, `${label} summary must omit steps`);
+        assert.equal(run.finalOutput, undefined, `${label} summary must omit finalOutput`);
+        assert.equal(run.citations, undefined, `${label} summary must omit citations`);
+        assert.equal(run.pendingApproval, undefined, `${label} summary must omit pendingApproval payload`);
       }
+    }
+
+    for (const [label, run] of [
+      ['GET /api/agents/runs/run-deleted-doc', detailDelBody.execution],
+      ['GET /api/agents/runs/run-revoked-doc', detailRevBody.execution],
+    ] as const) {
+      const serialized = JSON.stringify(run);
+      assert.equal(serialized.includes(delSecret), false, `${label} leaked deleted doc evidence`);
+      assert.equal(serialized.includes(revSecret), false, `${label} leaked revoked doc evidence`);
+      assert.equal(serialized.includes('DEL-REF-99'), false, `${label} leaked deleted doc citation ref`);
+      assert.equal(serialized.includes('REV-REF-88'), false, `${label} leaked revoked doc citation ref`);
+      assert.equal(run.finalOutput, REDACTED_EVIDENCE_MESSAGE, `${label} finalOutput must be redacted`);
+      assert.deepEqual(run.citations, [], `${label} citations must be empty`);
+      assert.equal(run.pendingApproval.actionDescription, REDACTED_EVIDENCE_MESSAGE);
+      assert.deepEqual(run.pendingApproval.proposedPayload.citedSources, []);
+      assert.equal(run.pendingApproval.proposedPayload.evidenceRedacted, true);
     }
 
     assert.equal(govBody.approvals.length, 2);
@@ -5640,13 +5679,19 @@ test('Security fix: overview recentAgentExecutions and governance approvals reda
       classification: 'Restricted',
     });
 
-    const overviewAfterKbRes = await fetch(`${srv.baseUrl}/api/dashboard/overview`, {
-      headers: { Authorization: 'Bearer tok-op' },
-    });
+    const [overviewAfterKbRes, detailAfterKbRes] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/dashboard/overview`, { headers: { Authorization: 'Bearer tok-op' } }),
+      fetch(`${srv.baseUrl}/api/agents/runs/run-revoked-doc`, { headers: { Authorization: 'Bearer tok-op' } }),
+    ]);
     const overviewAfterKb = await overviewAfterKbRes.json();
     const kbEscSerialized = JSON.stringify(overviewAfterKb.recentAgentExecutions);
     assert.equal(kbEscSerialized.includes(revSecret), false, 'overview leaked evidence after parent KB escalation');
     assert.equal(kbEscSerialized.includes('REV-REF-88'), false, 'overview leaked citation ref after parent KB escalation');
+    const revSummaryAfterKb = overviewAfterKb.recentAgentExecutions.find((r: { id: string }) => r.id === 'run-revoked-doc');
+    assert.equal(revSummaryAfterKb.hasRedactedEvidence, true);
+    const detailAfterKb = await detailAfterKbRes.json();
+    assert.equal(detailAfterKb.execution.finalOutput, REDACTED_EVIDENCE_MESSAGE);
+    assert.deepEqual(detailAfterKb.execution.citations, []);
   } finally {
     await srv.close();
   }
@@ -6110,5 +6155,293 @@ test('Regression: deprecated gemini-4-argon in application_settings returns acti
     await srv.close();
   }
 });
+
+test('Phase 3 Part B: deterministic tie-breaker pagination, real KPI/documentCount totals, and citation-less vs empty documentId summaries', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const sameTs = '2026-12-28T12:00:00.000Z';
+
+  const hrUser: User = {
+    id: 'u-p3-hr',
+    name: 'HR Analyst',
+    email: 'p3-hr@apex.example',
+    role: 'Department User',
+    department: 'Human Resources',
+    allowedDepartments: ['Human Resources'],
+    maxClassification: 'Internal',
+    isSimulatedIdentity: false,
+  };
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-p3-hr',
+    name: 'HR Policy KB',
+    description: 'HR docs',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: sameTs,
+    updatedAt: sameTs,
+    isDemoData: false,
+  });
+  await repo.saveKnowledgeBase({
+    id: 'kb-p3-hr-conf',
+    name: 'HR Confidential KB',
+    description: 'Blocked for Internal user',
+    department: 'Human Resources',
+    classification: 'Confidential',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: sameTs,
+    updatedAt: sameTs,
+    isDemoData: false,
+  });
+
+  // 7 authorized docs with identical timestamps, 2 chunks each => total 7 docs / 14 chunks
+  for (let i = 1; i <= 7; i += 1) {
+    await repo.saveDocument({
+      id: `doc-p3-${i}`,
+      knowledgeBaseId: 'kb-p3-hr',
+      title: `HR Doc ${i}`,
+      description: '',
+      department: 'Human Resources',
+      category: 'Policy',
+      tags: [],
+      owner: 'admin@apex.example',
+      classification: 'Internal',
+      fileType: 'md',
+      fileName: `hr-${i}.md`,
+      fileSizeBytes: 50,
+      version: '1.0',
+      uploadTimestamp: sameTs,
+      updatedAt: sameTs,
+      processingStatus: 'Indexed',
+      processingProgress: 100,
+      chunkCount: 2,
+      sourceReference: `HR-P3-${i}`,
+      contentPreview: `Preview ${i}`,
+      rawText: `SECRET_RAW_BODY_${i}`,
+      pipeline: [],
+      isDemoData: false,
+    });
+  }
+  // 1 Internal doc inside Confidential KB -> must NOT count for hrUser
+  await repo.saveDocument({
+    id: 'doc-p3-hidden',
+    knowledgeBaseId: 'kb-p3-hr-conf',
+    title: 'Hidden Internal in Conf KB',
+    description: '',
+    department: 'Human Resources',
+    category: 'Policy',
+    tags: [],
+    owner: 'admin@apex.example',
+    classification: 'Internal',
+    fileType: 'md',
+    fileName: 'hidden.md',
+    fileSizeBytes: 50,
+    version: '1.0',
+    uploadTimestamp: sameTs,
+    updatedAt: sameTs,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 99,
+    sourceReference: 'HR-HID',
+    contentPreview: 'Hidden',
+    rawText: 'HIDDEN_RAW',
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  // 5 conversations with identical timestamps:
+  // conv-p3-1 has NO citations (must NOT be flagged hasRedactedEvidence)
+  // conv-p3-2 has a citation with empty documentId (MUST be flagged hasRedactedEvidence)
+  for (let i = 1; i <= 5; i += 1) {
+    await repo.saveConversation({
+      id: `conv-p3-${i}`,
+      title: `Conv ${i}`,
+      ownerId: hrUser.id,
+      knowledgeBaseId: 'kb-p3-hr',
+      departmentFilter: 'All',
+      model: 'gemini-helium',
+      createdAt: sameTs,
+      updatedAt: sameTs,
+      isDemoData: false,
+      messages: [
+        { id: `m-u-${i}`, role: 'user', content: `Hello ${i}`, timestamp: sameTs },
+        {
+          id: `m-a-${i}`,
+          role: 'assistant',
+          content: `Reply ${i}`,
+          timestamp: sameTs,
+          citations:
+            i === 2
+              ? [
+                  {
+                    id: 'cit-empty',
+                    chunkId: 'chk-empty',
+                    documentId: '',
+                    documentTitle: 'Deleted Source',
+                    department: 'Human Resources',
+                    sourceReference: 'DEL-EMPTY',
+                    snippet: 'Gone',
+                    score: 0.5,
+                    scoreMethod: 'hybrid-demo-tfidf-hash',
+                  },
+                ]
+              : i === 3
+                ? [
+                    {
+                      id: 'cit-ok',
+                      chunkId: 'chk-ok',
+                      documentId: 'doc-p3-1',
+                      documentTitle: 'HR Doc 1',
+                      department: 'Human Resources',
+                      sourceReference: 'HR-P3-1',
+                      snippet: 'OK',
+                      score: 0.9,
+                      scoreMethod: 'hybrid-demo-tfidf-hash',
+                    },
+                  ]
+                : [],
+        },
+      ],
+    });
+  }
+
+  // 5 agent runs with identical timestamps
+  for (let i = 1; i <= 5; i += 1) {
+    await repo.saveAgentExecution({
+      id: `run-p3-${i}`,
+      agentId: 'it-support',
+      agentName: 'Agent',
+      ownerId: hrUser.id,
+      department: 'Human Resources',
+      objective: `Objective ${i}`,
+      status: i === 1 ? 'Waiting for approval' : 'Completed',
+      mode: 'LIVE',
+      isSimulated: false,
+      startedAt: sameTs,
+      durationMs: 10,
+      stepsUsed: 1,
+      maxSteps: 5,
+      steps: [],
+      citations: [],
+      finalOutput: `Output ${i}`,
+      isDemoData: false,
+    });
+  }
+
+  const srv = await startTestServer({
+    config: { mode: 'LIVE', nodeEnv: 'production', appUrl: 'https://hub.apex.example', databaseUrl: '' },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-p3-hr': hrUser }),
+    repository: repo,
+  });
+
+  try {
+    // 1. Documents pagination across identical timestamps: no duplicates, no missing items, no rawText
+    const seenDocIds: string[] = [];
+    for (const offset of [0, 3, 6]) {
+      const res = await fetch(`${srv.baseUrl}/api/documents?limit=3&offset=${offset}`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.total, 7);
+      assert.equal(body.limit, 3);
+      assert.equal(body.offset, offset);
+      assert.equal(body.hasMore, offset + 3 < 7);
+      assert.equal(JSON.stringify(body).includes('SECRET_RAW_BODY_'), false);
+      seenDocIds.push(...body.documents.map((d: { id: string }) => d.id));
+    }
+    assert.equal(seenDocIds.length, 7);
+    assert.equal(new Set(seenDocIds).size, 7);
+    assert.deepEqual(
+      seenDocIds,
+      ['doc-p3-7', 'doc-p3-6', 'doc-p3-5', 'doc-p3-4', 'doc-p3-3', 'doc-p3-2', 'doc-p3-1'],
+    );
+
+    // 2. Real KB documentCount and overview KPI totals (not page-1 counts)
+    const [kbsRes, ovRes] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/knowledge-bases`, { headers: { Authorization: 'Bearer tok-p3-hr' } }),
+      fetch(`${srv.baseUrl}/api/dashboard/overview`, { headers: { Authorization: 'Bearer tok-p3-hr' } }),
+    ]);
+    const kbsBody = await kbsRes.json();
+    assert.equal(kbsBody.knowledgeBases.length, 1);
+    assert.equal(kbsBody.knowledgeBases[0].id, 'kb-p3-hr');
+    assert.equal(kbsBody.knowledgeBases[0].documentCount, 7);
+    assert.equal(kbsBody.knowledgeBases[0].chunkCount, 14);
+
+    const ovBody = await ovRes.json();
+    assert.equal(ovBody.kpis.totalDocuments, 7);
+    assert.equal(ovBody.kpis.indexedChunks, 14);
+    assert.equal(ovBody.kpis.knowledgeBases, 1);
+    assert.equal(ovBody.recentDocuments.length, 5);
+    assert.equal(ovBody.recentConversations.length, 5);
+    assert.equal(ovBody.recentAgentExecutions.length, 4);
+
+    // 3. Conversations pagination + citation-less vs empty documentId semantics
+    const convPage1 = await (
+      await fetch(`${srv.baseUrl}/api/conversations?limit=3&offset=0`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      })
+    ).json();
+    const convPage2 = await (
+      await fetch(`${srv.baseUrl}/api/conversations?limit=3&offset=3`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      })
+    ).json();
+    const allConvSummaries = [...convPage1.conversations, ...convPage2.conversations];
+    assert.equal(convPage1.total, 5);
+    assert.equal(convPage1.hasMore, true);
+    assert.equal(convPage2.hasMore, false);
+    assert.equal(allConvSummaries.length, 5);
+    assert.equal(new Set(allConvSummaries.map((c: { id: string }) => c.id)).size, 5);
+
+    const noCitConv = allConvSummaries.find((c: { id: string }) => c.id === 'conv-p3-1');
+    const emptyCitConv = allConvSummaries.find((c: { id: string }) => c.id === 'conv-p3-2');
+    const okCitConv = allConvSummaries.find((c: { id: string }) => c.id === 'conv-p3-3');
+    assert.equal(noCitConv.hasRedactedEvidence, undefined, 'Citation-less conversation must NOT be flagged revoked');
+    assert.equal(emptyCitConv.hasRedactedEvidence, true, 'Empty documentId citation MUST be flagged revoked');
+    assert.equal(JSON.stringify(emptyCitConv).includes('DEL-EMPTY'), false);
+    assert.equal(okCitConv.hasRedactedEvidence, undefined);
+
+    // 4. Agent executions pagination
+    const agentPage1 = await (
+      await fetch(`${srv.baseUrl}/api/agents?limit=2&offset=0`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      })
+    ).json();
+    const agentPage2 = await (
+      await fetch(`${srv.baseUrl}/api/agents?limit=2&offset=2`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      })
+    ).json();
+    const agentPage3 = await (
+      await fetch(`${srv.baseUrl}/api/agents?limit=2&offset=4`, {
+        headers: { Authorization: 'Bearer tok-p3-hr' },
+      })
+    ).json();
+    assert.equal(agentPage1.total, 5);
+    assert.equal(agentPage1.hasMore, true);
+    assert.equal(agentPage2.hasMore, true);
+    assert.equal(agentPage3.hasMore, false);
+    const seenRunIds = [
+      ...agentPage1.executions,
+      ...agentPage2.executions,
+      ...agentPage3.executions,
+    ].map((r: { id: string }) => r.id);
+    assert.deepEqual(seenRunIds, ['run-p3-5', 'run-p3-4', 'run-p3-3', 'run-p3-2', 'run-p3-1']);
+  } finally {
+    await srv.close();
+  }
+});
+
 
 

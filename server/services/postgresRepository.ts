@@ -12,6 +12,7 @@ import { Pool } from 'pg';
 import type {
   AIRequestTrace,
   AgentExecution,
+  AgentExecutionSummary,
   ApplicationSettings,
   AuditEvent,
   AuditLogQueryResult,
@@ -26,6 +27,7 @@ import type {
   GovernanceFinding,
   IntegrationCheck,
   KnowledgeBase,
+  PagedResult,
   RetentionPurgePreview,
   RetrievalParams,
   RetrievalResult,
@@ -33,7 +35,12 @@ import type {
   UserRole,
 } from '../../shared/types';
 import { DEFAULT_SETTINGS } from '../data/seed';
-import { CLASSIFICATION_RANK, sanitizeMetadataForLog } from '../core/security';
+import {
+  type AuthorizationScope,
+  CLASSIFICATION_RANK,
+  clampPagination,
+  sanitizeMetadataForLog,
+} from '../core/security';
 import { extractSnippet, extractThaiSearchTerms, LIVE_EMBEDDING_MODEL } from '../core/retrieval';
 import {
   type PoolClientLike,
@@ -41,13 +48,20 @@ import {
   verifyDatabaseSchema,
 } from './migrations';
 import {
+  hasAnyScopeAccess,
   normalizeRetentionPolicy,
+  type AgentExecutionSummaryWithRefs,
   type AuditEventInput,
   type AuditLogQuery,
+  type AuthorizationMaps,
+  type AuthorizedDocumentStats,
+  type ConversationSummaryWithRefs,
+  type DocumentListFilters,
   type HybridDbSearchResult,
   type KnowledgeRepository,
   type OAuthPendingStateRecord,
   type OidcSessionRecord,
+  type PaginationParams,
   type RetentionPolicyDays,
   type RetentionPurgeResult,
 } from './repository';
@@ -69,6 +83,8 @@ function makeDbError(message: string, code = 'DATABASE_UNAVAILABLE', status = 50
 
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 const CHUNK_TRGM_EXPR = "(coalesce(c.document_title, '') || ' ' || coalesce(c.section, '') || ' ' || coalesce(c.content, ''))";
+const DOCUMENT_SUMMARY_COLUMNS =
+  'd.id, d.knowledge_base_id, d.title, d.description, d.department, d.category, d.tags, d.owner, d.owner_id, d.classification, d.file_type, d.file_name, d.file_size_bytes, d.version, d.source_reference, d.processing_status, d.processing_progress, d.error_message, d.chunk_count, d.embedding_model, d.embedding_dimensions, d.content_preview, d.pipeline, d.is_demo_data, d.created_at, d.updated_at';
 
 function escapeLikePattern(input: string): string {
   return input.replace(/[\\%_]/g, '\\$&');
@@ -746,9 +762,44 @@ export class PostgresRepository implements KnowledgeRepository {
             GROUP BY knowledge_base_id
          ) d ON d.knowledge_base_id = kb.id
         WHERE kb.is_demo_data = FALSE
-        ORDER BY kb.updated_at DESC`,
+        ORDER BY kb.updated_at DESC, kb.id DESC`,
     );
     return res.rows.map(mapKbRow);
+  }
+
+  async listAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<KnowledgeBase[]> {
+    if (!hasAnyScopeAccess(scope)) return [];
+    const res = await this.runQuery(
+      `SELECT kb.*,
+              COUNT(d.id)::int AS document_count,
+              COALESCE(SUM(CASE WHEN d.processing_status = 'Indexed' THEN d.chunk_count ELSE 0 END), 0)::int AS chunk_count
+         FROM knowledge_bases kb
+         LEFT JOIN documents d
+           ON d.knowledge_base_id = kb.id
+          AND d.is_demo_data = FALSE
+          AND d.classification = ANY($1::text[])
+          AND ($2::boolean = TRUE OR d.department = ANY($3::text[]))
+        WHERE kb.is_demo_data = FALSE
+          AND kb.classification = ANY($1::text[])
+          AND ($2::boolean = TRUE OR kb.department = ANY($3::text[]))
+        GROUP BY kb.id
+        ORDER BY kb.updated_at DESC, kb.id DESC`,
+      [scope.allowedClassifications, scope.isUnrestrictedDeptRole, scope.allowedDepartments],
+    );
+    return res.rows.map(mapKbRow);
+  }
+
+  async countAuthorizedKnowledgeBases(scope: AuthorizationScope): Promise<number> {
+    if (!hasAnyScopeAccess(scope)) return 0;
+    const res = await this.runQuery<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+         FROM knowledge_bases kb
+        WHERE kb.is_demo_data = FALSE
+          AND kb.classification = ANY($1::text[])
+          AND ($2::boolean = TRUE OR kb.department = ANY($3::text[]))`,
+      [scope.allowedClassifications, scope.isUnrestrictedDeptRole, scope.allowedDepartments],
+    );
+    return Number(res.rows[0]?.total ?? 0);
   }
 
   async getKnowledgeBaseById(id: string): Promise<KnowledgeBase | null> {
@@ -817,9 +868,191 @@ export class PostgresRepository implements KnowledgeRepository {
   // ---------------------------------------------------------------------------
   async listDocuments(): Promise<DocumentRecord[]> {
     const res = await this.runQuery(
-      'SELECT * FROM documents WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+      'SELECT * FROM documents WHERE is_demo_data = FALSE ORDER BY updated_at DESC, id DESC',
     );
     return res.rows.map(mapDocumentRow);
+  }
+
+  async listAuthorizedDocumentsPage(
+    scope: AuthorizationScope,
+    filters?: DocumentListFilters,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<Omit<DocumentRecord, 'rawText'>>> {
+    const { limit, offset } = clampPagination(pagination);
+    if (!hasAnyScopeAccess(scope)) {
+      return { items: [], total: 0, limit, offset, hasMore: false };
+    }
+
+    const values: unknown[] = [];
+    const bind = (val: unknown): string => {
+      values.push(val);
+      return `$${values.length}`;
+    };
+
+    const pClasses = bind(scope.allowedClassifications);
+    const pUnrestricted = bind(scope.isUnrestrictedDeptRole);
+    const pDepts = bind(scope.allowedDepartments);
+
+    const whereClauses: string[] = [
+      'd.is_demo_data = FALSE',
+      `d.classification = ANY(${pClasses}::text[])`,
+      `kb.classification = ANY(${pClasses}::text[])`,
+      `(${pUnrestricted}::boolean = TRUE OR (d.department = ANY(${pDepts}::text[]) AND kb.department = ANY(${pDepts}::text[])))`,
+    ];
+
+    if (filters?.knowledgeBaseId && filters.knowledgeBaseId !== 'all') {
+      whereClauses.push(`d.knowledge_base_id = ${bind(filters.knowledgeBaseId)}`);
+    }
+    if (filters?.department && filters.department !== 'All') {
+      whereClauses.push(`d.department = ${bind(filters.department)}`);
+    }
+    if (filters?.classification && filters.classification !== 'All') {
+      whereClauses.push(`d.classification = ${bind(filters.classification)}`);
+    }
+    if (filters?.status && filters.status !== 'All') {
+      whereClauses.push(`d.processing_status = ${bind(filters.status)}`);
+    }
+    if (filters?.q?.trim()) {
+      const pattern = `%${escapeLikePattern(filters.q.trim())}%`;
+      const pPattern = bind(pattern);
+      whereClauses.push(
+        `(d.title ILIKE ${pPattern} ESCAPE '\\' OR d.description ILIKE ${pPattern} ESCAPE '\\' OR d.file_name ILIKE ${pPattern} ESCAPE '\\' OR EXISTS (SELECT 1 FROM unnest(d.tags) AS t WHERE t ILIKE ${pPattern} ESCAPE '\\'))`,
+      );
+    }
+
+    const fromAndWhere = `
+      FROM documents d
+      INNER JOIN knowledge_bases kb
+        ON kb.id = d.knowledge_base_id
+       AND kb.is_demo_data = FALSE
+     WHERE ${whereClauses.join(' AND ')}`;
+
+    const countRes = await this.runQuery<{ total: number }>(
+      `SELECT COUNT(*)::int AS total ${fromAndWhere}`,
+      values,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+    if (total === 0) {
+      return { items: [], total: 0, limit, offset, hasMore: false };
+    }
+
+    const pLimit = bind(limit);
+    const pOffset = bind(offset);
+    const dataRes = await this.runQuery(
+      `SELECT ${DOCUMENT_SUMMARY_COLUMNS}
+         ${fromAndWhere}
+        ORDER BY d.updated_at DESC, d.id DESC
+        LIMIT ${pLimit} OFFSET ${pOffset}`,
+      values,
+    );
+    const items = dataRes.rows.map((row) => {
+      const mapped = mapDocumentRow(row);
+      delete mapped.rawText;
+      return mapped;
+    });
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
+  }
+
+  async getAuthorizedDocumentStats(scope: AuthorizationScope): Promise<AuthorizedDocumentStats> {
+    if (!hasAnyScopeAccess(scope)) {
+      return { totalDocuments: 0, indexedChunks: 0, failedDocuments: 0, byKnowledgeBase: {} };
+    }
+    const res = await this.runQuery<{
+      knowledge_base_id: string;
+      document_count: number;
+      chunk_count: number;
+      failed_documents: number;
+    }>(
+      `SELECT d.knowledge_base_id,
+              COUNT(*)::int AS document_count,
+              COALESCE(SUM(CASE WHEN d.processing_status = 'Indexed' THEN d.chunk_count ELSE 0 END), 0)::int AS chunk_count,
+              COUNT(*) FILTER (WHERE d.processing_status = 'Failed')::int AS failed_documents
+         FROM documents d
+         INNER JOIN knowledge_bases kb
+           ON kb.id = d.knowledge_base_id
+          AND kb.is_demo_data = FALSE
+        WHERE d.is_demo_data = FALSE
+          AND d.classification = ANY($1::text[])
+          AND kb.classification = ANY($1::text[])
+          AND ($2::boolean = TRUE OR (d.department = ANY($3::text[]) AND kb.department = ANY($3::text[])))
+        GROUP BY d.knowledge_base_id`,
+      [scope.allowedClassifications, scope.isUnrestrictedDeptRole, scope.allowedDepartments],
+    );
+
+    let totalDocuments = 0;
+    let indexedChunks = 0;
+    let failedDocuments = 0;
+    const byKnowledgeBase: Record<string, { documentCount: number; chunkCount: number }> = {};
+
+    for (const row of res.rows) {
+      const docCount = Number(row.document_count ?? 0);
+      const chunkCount = Number(row.chunk_count ?? 0);
+      const failedCount = Number(row.failed_documents ?? 0);
+      totalDocuments += docCount;
+      indexedChunks += chunkCount;
+      failedDocuments += failedCount;
+      byKnowledgeBase[String(row.knowledge_base_id)] = {
+        documentCount: docCount,
+        chunkCount,
+      };
+    }
+
+    return { totalDocuments, indexedChunks, failedDocuments, byKnowledgeBase };
+  }
+
+  async listDocumentsByKnowledgeBaseId(kbId: string): Promise<Omit<DocumentRecord, 'rawText'>[]> {
+    const res = await this.runQuery(
+      `SELECT ${DOCUMENT_SUMMARY_COLUMNS}
+         FROM documents d
+        WHERE d.knowledge_base_id = $1 AND d.is_demo_data = FALSE
+        ORDER BY d.updated_at DESC, d.id DESC`,
+      [kbId],
+    );
+    return res.rows.map((row) => {
+      const mapped = mapDocumentRow(row);
+      delete mapped.rawText;
+      return mapped;
+    });
+  }
+
+  async getAuthorizationMapsByDocumentIds(docIds: readonly string[]): Promise<AuthorizationMaps> {
+    const uniqueIds = Array.from(new Set(docIds.map((id) => id.trim()).filter(Boolean)));
+    const docMap = new Map<string, DocumentRecord>();
+    const kbMap = new Map<string, KnowledgeBase>();
+    if (uniqueIds.length === 0) {
+      return { kbMap, docMap };
+    }
+
+    const docRes = await this.runQuery(
+      `SELECT ${DOCUMENT_SUMMARY_COLUMNS}
+         FROM documents d
+        WHERE d.is_demo_data = FALSE
+          AND d.id = ANY($1::text[])`,
+      [uniqueIds],
+    );
+    const kbIds = new Set<string>();
+    for (const row of docRes.rows) {
+      const mapped = mapDocumentRow(row);
+      delete mapped.rawText;
+      docMap.set(mapped.id, mapped);
+      kbIds.add(mapped.knowledgeBaseId);
+    }
+
+    if (kbIds.size > 0) {
+      const kbRes = await this.runQuery(
+        `SELECT kb.*
+           FROM knowledge_bases kb
+          WHERE kb.is_demo_data = FALSE
+            AND kb.id = ANY($1::text[])`,
+        [Array.from(kbIds)],
+      );
+      for (const row of kbRes.rows) {
+        const kb = mapKbRow(row);
+        kbMap.set(kb.id, kb);
+      }
+    }
+
+    return { kbMap, docMap };
   }
 
   async getDocumentById(id: string): Promise<DocumentRecord | null> {
@@ -1339,9 +1572,91 @@ export class PostgresRepository implements KnowledgeRepository {
 
   async listConversations(): Promise<Conversation[]> {
     const res = await this.runQuery(
-      'SELECT * FROM conversations WHERE is_demo_data = FALSE ORDER BY updated_at DESC',
+      'SELECT * FROM conversations WHERE is_demo_data = FALSE ORDER BY updated_at DESC, id DESC',
     );
     return this.hydrateConversations(res.rows);
+  }
+
+  async listAuthorizedConversationsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<ConversationSummaryWithRefs>> {
+    const { limit, offset } = clampPagination(pagination);
+    const authParams = [scope.isAdmin, scope.userId];
+    const countRes = await this.runQuery<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+         FROM conversations c
+        WHERE c.is_demo_data = FALSE
+          AND ($1::boolean = TRUE OR (c.owner_id IS NOT NULL AND c.owner_id = $2))`,
+      authParams,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+    if (total === 0) {
+      return { items: [], total: 0, limit, offset, hasMore: false };
+    }
+
+    const pageRes = await this.runQuery(
+      `SELECT c.id, c.title, c.owner_id, c.knowledge_base_id, c.department_filter,
+              c.model, c.is_demo_data, c.created_at, c.updated_at,
+              (SELECT COUNT(*)::int FROM messages m WHERE m.conversation_id = c.id) AS message_count
+         FROM conversations c
+        WHERE c.is_demo_data = FALSE
+          AND ($1::boolean = TRUE OR (c.owner_id IS NOT NULL AND c.owner_id = $2))
+        ORDER BY c.updated_at DESC, c.id DESC
+        LIMIT $3 OFFSET $4`,
+      [scope.isAdmin, scope.userId, limit, offset],
+    );
+
+    const convIds = pageRes.rows.map((r) => String(r.id));
+    const refsByConv = new Map<string, { referencedDocumentIds: string[]; hasInvalidCitationDocId: boolean }>();
+    if (convIds.length > 0) {
+      // INNER JOIN citations ensures messages without any citation are never flagged as revoked.
+      const refRes = await this.runQuery<{
+        conversation_id: string;
+        referenced_document_ids: string[] | null;
+        has_invalid_citation_doc_id: boolean | null;
+      }>(
+        `SELECT m.conversation_id,
+                ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(ci.document_id, '')), NULL) AS referenced_document_ids,
+                BOOL_OR(ci.document_id IS NULL OR ci.document_id = '') AS has_invalid_citation_doc_id
+           FROM messages m
+           INNER JOIN citations ci ON ci.message_id = m.id
+          WHERE m.conversation_id = ANY($1::text[])
+          GROUP BY m.conversation_id`,
+        [convIds],
+      );
+      for (const rr of refRes.rows) {
+        refsByConv.set(String(rr.conversation_id), {
+          referencedDocumentIds: Array.isArray(rr.referenced_document_ids)
+            ? rr.referenced_document_ids.map(String)
+            : [],
+          hasInvalidCitationDocId: Boolean(rr.has_invalid_citation_doc_id),
+        });
+      }
+    }
+
+    const items: ConversationSummaryWithRefs[] = pageRes.rows.map((r) => {
+      const id = String(r.id);
+      const refInfo = refsByConv.get(id) ?? { referencedDocumentIds: [], hasInvalidCitationDocId: false };
+      return {
+        summary: {
+          id,
+          title: String(r.title),
+          ownerId: r.owner_id ? String(r.owner_id) : '',
+          knowledgeBaseId: String(r.knowledge_base_id ?? 'all'),
+          departmentFilter: (r.department_filter ?? 'All') as Conversation['departmentFilter'],
+          model: String(r.model),
+          createdAt: new Date(r.created_at as string | Date).toISOString(),
+          updatedAt: new Date(r.updated_at as string | Date).toISOString(),
+          messageCount: Number(r.message_count ?? 0),
+          isDemoData: Boolean(r.is_demo_data),
+        },
+        referencedDocumentIds: refInfo.referencedDocumentIds,
+        hasInvalidCitationDocId: refInfo.hasInvalidCitationDocId,
+      };
+    });
+
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 
   async getConversationById(id: string): Promise<Conversation | null> {
@@ -1436,7 +1751,103 @@ export class PostgresRepository implements KnowledgeRepository {
   // ---------------------------------------------------------------------------
   async listAgentExecutions(): Promise<AgentExecution[]> {
     const res = await this.runQuery(
-      'SELECT * FROM agent_executions WHERE is_demo_data = FALSE ORDER BY started_at DESC',
+      'SELECT * FROM agent_executions WHERE is_demo_data = FALSE ORDER BY started_at DESC, id DESC',
+    );
+    return res.rows.map(mapAgentExecutionRow);
+  }
+
+  async listAuthorizedAgentExecutionsPage(
+    scope: AuthorizationScope,
+    pagination?: PaginationParams,
+  ): Promise<PagedResult<AgentExecutionSummaryWithRefs>> {
+    const { limit, offset } = clampPagination(pagination);
+    const countRes = await this.runQuery<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+         FROM agent_executions a
+        WHERE a.is_demo_data = FALSE
+          AND ($1::boolean = TRUE OR (a.owner_id IS NOT NULL AND a.owner_id = $2))`,
+      [scope.canSeeAllAgentRuns, scope.userId],
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+    if (total === 0) {
+      return { items: [], total: 0, limit, offset, hasMore: false };
+    }
+
+    const pageRes = await this.runQuery(
+      `SELECT a.id, a.agent_id, a.agent_name, a.owner_id, a.department, a.objective,
+              a.target_document_id, a.status, a.mode, a.is_simulated, a.started_at,
+              a.completed_at, a.duration_ms, a.steps_used, a.max_steps, a.failure_reason,
+              a.severity_estimate, a.is_demo_data,
+              CASE
+                WHEN a.pending_approval IS NULL THEN 'None'
+                WHEN COALESCE(a.approval_decision, a.pending_approval->>'decision') IS NOT NULL
+                  THEN COALESCE(a.approval_decision, a.pending_approval->>'decision')
+                ELSE 'Pending'
+              END AS pending_approval_status,
+              ARRAY(
+                SELECT DISTINCT COALESCE(NULLIF(elem->>'documentId', ''), '')
+                  FROM jsonb_array_elements(COALESCE(a.citations, '[]'::jsonb)) AS elem
+              ) AS referenced_document_ids
+         FROM agent_executions a
+        WHERE a.is_demo_data = FALSE
+          AND ($1::boolean = TRUE OR (a.owner_id IS NOT NULL AND a.owner_id = $2))
+        ORDER BY a.started_at DESC, a.id DESC
+        LIMIT $3 OFFSET $4`,
+      [scope.canSeeAllAgentRuns, scope.userId, limit, offset],
+    );
+
+    const items: AgentExecutionSummaryWithRefs[] = pageRes.rows.map((row) => ({
+      summary: {
+        id: String(row.id),
+        agentId: row.agent_id as AgentExecutionSummary['agentId'],
+        agentName: String(row.agent_name),
+        ownerId: row.owner_id ? String(row.owner_id) : '',
+        department: row.department ? (row.department as Department) : undefined,
+        objective: String(row.objective),
+        targetDocumentId: row.target_document_id ? String(row.target_document_id) : undefined,
+        status: row.status as AgentExecutionSummary['status'],
+        mode: row.mode as AgentExecutionSummary['mode'],
+        isSimulated: Boolean(row.is_simulated),
+        startedAt: new Date(row.started_at as string | Date).toISOString(),
+        completedAt: row.completed_at ? new Date(row.completed_at as string | Date).toISOString() : undefined,
+        durationMs: Number(row.duration_ms ?? 0),
+        stepsUsed: Number(row.steps_used ?? 0),
+        maxSteps: Number(row.max_steps ?? 8),
+        failureReason: row.failure_reason ? String(row.failure_reason) : undefined,
+        severityEstimate: row.severity_estimate ? (row.severity_estimate as AgentExecutionSummary['severityEstimate']) : undefined,
+        pendingApprovalStatus: (row.pending_approval_status ?? 'None') as AgentExecutionSummary['pendingApprovalStatus'],
+        isDemoData: Boolean(row.is_demo_data),
+      },
+      referencedDocumentIds: Array.isArray(row.referenced_document_ids)
+        ? (row.referenced_document_ids as unknown[]).map((v) => (v == null ? '' : String(v)))
+        : [],
+    }));
+
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
+  }
+
+  async countWaitingAgentApprovals(scope: AuthorizationScope): Promise<number> {
+    const res = await this.runQuery<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+         FROM agent_executions a
+        WHERE a.is_demo_data = FALSE
+          AND a.status = 'Waiting for approval'
+          AND ($1::boolean = TRUE OR (a.owner_id IS NOT NULL AND a.owner_id = $2))`,
+      [scope.canSeeAllAgentRuns, scope.userId],
+    );
+    return Number(res.rows[0]?.total ?? 0);
+  }
+
+  async listPendingAgentApprovals(limit = 100): Promise<AgentExecution[]> {
+    const safeLimit = clampPagination({ limit, offset: 0 }, 100, 500).limit;
+    const res = await this.runQuery(
+      `SELECT *
+         FROM agent_executions
+        WHERE is_demo_data = FALSE
+          AND pending_approval IS NOT NULL
+        ORDER BY started_at DESC, id DESC
+        LIMIT $1`,
+      [safeLimit],
     );
     return res.rows.map(mapAgentExecutionRow);
   }

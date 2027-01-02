@@ -23,6 +23,8 @@ import {
   SlidingWindowRateLimiter,
   sanitizeMetadataForLog,
   buildContentSecurityPolicy,
+  buildAuthorizationScope,
+  clampPagination,
 } from './security';
 import {
   applyApprovalDecision,
@@ -59,9 +61,13 @@ import {
   buildDemoRagSynthesis,
   isThaiSubjectDroppedFollowUp,
   reauthorizeConversation,
+  reauthorizeConversationSummary,
+  reauthorizeAgentExecution,
+  reauthorizeAgentExecutionSummary,
   reauthorizeMessage,
   REDACTED_EVIDENCE_MESSAGE,
 } from './conversation';
+import { DemoRepository } from '../services/repository';
 import {
   assertSupportedGenerationModel,
   assertCompatibleEmbeddingModel,
@@ -1690,4 +1696,376 @@ test('Phase 2 #8: parseOidcRoleMappingsJson and createOidcProviderFromEnv valida
     else process.env.OIDC_ROLE_MAPPINGS_JSON = prev;
   }
 });
+
+test('Phase 3 Part B: buildAuthorizationScope and clampPagination match security.ts rules', () => {
+  const roles: User['role'][] = [
+    'Platform Administrator',
+    'Security Auditor',
+    'Knowledge Manager',
+    'AI Operator',
+    'Department User',
+  ];
+
+  for (const role of roles) {
+    const user: User = {
+      id: `u-${role}`,
+      name: role,
+      email: `${role.toLowerCase().replace(/\s+/g, '.')}@apex.example`,
+      role,
+      department: 'Human Resources',
+      allowedDepartments: ['Human Resources'],
+      maxClassification: role === 'Department User' ? 'Internal' : 'Confidential',
+      isSimulatedIdentity: true,
+    };
+    const scope = buildAuthorizationScope(user);
+    assert.equal(scope.userId, user.id);
+    assert.equal(scope.role, role);
+    assert.equal(scope.isUnrestrictedDeptRole, role === 'Platform Administrator' || role === 'Security Auditor');
+    assert.equal(scope.isAdmin, role === 'Platform Administrator');
+    assert.equal(
+      scope.canSeeAllAgentRuns,
+      role === 'Platform Administrator' || role === 'Security Auditor' || role === 'AI Operator',
+    );
+    assert.deepEqual(scope.allowedDepartments, ['Human Resources']);
+    assert.deepEqual(
+      scope.allowedClassifications,
+      role === 'Department User' ? ['Public', 'Internal'] : ['Public', 'Internal', 'Confidential'],
+    );
+  }
+
+  assert.deepEqual(clampPagination(), { limit: 25, offset: 0 });
+  assert.deepEqual(clampPagination({ limit: 0, offset: -5 }), { limit: 1, offset: 0 });
+  assert.deepEqual(clampPagination({ limit: 999, offset: 12.9 }), { limit: 100, offset: 12 });
+  assert.deepEqual(clampPagination({ limit: Number.NaN, offset: Number.POSITIVE_INFINITY }), { limit: 25, offset: 0 });
+});
+
+test('Phase 3 Part B: reauthorizeConversationSummary and reauthorizeAgentExecutionSummary match detail helpers', () => {
+  const now = '2026-12-28T00:00:00.000Z';
+  const kbMap = new Map<string, KnowledgeBase>([
+    [
+      'kb-hr',
+      {
+        id: 'kb-hr',
+        name: 'HR KB',
+        description: '',
+        department: 'Human Resources',
+        classification: 'Internal',
+        owner: 'Admin',
+        documentCount: 1,
+        chunkCount: 1,
+        embeddingModel: LIVE_EMBEDDING_MODEL,
+        embeddingDimensions: 768,
+        vectorBackend: 'pgvector',
+        createdAt: now,
+        updatedAt: now,
+        isDemoData: false,
+      },
+    ],
+  ]);
+  const docMap = new Map<string, DocumentRecord>([
+    [
+      'doc-hr',
+      {
+        id: 'doc-hr',
+        knowledgeBaseId: 'kb-hr',
+        title: 'HR Doc',
+        description: '',
+        department: 'Human Resources',
+        category: 'Policy',
+        tags: [],
+        owner: 'admin@apex.example',
+        classification: 'Internal',
+        fileType: 'md',
+        fileName: 'hr.md',
+        fileSizeBytes: 50,
+        version: '1.0',
+        uploadTimestamp: now,
+        updatedAt: now,
+        processingStatus: 'Indexed',
+        processingProgress: 100,
+        chunkCount: 1,
+        sourceReference: 'HR-1',
+        contentPreview: 'ok',
+        pipeline: [],
+        isDemoData: false,
+      },
+    ],
+    [
+      'doc-orphan',
+      {
+        id: 'doc-orphan',
+        knowledgeBaseId: 'kb-missing',
+        title: 'Orphan Doc',
+        description: '',
+        department: 'Human Resources',
+        category: 'Policy',
+        tags: [],
+        owner: 'admin@apex.example',
+        classification: 'Internal',
+        fileType: 'md',
+        fileName: 'orphan.md',
+        fileSizeBytes: 50,
+        version: '1.0',
+        uploadTimestamp: now,
+        updatedAt: now,
+        processingStatus: 'Indexed',
+        processingProgress: 100,
+        chunkCount: 1,
+        sourceReference: 'ORPH-1',
+        contentPreview: 'ok',
+        pipeline: [],
+        isDemoData: false,
+      },
+    ],
+  ]);
+
+  const baseConvSummary = {
+    id: 'conv-1',
+    title: 'Original Title',
+    ownerId: deptUser.id,
+    knowledgeBaseId: 'kb-hr',
+    departmentFilter: 'All' as const,
+    model: 'gemini-helium',
+    createdAt: now,
+    updatedAt: now,
+    messageCount: 2,
+    isDemoData: false,
+  };
+
+  // Citation-less conversation MUST NOT be marked revoked
+  const noCit = reauthorizeConversationSummary(baseConvSummary, [], false, deptUser, kbMap, docMap);
+  assert.equal(noCit.hasRedactedEvidence, undefined);
+  assert.equal(noCit.title, 'Original Title');
+
+  // Empty/null citation docId MUST be marked revoked
+  const invalidCit = reauthorizeConversationSummary(baseConvSummary, [], true, deptUser, kbMap, docMap);
+  assert.equal(invalidCit.hasRedactedEvidence, true);
+  assert.equal(invalidCit.title, 'Original Title');
+
+  // Authorized doc stays unredacted
+  const okConv = reauthorizeConversationSummary(baseConvSummary, ['doc-hr'], false, deptUser, kbMap, docMap);
+  assert.equal(okConv.hasRedactedEvidence, undefined);
+
+  // Deleted doc marks revoked
+  const delConv = reauthorizeConversationSummary(baseConvSummary, ['doc-deleted'], false, deptUser, kbMap, docMap);
+  assert.equal(delConv.hasRedactedEvidence, true);
+
+  // Missing parent KB fails closed for conversation summary (matches reauthorizeMessage)
+  const orphanConv = reauthorizeConversationSummary(baseConvSummary, ['doc-orphan'], false, deptUser, kbMap, docMap);
+  assert.equal(orphanConv.hasRedactedEvidence, true);
+
+  // Agent execution summary preserves missing-KB fallback matching reauthorizeAgentExecution
+  const orphanAgent = makePendingAgentRun({
+    targetDocumentId: 'doc-orphan',
+    citations: [
+      {
+        id: 'cit-1',
+        chunkId: 'chk-1',
+        documentId: 'doc-orphan',
+        documentTitle: 'Orphan Doc',
+        department: 'Human Resources',
+        sourceReference: 'ORPH-1',
+        snippet: 'Allowed via doc-level fallback',
+        score: 0.9,
+        scoreMethod: 'hybrid-demo-tfidf-hash',
+      },
+    ],
+    finalOutput: 'Visible because parent KB is missing fallback',
+    isDemoData: false,
+  });
+  const detailReauth = reauthorizeAgentExecution(orphanAgent, deptUser, kbMap, docMap);
+  assert.equal(detailReauth.finalOutput, 'Visible because parent KB is missing fallback');
+
+  const summaryReauth = reauthorizeAgentExecutionSummary(
+    {
+      id: orphanAgent.id,
+      agentId: orphanAgent.agentId,
+      agentName: orphanAgent.agentName,
+      ownerId: orphanAgent.ownerId,
+      department: orphanAgent.department,
+      objective: orphanAgent.objective,
+      status: orphanAgent.status,
+      mode: orphanAgent.mode,
+      isSimulated: orphanAgent.isSimulated,
+      startedAt: orphanAgent.startedAt,
+      durationMs: orphanAgent.durationMs,
+      stepsUsed: orphanAgent.stepsUsed,
+      maxSteps: orphanAgent.maxSteps,
+      targetDocumentId: orphanAgent.targetDocumentId,
+      isDemoData: false,
+    },
+    ['doc-orphan'],
+    deptUser,
+    kbMap,
+    docMap,
+  );
+  assert.equal(summaryReauth.hasRedactedEvidence, undefined);
+  assert.equal(summaryReauth.objective, orphanAgent.objective);
+
+  // Deleted doc triggers hasRedactedEvidence on agent summary
+  const delAgentSummary = reauthorizeAgentExecutionSummary(summaryReauth, ['doc-deleted'], deptUser, kbMap, docMap);
+  assert.equal(delAgentSummary.hasRedactedEvidence, true);
+  assert.equal(delAgentSummary.objective, orphanAgent.objective);
+});
+
+test('Phase 3 Part B: DemoRepository scoped methods match pure security.ts helpers across all 5 roles', async () => {
+  const repo = new DemoRepository({ seed: false });
+  const now = '2026-12-28T10:00:00.000Z';
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-hr-int',
+    name: 'HR Internal',
+    description: '',
+    department: 'Human Resources',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+  await repo.saveKnowledgeBase({
+    id: 'kb-hr-conf',
+    name: 'HR Confidential',
+    description: '',
+    department: 'Human Resources',
+    classification: 'Confidential',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+  await repo.saveKnowledgeBase({
+    id: 'kb-sec-rest',
+    name: 'Sec Restricted',
+    description: '',
+    department: 'Cybersecurity',
+    classification: 'Restricted',
+    owner: 'Admin',
+    documentCount: 0,
+    chunkCount: 0,
+    embeddingModel: LIVE_EMBEDDING_MODEL,
+    embeddingDimensions: 768,
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+
+  const makeDoc = (id: string, kbId: string, dept: DocumentRecord['department'], cls: DocumentRecord['classification']): DocumentRecord => ({
+    id,
+    knowledgeBaseId: kbId,
+    title: id,
+    description: '',
+    department: dept,
+    category: 'Policy',
+    tags: [],
+    owner: 'admin@apex.example',
+    classification: cls,
+    fileType: 'md',
+    fileName: `${id}.md`,
+    fileSizeBytes: 50,
+    version: '1.0',
+    uploadTimestamp: now,
+    updatedAt: now,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 3,
+    sourceReference: id,
+    contentPreview: 'preview',
+    rawText: 'RAW_TEXT_SHOULD_BE_STRIPPED',
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  await repo.saveDocument(makeDoc('d-hr-int', 'kb-hr-int', 'Human Resources', 'Internal'));
+  // Internal doc inside Confidential KB -> blocked for Internal-max users
+  await repo.saveDocument(makeDoc('d-hr-int-in-conf', 'kb-hr-conf', 'Human Resources', 'Internal'));
+  await repo.saveDocument(makeDoc('d-sec-rest', 'kb-sec-rest', 'Cybersecurity', 'Restricted'));
+  // Orphaned doc without parent KB -> fail-closed
+  await repo.saveDocument(makeDoc('d-orphan', 'kb-does-not-exist', 'Human Resources', 'Public'));
+
+  // Conversations & agent executions including ownerId=undefined
+  await repo.saveConversation({
+    id: 'c-dept',
+    title: 'Dept Conv',
+    ownerId: deptUser.id,
+    knowledgeBaseId: 'kb-hr-int',
+    departmentFilter: 'All',
+    model: 'gemini-helium',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    isDemoData: false,
+  });
+  await repo.saveConversation({
+    id: 'c-null-owner',
+    title: 'Orphan Owner Conv',
+    ownerId: '',
+    knowledgeBaseId: 'kb-hr-int',
+    departmentFilter: 'All',
+    model: 'gemini-helium',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    isDemoData: false,
+  });
+
+  await repo.saveAgentExecution(makePendingAgentRun({ id: 'a-dept', ownerId: deptUser.id, isDemoData: false }));
+  await repo.saveAgentExecution(makePendingAgentRun({ id: 'a-null-owner', ownerId: undefined, isDemoData: false }));
+
+  const users: User[] = [
+    adminUser,
+    { ...deptUser, id: 'u-aud', role: 'Security Auditor', maxClassification: 'Restricted', allowedDepartments: [] },
+    { ...deptUser, id: 'u-km', role: 'Knowledge Manager', maxClassification: 'Confidential', allowedDepartments: ['Human Resources'] },
+    { ...deptUser, id: 'u-op', role: 'AI Operator', maxClassification: 'Internal', allowedDepartments: ['Human Resources'] },
+    deptUser,
+  ];
+
+  const allKbs = await repo.listKnowledgeBases();
+  const kbMap = new Map(allKbs.map((k) => [k.id, k]));
+  const allDocs = await repo.listDocuments();
+  const allConvs = await repo.listConversations();
+  const allRuns = await repo.listAgentExecutions();
+
+  for (const user of users) {
+    const scope = buildAuthorizationScope(user);
+
+    const expectedDocIds = allDocs
+      .filter((d) => {
+        const kb = kbMap.get(d.knowledgeBaseId);
+        return kb ? isAuthorizedForKbAndDocument(user, kb, d) : false;
+      })
+      .map((d) => d.id)
+      .sort();
+    const gotDocs = await repo.listAuthorizedDocumentsPage(scope, {}, { limit: 100, offset: 0 });
+    assert.deepEqual(gotDocs.items.map((d) => d.id).sort(), expectedDocIds, `Doc mismatch for ${user.role}`);
+    assert.equal(gotDocs.items.every((d) => !('rawText' in d)), true, 'rawText must never be returned');
+
+    const stats = await repo.getAuthorizedDocumentStats(scope);
+    assert.equal(stats.totalDocuments, expectedDocIds.length);
+    assert.equal(stats.indexedChunks, expectedDocIds.length * 3);
+
+    const expectedConvIds = allConvs.filter((c) => canAccessConversation(user, c)).map((c) => c.id).sort();
+    const gotConvs = await repo.listAuthorizedConversationsPage(scope, { limit: 100, offset: 0 });
+    assert.deepEqual(gotConvs.items.map((c) => c.summary.id).sort(), expectedConvIds, `Conv mismatch for ${user.role}`);
+
+    const expectedRunIds = allRuns
+      .filter((r) => user.role === 'Platform Administrator' || user.role === 'Security Auditor' || user.role === 'AI Operator' || (r.ownerId && r.ownerId === user.id))
+      .map((r) => r.id)
+      .sort();
+    const gotRuns = await repo.listAuthorizedAgentExecutionsPage(scope, { limit: 100, offset: 0 });
+    assert.deepEqual(gotRuns.items.map((r) => r.summary.id).sort(), expectedRunIds, `Agent mismatch for ${user.role}`);
+  }
+});
+
 

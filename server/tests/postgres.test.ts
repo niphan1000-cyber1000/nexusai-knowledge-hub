@@ -1095,3 +1095,165 @@ test('[MOCKED PG] PostgresRepository persists encrypted single-use OAuth pending
   );
   assert.equal(replay, null);
 });
+
+test('[MOCKED PG] Phase 3 Part B SQL contracts omit raw_text/evidence_redacted/heavy agent columns, enforce INNER JOINs, and sort deterministically', async () => {
+  const { buildAuthorizationScope } = await import('../core/security');
+  const pool = new MockPool((sql) => {
+    if (sql.includes("status = 'Waiting for approval'") && sql.includes('COUNT(*)::int AS total')) {
+      return { rows: [{ total: 2 }], rowCount: 1 };
+    }
+    if (sql.includes('COUNT(*)::int AS total')) return { rows: [{ total: 1 }], rowCount: 1 };
+    if (sql.includes('GROUP BY d.knowledge_base_id')) {
+      return {
+        rows: [{ knowledge_base_id: 'kb-hr', document_count: 3, chunk_count: 12, failed_documents: 1 }],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('FROM knowledge_bases kb') && sql.includes('LEFT JOIN documents d')) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('INNER JOIN citations ci')) {
+      return {
+        rows: [{ conversation_id: 'c-1', referenced_document_ids: ['doc-1'], has_invalid_citation_doc_id: true }],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('FROM conversations c')) {
+      return {
+        rows: [
+          {
+            id: 'c-1',
+            title: 'Conv 1',
+            owner_id: hrUser.id,
+            knowledge_base_id: 'kb-hr',
+            department_filter: 'All',
+            model: 'gemini-helium',
+            created_at: '2026-12-28T00:00:00.000Z',
+            updated_at: '2026-12-28T00:00:00.000Z',
+            is_demo_data: false,
+            message_count: 2,
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('FROM agent_executions a')) {
+      return {
+        rows: [
+          {
+            id: 'run-1',
+            agent_id: 'it-support',
+            agent_name: 'Agent',
+            owner_id: hrUser.id,
+            department: 'Human Resources',
+            objective: 'Obj',
+            status: 'Waiting for approval',
+            mode: 'LIVE',
+            is_simulated: false,
+            started_at: '2026-12-28T00:00:00.000Z',
+            completed_at: null,
+            duration_ms: 10,
+            steps_used: 1,
+            max_steps: 5,
+            target_document_id: 'doc-1',
+            pending_approval_status: 'Pending',
+            referenced_document_ids: ['doc-1'],
+            is_demo_data: false,
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('FROM documents d')) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM documents WHERE')) return { rows: [], rowCount: 0 };
+    if (sql.includes('SELECT COUNT(*)::int AS cnt')) return { rows: [{ cnt: 2 }], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  });
+
+  const repo = new PostgresRepository({ pool, expectedEmbeddingDimensions: 4 });
+  const scope = buildAuthorizationScope(hrUser);
+
+  // 1. Empty docIds short-circuits with zero DB queries
+  const beforeEmpty = pool.queries.length;
+  const emptyMaps = await repo.getAuthorizationMapsByDocumentIds([]);
+  assert.equal(pool.queries.length, beforeEmpty);
+  assert.equal(emptyMaps.docMap.size, 0);
+  assert.equal(emptyMaps.kbMap.size, 0);
+
+  // 2. Non-empty docIds omits raw_text and uses parameterized ANY($1::text[])
+  await repo.getAuthorizationMapsByDocumentIds(['doc-1', 'doc-1', 'doc-2']);
+  const docMapQuery = pool.queries[pool.queries.length - 1];
+  assert.equal(/\braw_text\b/i.test(docMapQuery.text), false);
+  assert.match(docMapQuery.text, /ANY\(\$1::text\[\]\)/);
+  assert.deepEqual(docMapQuery.values[0], ['doc-1', 'doc-2']);
+
+  // 3. Knowledge bases LEFT JOIN keeps auth predicates in ON clause and sorts deterministically
+  await repo.listAuthorizedKnowledgeBases(scope);
+  const kbQuery = pool.queries[pool.queries.length - 1];
+  assert.match(kbQuery.text, /LEFT JOIN documents d/i);
+  assert.match(kbQuery.text, /ORDER BY kb\.updated_at DESC, kb\.id DESC/i);
+  assert.equal(/\braw_text\b/i.test(kbQuery.text), false);
+
+  // 4. Documents page uses INNER JOIN knowledge_bases (fail-closed), no raw_text, deterministic ORDER BY, ESCAPE '\'
+  await repo.listAuthorizedDocumentsPage(scope, { q: '100%_test', classification: 'Internal' }, { limit: 10, offset: 20 });
+  const docQueries = pool.queries.slice(-2);
+  for (const q of docQueries) {
+    assert.match(q.text, /INNER JOIN knowledge_bases kb/i);
+    assert.equal(/\braw_text\b/i.test(q.text), false);
+    assert.match(q.text, /ESCAPE '\\'/);
+  }
+  const docDataQuery = docQueries.find((q) => q.text.includes('ORDER BY'));
+  assert.ok(docDataQuery);
+  assert.match(docDataQuery.text, /ORDER BY d\.updated_at DESC, d\.id DESC/i);
+  assert.match(docDataQuery.text, /LIMIT \$\d+ OFFSET \$\d+/i);
+
+  // 5. Document stats uses INNER JOIN knowledge_bases and GROUP BY
+  const stats = await repo.getAuthorizedDocumentStats(scope);
+  assert.equal(stats.totalDocuments, 3);
+  assert.equal(stats.indexedChunks, 12);
+  assert.equal(stats.failedDocuments, 1);
+  assert.deepEqual(stats.byKnowledgeBase['kb-hr'], { documentCount: 3, chunkCount: 12 });
+  const statsQuery = pool.queries[pool.queries.length - 1];
+  assert.match(statsQuery.text, /INNER JOIN knowledge_bases kb/i);
+  assert.equal(/\braw_text\b/i.test(statsQuery.text), false);
+
+  // 6. Conversations page uses INNER JOIN citations (never LEFT JOIN), no evidence_redacted, deterministic ORDER BY
+  const convPage = await repo.listAuthorizedConversationsPage(scope, { limit: 5, offset: 0 });
+  assert.equal(convPage.items.length, 1);
+  assert.equal(convPage.items[0].hasInvalidCitationDocId, true);
+  assert.deepEqual(convPage.items[0].referencedDocumentIds, ['doc-1']);
+  const convQueries = pool.queries.slice(-3);
+  assert.ok(convQueries.some((q) => /ORDER BY c\.updated_at DESC, c\.id DESC/i.test(q.text)));
+  const citQuery = convQueries.find((q) => q.text.includes('citations ci'));
+  assert.ok(citQuery);
+  assert.match(citQuery.text, /INNER JOIN citations ci/i);
+  assert.equal(/LEFT JOIN citations/i.test(citQuery.text), false);
+  assert.equal(/evidence_redacted/i.test(citQuery.text), false);
+
+  // 7. Agent executions summary omits steps, final_output, full citations & pending_approval body
+  const agentPage = await repo.listAuthorizedAgentExecutionsPage(scope, { limit: 4, offset: 0 });
+  assert.equal(agentPage.items.length, 1);
+  assert.deepEqual(agentPage.items[0].referencedDocumentIds, ['doc-1']);
+  const agentDataQuery = pool.queries.slice(-2).find((q) => q.text.includes('ORDER BY'));
+  assert.ok(agentDataQuery);
+  assert.match(agentDataQuery.text, /ORDER BY a\.started_at DESC, a\.id DESC/i);
+  const selectClause = agentDataQuery.text.split(/FROM agent_executions/i)[0];
+  const topLevelSelect = selectClause
+    .replace(/ARRAY\([\s\S]*?\)\s*AS\s+referenced_document_ids/i, '')
+    .replace(/CASE[\s\S]*?END\s*AS\s+pending_approval_status/i, '');
+  assert.equal(/\ba\.steps\b/i.test(selectClause), false);
+  assert.equal(/\ba\.final_output\b/i.test(selectClause), false);
+  assert.equal(/\ba\.citations\b/i.test(topLevelSelect), false);
+  assert.equal(/\ba\.pending_approval\b/i.test(topLevelSelect), false);
+  assert.match(selectClause, /referenced_document_ids/i);
+  assert.match(selectClause, /pending_approval_status/i);
+
+  // 8. Approval count and listPendingAgentApprovals
+  const waitingCount = await repo.countWaitingAgentApprovals(scope);
+  assert.equal(waitingCount, 2);
+  await repo.listPendingAgentApprovals(100);
+  const pendingQuery = pool.queries[pool.queries.length - 1];
+  assert.match(pendingQuery.text, /pending_approval IS NOT NULL/i);
+  assert.match(pendingQuery.text, /LIMIT \$1/i);
+});
+
