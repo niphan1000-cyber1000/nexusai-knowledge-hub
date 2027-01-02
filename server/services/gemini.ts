@@ -22,7 +22,6 @@ export const SUPPORTED_GEMINI_GENERATION_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-4-neon',
-  'gemini-4-argon',
   'gemini-4-carbon',
 ] as const;
 
@@ -41,10 +40,19 @@ const DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS = [
   /^gemini-pro$/i,
   /^gemini-pro-vision$/i,
   /^gemini-2\.0(?:$|-)/i,
+  /^gemini-4-argon(?:$|-)/i,
   /^gemini-pending$/i,
   /^gemini-test(?:$|-)/i,
   /^custom-gemini/i,
 ] as const;
+
+export function getDeprecatedGeminiModelGuidance(model: string): string | null {
+  const clean = normalizeGeminiModelId(model);
+  if (/^gemini-4-argon(?:$|-)/i.test(clean)) {
+    return `Model "${clean}" was deprecated on 2026-12-15 (routed to gemini-4-carbon). Switch to gemini-4-carbon or gemini-4-neon in Settings (aiModel.defaultModel) or GEMINI_DEFAULT_MODEL/GEMINI_ALLOWED_MODELS.`;
+  }
+  return null;
+}
 
 export function normalizeGeminiModelId(model: string): string {
   return (model ?? '').trim().replace(/^models\//i, '');
@@ -131,6 +139,10 @@ function makeGeminiError(message: string, code: string, status: number): Error &
 
 export function assertSupportedGenerationModel(model: string, allowedOverride?: string[]): string {
   const clean = normalizeGeminiModelId(model);
+  const deprecatedGuidance = getDeprecatedGeminiModelGuidance(clean);
+  if (deprecatedGuidance) {
+    throw makeGeminiError(deprecatedGuidance, 'UNSUPPORTED_MODEL', 400);
+  }
   const allowed = (allowedOverride?.length ? allowedOverride : getAllowedGeminiModels())
     .map((m) => normalizeGeminiModelId(m))
     .filter((m) => isKnownSupportedGeminiGenerationModel(m));

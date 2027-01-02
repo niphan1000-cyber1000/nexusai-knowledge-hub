@@ -9,6 +9,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_EMBEDDING_MODEL,
   getConfiguredEmbeddingDimensions,
+  getDeprecatedGeminiModelGuidance,
   isGeminiConfigured,
   isKnownSupportedGeminiEmbeddingModel,
   isKnownSupportedGeminiGenerationModel,
@@ -314,16 +315,23 @@ export function validateConfiguredGeminiModels(
 ): { valid: boolean; issues: string[] } {
   const issues: string[] = [];
   if (!isKnownSupportedGeminiGenerationModel(config.geminiDefaultModel)) {
+    const deprecatedGuidance = getDeprecatedGeminiModelGuidance(config.geminiDefaultModel);
     issues.push(
-      `Invalid or deprecated GEMINI_DEFAULT_MODEL "${config.geminiDefaultModel}". Use an active Gemini generation model ID and confirm live availability with "npm run smoke:gemini".`,
+      deprecatedGuidance ??
+        `Invalid or deprecated GEMINI_DEFAULT_MODEL "${config.geminiDefaultModel}". Use an active Gemini generation model ID and confirm live availability with "npm run smoke:gemini".`,
     );
   }
   const invalidAllowed = config.geminiAllowedModels.filter(
     (m) => !isKnownSupportedGeminiGenerationModel(m),
   );
   if (invalidAllowed.length > 0) {
+    const deprecatedHints = invalidAllowed
+      .map((m) => getDeprecatedGeminiModelGuidance(m))
+      .filter((msg): msg is string => Boolean(msg));
     issues.push(
-      `Invalid or deprecated GEMINI_ALLOWED_MODELS entries (${invalidAllowed.join(', ')}). Confirm active model IDs via "npm run smoke:gemini".`,
+      deprecatedHints.length > 0
+        ? deprecatedHints.join(' ')
+        : `Invalid or deprecated GEMINI_ALLOWED_MODELS entries (${invalidAllowed.join(', ')}). Confirm active model IDs via "npm run smoke:gemini".`,
     );
   }
   if (!isKnownSupportedGeminiEmbeddingModel(config.geminiEmbeddingModel)) {

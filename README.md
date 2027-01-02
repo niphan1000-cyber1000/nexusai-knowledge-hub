@@ -23,7 +23,7 @@ npm install
 npm test          # Unit, mocked PG, conditional live PG, and HTTP integration tests
 npm run test:e2e  # Browser E2E suite (requires playwright package)
 npm run lint      # TypeScript check
-npm run build     # Build Vite frontend + dist-server bundle
+npm run build     # Build Vite frontend + server.js bundle
 npm run dev       # Start dev server on http://localhost:3000
 ```
 

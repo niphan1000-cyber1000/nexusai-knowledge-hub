@@ -5860,3 +5860,255 @@ test('Regression: /auth/callback handles database state consumption failure grac
   }
 });
 
+test('Regression: deprecated gemini-4-argon in application_settings returns actionable error without silent fallback and can be updated by admin', async () => {
+  const repo = new DemoRepository({ seed: true, initialMode: 'LIVE' });
+  const now = new Date().toISOString();
+  const adminUser: User = {
+    id: 'user-argon-admin',
+    name: 'Argon Test Admin',
+    email: 'argon-admin@apex.example',
+    role: 'Platform Administrator',
+    department: 'Engineering',
+    allowedDepartments: ['Engineering'],
+    maxClassification: 'Restricted',
+    isSimulatedIdentity: false,
+  };
+
+  await repo.saveKnowledgeBase({
+    id: 'kb-argon-eng',
+    name: 'Argon Test Engineering KB',
+    description: 'KB for deprecated model regression test',
+    department: 'Engineering',
+    classification: 'Internal',
+    owner: 'Admin',
+    documentCount: 1,
+    chunkCount: 1,
+    embeddingModel: 'gemini-embedding-2',
+    vectorBackend: 'pgvector',
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+
+  await repo.saveDocument({
+    id: 'doc-argon-1',
+    knowledgeBaseId: 'kb-argon-eng',
+    title: 'Argon Regression Runbook',
+    description: 'Test doc',
+    department: 'Engineering',
+    category: 'Runbook',
+    tags: ['test'],
+    owner: 'Admin',
+    classification: 'Internal',
+    fileType: 'md',
+    fileName: 'argon-runbook.md',
+    fileSizeBytes: 64,
+    version: 'v1.0',
+    uploadTimestamp: now,
+    updatedAt: now,
+    processingStatus: 'Indexed',
+    processingProgress: 100,
+    chunkCount: 1,
+    sourceReference: 'eng/argon-runbook.md',
+    contentPreview: 'Restart service safely.',
+    rawText: 'Restart service safely.',
+    pipeline: [],
+    isDemoData: false,
+  });
+
+  await repo.replaceDocumentChunks('doc-argon-1', [
+    {
+      id: 'chunk-argon-1',
+      documentId: 'doc-argon-1',
+      knowledgeBaseId: 'kb-argon-eng',
+      documentTitle: 'Argon Regression Runbook',
+      department: 'Engineering',
+      classification: 'Internal',
+      fileType: 'md',
+      sourceReference: 'eng/argon-runbook.md',
+      section: 'General',
+      pageNumber: 1,
+      chunkIndex: 0,
+      text: 'Restart service safely.',
+      tokenEstimate: 6,
+      embedding: [1, ...new Array<number>(767).fill(0)],
+      embeddingSource: 'gemini-embedding-2',
+      embeddingModel: 'gemini-embedding-2',
+      embeddingDimensions: 768,
+      updatedAt: now,
+      isDemoData: false,
+    },
+  ]);
+
+  const evalDs = await repo.saveEvaluationDataset({
+    id: 'eval-ds-argon',
+    name: 'Argon Eval Dataset',
+    description: 'Dataset for deprecated model check',
+    knowledgeBaseId: 'kb-argon-eng',
+    testCases: [
+      {
+        id: 'tc-argon-1',
+        question: 'How to restart service safely?',
+        expectedAnswer: 'Restart service safely.',
+        expectedSourceTitles: ['Argon Regression Runbook'],
+        department: 'Engineering',
+        category: 'Runbook',
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+    isDemoData: false,
+  });
+
+  const existingSettings = await repo.getSettings();
+  await repo.updateSettings({
+    aiModel: {
+      ...existingSettings.aiModel,
+      defaultModel: 'gemini-4-argon',
+    },
+  });
+
+  let generateCalls = 0;
+  const srv = await startTestServer({
+    config: {
+      mode: 'LIVE',
+      nodeEnv: 'production',
+      appUrl: 'https://hub.apex.example',
+      databaseUrl: '',
+      geminiDefaultModel: 'gemini-helium',
+      geminiAllowedModels: ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite'],
+    },
+    liveAuthProvider: new StubLiveAuthProvider({ 'tok-argon-admin': adminUser }),
+    repository: repo,
+    isGeminiAvailable: () => true,
+    embedTexts: async () => [[1, ...new Array<number>(767).fill(0)]],
+    generateResponse: async (params) => {
+      generateCalls += 1;
+      return {
+        text: `Generated with ${params.model}`,
+        model: params.model,
+        inputTokens: 12,
+        outputTokens: 6,
+        latencyMs: 5,
+      };
+    },
+  });
+
+  try {
+    // 1. GET /api/settings still succeeds and faithfully exposes gemini-4-argon so admin can fix it.
+    const getSettingsRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      headers: { Authorization: 'Bearer tok-argon-admin' },
+    });
+    assert.equal(getSettingsRes.status, 200);
+    const getSettingsBody = await getSettingsRes.json();
+    assert.equal(getSettingsBody.settings.aiModel.defaultModel, 'gemini-4-argon');
+
+    // 2. POST /api/chat/query rejects loudly with deprecation guidance (no silent model switch).
+    const chatRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({ query: 'How to restart service safely?' }),
+    });
+    assert.equal(chatRes.status, 400);
+    const chatBody = await chatRes.json();
+    assert.equal(chatBody.error?.code, 'UNSUPPORTED_MODEL');
+    assert.match(chatBody.error?.message ?? '', /gemini-4-carbon/);
+    assert.match(chatBody.error?.message ?? '', /gemini-4-neon/);
+    assert.match(chatBody.error?.message ?? '', /Settings/);
+    assert.equal(generateCalls, 0);
+
+    // 3. POST /api/evaluations/run rejects loudly with the same guidance.
+    const evalRes = await fetch(`${srv.baseUrl}/api/evaluations/run`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({ datasetId: evalDs.id }),
+    });
+    assert.equal(evalRes.status, 400);
+    const evalBody = await evalRes.json();
+    assert.equal(evalBody.error?.code, 'UNSUPPORTED_MODEL');
+    assert.match(evalBody.error?.message ?? '', /gemini-4-carbon/);
+    assert.match(evalBody.error?.message ?? '', /gemini-4-neon/);
+    assert.equal(generateCalls, 0);
+
+    // 4. POST /api/agents/run fails with persisted actionable failureReason (not truncated).
+    const agentRes = await fetch(`${srv.baseUrl}/api/agents/run`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({
+        agentId: 'it-support',
+        objective: 'Check service restart procedure',
+        targetDocumentId: 'doc-argon-1',
+        departmentFilter: 'Engineering',
+      }),
+    });
+    assert.equal(agentRes.status, 201);
+    const agentBody = await agentRes.json();
+    assert.equal(agentBody.execution.status, 'Failed');
+    assert.match(agentBody.execution.failureReason ?? '', /gemini-4-argon/);
+    assert.match(agentBody.execution.failureReason ?? '', /gemini-4-carbon/);
+    assert.match(agentBody.execution.failureReason ?? '', /gemini-4-neon/);
+    assert.equal(generateCalls, 0);
+
+    // 5. PUT /api/settings rejects keeping gemini-4-argon.
+    const badPutRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({
+        aiModel: {
+          ...getSettingsBody.settings.aiModel,
+          defaultModel: 'gemini-4-argon',
+        },
+      }),
+    });
+    assert.equal(badPutRes.status, 400);
+    const badPutBody = await badPutRes.json();
+    assert.equal(badPutBody.error?.code, 'UNSUPPORTED_MODEL');
+    assert.match(badPutBody.error?.message ?? '', /gemini-4-carbon/);
+    assert.match(badPutBody.error?.message ?? '', /gemini-4-neon/);
+
+    // 6. Admin can switch defaultModel to gemini-4-neon and chat succeeds immediately.
+    const goodPutRes = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({
+        aiModel: {
+          ...getSettingsBody.settings.aiModel,
+          defaultModel: 'gemini-4-neon',
+        },
+      }),
+    });
+    assert.equal(goodPutRes.status, 200);
+    const goodPutBody = await goodPutRes.json();
+    assert.equal(goodPutBody.settings.aiModel.defaultModel, 'gemini-4-neon');
+
+    const okChatRes = await fetch(`${srv.baseUrl}/api/chat/query`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok-argon-admin',
+      },
+      body: JSON.stringify({ query: 'How to restart service safely?' }),
+    });
+    assert.equal(okChatRes.status, 200);
+    assert.ok(generateCalls >= 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+

@@ -113,10 +113,10 @@ export interface AuthorizationScope {
 #### ช่องว่างจริงที่พบในโค้ดปัจจุบัน (ต้องปิดใน Part B)
 | จุดที่พบ | ตำแหน่งไฟล์ | ปัญหาปัจจุบัน |
 | --- | --- | --- |
-| `GET /api/dashboard/overview` (`recentAgentExecutions`) | `server/app.ts:1327` | ส่ง `authorizedRuns.slice(0, 4)` โดย **ไม่เรียก `reauthorizeAgentExecution()`** (ข้อมูล `steps`, `citations`, `finalOutput`, `pendingApproval` จากเอกสารที่ถูกถอนสิทธิ์ยังหลุดออกได้) |
-| `GET /api/governance/findings` (`approvals`) | `server/app.ts:3057-3069` | ดึง `r.pendingApproval` จาก `repository.listAgentExecutions()` โดย **ไม่เรียก `reauthorizeAgentExecution()`** และไม่กรองสิทธิ์เอกสารอ้างอิง/เป้าหมาย |
-| `reauthorizeConversation()` | `server/core/conversation.ts:130` | redact เฉพาะ `messages[i].content` / `citations` และตั้ง `evidenceRedacted: true` แต่ **ยังไม่ redact `conversation.title`** (หาก `title` ถูกตั้งจากคำถามแรกที่อ้างถึงเอกสารซึ่งภายหลังถูกถอนสิทธิ์หรือลบ) |
-| `reauthorizeAgentExecution()` | `server/core/conversation.ts:147` | redact `finalOutput`, `citations`, `steps` (`Knowledge retrieval`/`Analysis`), และ `pendingApproval` แต่ **ยังไม่ redact `run.objective`** (แสดงอยู่ทั้งใน `OverviewPage.tsx:375` และ `AgentsPage.tsx:210, 229`) |
+| `GET /api/dashboard/overview` (`recentAgentExecutions`) | `server/app.ts:1332` | **แก้แล้ว** — เรียก `.map((r) => reauthorizeAgentExecution(r, user, allKbMap, allDocMap))` แล้ว (ส่วนการ redact `objective` และตัด payload เป็น summary ยังค้างตามแถวด้านล่าง) |
+| `GET /api/governance/findings` (`approvals`) | `server/app.ts:3074` | **แก้แล้ว** — เรียก `.map((r) => reauthorizeAgentExecution(r, user, kbMap, docMap))` แล้ว (ไม่ปล่อย `actionDescription`/`proposedPayload` จากเอกสารที่ถูกถอนสิทธิ์หลุดออก) |
+| `reauthorizeConversation()` | `server/core/conversation.ts:130` | **ยังค้าง** — redact เฉพาะ `messages[i].content` / `citations` และตั้ง `evidenceRedacted: true` แต่ **ยังไม่ redact `conversation.title`** (หาก `title` ถูกตั้งจากคำถามแรกที่อ้างถึงเอกสารซึ่งภายหลังถูกถอนสิทธิ์หรือลบ) |
+| `reauthorizeAgentExecution()` | `server/core/conversation.ts:147` | **ยังค้าง** — redact `finalOutput`, `citations`, `steps` (`Knowledge retrieval`/`Analysis`), และ `pendingApproval` แต่ **ยังไม่ redact `run.objective`** (แสดงอยู่ทั้งใน `OverviewPage.tsx:375` และ `AgentsPage.tsx:210, 229`) |
 
 #### การออกแบบให้ Reauthorize ได้ครบโดยไม่ต้องโหลดตารางทั้งระบบ
 1. **เพิ่ม scoped lookup แทน full-table `loadAuthorizationMaps()`:**
@@ -310,7 +310,7 @@ export interface AuthorizationScope {
 | `gemini-4-neon` | ใน allowlist | Active | GA 18 พ.ย. 2026 · **ยังไม่ประกาศวัน shutdown** | Mid-tier frontier สมดุลคุณภาพและความเร็ว ($3.00 / $15.00 ต่อ 1M tokens) |
 | `gemini-4-carbon` | ใน allowlist | Active | GA 10 พ.ย. 2026 · **ยังไม่ประกาศวัน shutdown** | Flagship heavy reasoning ($4.00 / $20.00 ต่อ 1M tokens); เป็นเป้าหมาย auto-route แทน `gemini-4-argon` |
 | `gemini-3.5-flash-lite` | ใน allowlist | Active | **ยังไม่ประกาศวัน shutdown** (Vertex AI lifecycle คาดการณ์เร็วสุด 21 ก.ค. 2027+) | Low-latency / ประหยัดต้นทุน ($0.30 / $2.50 ต่อ 1M tokens) |
-| `gemini-4-argon` | ยังอยู่ใน `SUPPORTED_GEMINI_GENERATION_MODELS` | **Deprecated / Auto-routed** | Deprecated **1 ธ.ค. 2026** · Auto-route/shutdown ใน Gemini API **15 ธ.ค. 2026** (Vertex AI lifecycle ทั่วไประบุ 13 ต.ค. 2027+) | **ไม่ใช่การพิมพ์ชื่อผิด** — เป็นประกาศจริงจาก Google: ไม่สามารถเลือกใน AI Studio และสร้างโปรเจกต์ใหม่เรียกไม่ได้แล้ว คำขอเดิมถูกส่งต่อไปยัง **`gemini-4-carbon`** และคิดราคา Carbon ($4.00 / $20.00 ต่อ 1M tokens) |
+| `gemini-4-argon` | **ถอดออกจาก allowlist แล้ว** (อยู่ใน `DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS` · ปฏิเสธด้วย `UNSUPPORTED_MODEL` พร้อมคำแนะนำให้สลับไป `gemini-4-carbon` หรือ `gemini-4-neon`) | **Deprecated / Auto-routed** | Deprecated **1 ธ.ค. 2026** · Auto-route/shutdown ใน Gemini API **15 ธ.ค. 2026** (Vertex AI lifecycle ทั่วไประบุ 13 ต.ค. 2027+) | **ไม่ใช่การพิมพ์ชื่อผิด** — เป็นประกาศจริงจาก Google: ไม่สามารถเลือกใน AI Studio และสร้างโปรเจกต์ใหม่เรียกไม่ได้แล้ว คำขอเดิมถูกส่งต่อไปยัง **`gemini-4-carbon`** และคิดราคา Carbon ($4.00 / $20.00 ต่อ 1M tokens) · คงข้อมูลราคาใน `server/data/seed.ts` ไว้สำหรับแสดงค่าใช้จ่ายของ trace เก่าเท่านั้น |
 | `gemini-embedding-2` | Default + strict embedding allowlist | Active (GA) | เปิดตัวต้นปี 2026 · **ยังไม่ประกาศวัน shutdown** | ตัว preview (`embedding-2-preview`) ถูกปิดไปแล้ว 10 ส.ค. 2026; `gemini-embedding-001` มีกำหนดปิด 14 พ.ค. 2028 |
 
 *(หมายเหตุ: อัปเดตตารางราคาใน `server/data/seed.ts` ให้ครอบคลุมทุกโมเดลใน allowlist และตรงกับราคา standard paid tier ของ Google แล้วเมื่อ 29 ธ.ค. 2026; ใน **LIVE mode** ระบบอ่านราคาจากตาราง `application_settings` ใน PostgreSQL คอลัมน์ `value->'aiModel'->'pricing'` โดยใช้ `DEFAULT_SETTINGS` เป็นค่าเริ่มต้นเฉพาะเมื่อยังไม่มีแถว `key = 'workspace'`)*
@@ -353,5 +353,5 @@ export interface AuthorizationScope {
    - ขั้น 1: เพิ่มโมเดลสำรองเข้า `GEMINI_ALLOWED_MODELS` บน staging แล้วรัน Evaluation Dataset เปรียบเทียบ `groundedness`, `citationAccuracy`, `avgLatencyMs`, และ `estimatedCostUsd`
    - ขั้น 2: ปรับ `GEMINI_DEFAULT_MODEL` บน staging และรัน `npm run smoke:gemini` + `npm run smoke:staging`
    - ขั้น 3: Rollout ไป production ผ่าน env config และอัปเดตตาราง pricing ใน Settings ให้ตรงราคาปัจจุบัน
-   - ขั้น 4: ในรอบถัดไปที่ได้รับอนุมัติ ให้พิจารณาถอด `gemini-4-argon` ออกจาก `SUPPORTED_GEMINI_GENERATION_MODELS` และย้ายไป `DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS` เพื่อป้องกันไม่ให้โปรเจกต์เผลอตั้งค่าใช้งานรุ่นที่ถูก auto-route ไปคิดราคา Carbon โดยไม่รู้ตัว
+   - ขั้น 4 (**ดำเนินการแล้ว**): ถอด `gemini-4-argon` ออกจาก `SUPPORTED_GEMINI_GENERATION_MODELS` และย้ายไป `DEPRECATED_OR_PLACEHOLDER_MODEL_PATTERNS` พร้อมข้อความแนะนำให้สลับไป `gemini-4-carbon` หรือ `gemini-4-neon` (คงราคาไว้สำหรับ trace เก่าเท่านั้น) เพื่อป้องกันไม่ให้โปรเจกต์เผลอตั้งค่าใช้งานรุ่นที่ถูก auto-route ไปคิดราคา Carbon โดยไม่รู้ตัว
 5. **Embedding (`gemini-embedding-2`):** ไม่ต้องเปลี่ยนควบคู่กับ generation model แต่หากมีการเปลี่ยนรุ่น embedding ในอนาคต ต้องวางแผน re-index `document_chunks` ทั้งหมดเพราะ vector space ต่างกัน (ห้ามผสม embeddings คนละรุ่นในคอลัมน์ `vector(768)` เดียวกัน)

@@ -196,6 +196,11 @@ export function SettingsPage() {
                     onChange={(e) => setSettings({ ...settings, aiModel: { ...settings.aiModel, defaultModel: e.target.value } })}
                     className="mt-1 w-full h-9 px-3 rounded-lg bg-[#0A101D] border border-slate-700 text-slate-100"
                   >
+                    {!['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-neon'].includes(settings.aiModel.defaultModel) && (
+                      <option value={settings.aiModel.defaultModel} disabled>
+                        {settings.aiModel.defaultModel} (deprecated / unsupported)
+                      </option>
+                    )}
                     <option value="gemini-helium">gemini-helium</option>
                     <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
                     <option value="gemini-4-neon">gemini-4-neon</option>
@@ -226,6 +231,11 @@ export function SettingsPage() {
                   />
                 </label>
               </div>
+              {/^gemini-4-argon(?:$|-)/i.test(settings.aiModel.defaultModel.replace(/^models\//i, '')) && (
+                <div className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
+                  Model <code className="font-mono">{settings.aiModel.defaultModel}</code> was deprecated on 2026-12-15 and auto-routed to <code className="font-mono">gemini-4-carbon</code>. Select <code className="font-mono">gemini-4-neon</code> or another allowed model (or configure <code className="font-mono">gemini-4-carbon</code> in <code className="font-mono">GEMINI_ALLOWED_MODELS</code>) and save.
+                </div>
+              )}
               <label className="block">
                 <span className="text-slate-300 font-medium">System Instruction</span>
                 <textarea

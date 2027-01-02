@@ -67,6 +67,7 @@ import {
   assertCompatibleEmbeddingModel,
   embedTextsWithGemini,
   extractUsageFromProviderPayload,
+  isDeprecatedOrPlaceholderGeminiModel,
   isKnownSupportedGeminiGenerationModel,
   isKnownSupportedGeminiEmbeddingModel,
   isValidGeminiModelId,
@@ -1356,7 +1357,6 @@ test('Gemini model validation enforces explicit supported generation and embeddi
     'gemini-4-hydrogen',
     'gemini-3.5-flash-lite',
     'gemini-4-neon',
-    'gemini-4-argon',
     'gemini-4-carbon',
   ]) {
     assert.equal(isKnownSupportedGeminiGenerationModel(okModel), true, `Expected ${okModel} to be supported`);
@@ -1369,6 +1369,7 @@ test('Gemini model validation enforces explicit supported generation and embeddi
   for (const badModel of [
     'gemini-heliumm',
     'gemini-does-not-exist',
+    'gemini-4-argon',
     'gemini-2.5-flash',
     'gemini-1.5-pro',
     'gemini-1.5-flash',
@@ -1384,6 +1385,30 @@ test('Gemini model validation enforces explicit supported generation and embeddi
       (err: Error & { code?: string }) => err.code === 'UNSUPPORTED_MODEL',
     );
   }
+
+  assert.equal(isDeprecatedOrPlaceholderGeminiModel('gemini-4-argon'), true);
+  assert.throws(
+    () => assertSupportedGenerationModel('gemini-4-argon', ['gemini-4-argon', 'gemini-helium']),
+    (err: Error & { code?: string; status?: number }) =>
+      err.code === 'UNSUPPORTED_MODEL' &&
+      err.status === 400 &&
+      err.message.includes('gemini-4-carbon') &&
+      err.message.includes('gemini-4-neon') &&
+      err.message.includes('Settings'),
+  );
+  assert.throws(
+    () =>
+      assertSupportedGeminiConfig(
+        loadRuntimeConfig({
+          geminiDefaultModel: 'gemini-4-argon',
+          geminiAllowedModels: ['gemini-helium', 'gemini-4-argon'],
+        }),
+      ),
+    (err: Error & { code?: string }) =>
+      err.code === 'UNSUPPORTED_MODEL' &&
+      err.message.includes('gemini-4-carbon') &&
+      err.message.includes('gemini-4-neon'),
+  );
 
   for (const badDefault of ['gemini-heliumm', 'gemini-does-not-exist', 'gemini-2.0-flash']) {
     assert.throws(
